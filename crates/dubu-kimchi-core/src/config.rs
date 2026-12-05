@@ -221,6 +221,26 @@ impl Default for SwarmConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct OrchestratorPolicy {
+    pub plan_review_cadence: usize,
+    pub allow_direct_plan_answer: bool,
+    pub max_plan_reviews: usize,
+    pub default_wait_ms_before_async: Option<u64>,
+}
+
+impl Default for OrchestratorPolicy {
+    fn default() -> Self {
+        Self {
+            plan_review_cadence: 30,
+            allow_direct_plan_answer: true,
+            max_plan_reviews: 10,
+            default_wait_ms_before_async: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub topology: ServingTopology,
     pub planner: EndpointSpec,
@@ -228,6 +248,7 @@ pub struct Config {
     pub sleep_mode: SleepModeConfig,
     pub context_budget: ContextBudget,
     pub escalation: EscalationPolicy,
+    pub orchestrator: OrchestratorPolicy,
     pub permission_mode: PermissionMode,
     pub egress: EgressPolicy,
     pub swarm: SwarmConfig,
@@ -252,6 +273,7 @@ impl Default for Config {
             sleep_mode: SleepModeConfig::None,
             context_budget: ContextBudget::default(),
             escalation: EscalationPolicy::default(),
+            orchestrator: OrchestratorPolicy::default(),
             permission_mode: PermissionMode::Workspace,
             egress: EgressPolicy::default(),
             swarm: SwarmConfig::default(),

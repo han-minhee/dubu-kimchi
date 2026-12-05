@@ -6,10 +6,12 @@ use anyhow::Result;
 use dubu_kimchi_core::config::{Config, PermissionMode, ThinkingEffort};
 use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
 use dubu_kimchi_core::orchestrator::swarm::SwarmCoordinator;
+use dubu_kimchi_core::runtime::artifacts::{SessionSnapshot, list_sessions};
+use dubu_kimchi_core::runtime::interaction::InteractiveCliInteraction;
 use dubu_kimchi_core::sandbox::policy::AutoPolicyApprover;
 use dubu_kimchi_core::tools::git::{git_branch, git_repo_root};
 use dubu_kimchi_core::tools::registry::SwarmTaskInput;
-use dubu_kimchi_core::types::{Phase, PlanArtifact};
+use dubu_kimchi_core::types::{Phase, PlanArtifact, render_steps_markdown};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -22,6 +24,7 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
     let mut thinking_override: Option<ThinkingEffort> = None;
     let mut last_plan: Option<PlanArtifact> = None;
     let mut last_trace: Option<PathBuf> = None;
+    let mut current_session_id: Option<String> = None;
 
     let stdin = io::stdin();
     loop {
@@ -44,10 +47,17 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
             print_help();
             continue;
         }
+        if input == "/new" {
+            current_session_id = None;
+            last_plan = None;
+            println!("Started fresh session context.");
+            continue;
+        }
         if input == "/status" {
             let branch = git_branch(&workdir).await;
             println!(
-                "topology={:?} permission={:?} branch={} planner={} ({}) executor={} ({}) thinking_override={:?}",
+                "session={:?} topology={:?} permission={:?} branch={} planner={} ({}) executor={} ({}) thinking_override={:?}",
+                current_session_id,
                 config.topology,
                 config.permission_mode,
                 branch,
@@ -57,6 +67,112 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
                 config.executor.backend.as_str(),
                 thinking_override,
             );
+            continue;
+        }
+        if input == "/sessions" {
+            match list_sessions(&workdir) {
+                Ok(list) if list.is_empty() => println!("No saved sessions."),
+                Ok(list) => {
+                    for s in list {
+                        println!(
+                            "{} [{}] steps={}/{} goal={}",
+                            s.session_id,
+                            s.phase.as_str(),
+                            s.steps_done,
+                            s.steps_total,
+                            s.goal
+                        );
+                    }
+                }
+                Err(e) => eprintln!("sessions error: {e}"),
+            }
+            continue;
+        }
+        if let Some(id) = input.strip_prefix("/resume ") {
+            let sid = id.trim();
+            match SessionSnapshot::load(&workdir, sid) {
+                Ok(snap) => {
+                    current_session_id = Some(snap.session_id.clone());
+                    last_plan = snap.plan;
+                    println!(
+                        "Active session switched to {} (phase={}, steps={})",
+                        snap.session_id,
+                        snap.phase.as_str(),
+                        snap.steps.len()
+                    );
+                }
+                Err(e) => eprintln!("failed to load session `{sid}`: {e}"),
+            }
+            continue;
+        }
+        if input == "/steps" {
+            if let Some(ref sid) = current_session_id
+                && let Ok(snap) = SessionSnapshot::load(&workdir, sid)
+            {
+                println!("{}", render_steps_markdown(&snap.steps).trim_end());
+            } else {
+                println!("No active steps yet.");
+            }
+            continue;
+        }
+        if input == "/artifacts" {
+            if let Some(ref sid) = current_session_id {
+                let art_dir = workdir
+                    .join(".dubu-kimchi")
+                    .join("sessions")
+                    .join(sid)
+                    .join("artifacts");
+                if let Ok(entries) = std::fs::read_dir(&art_dir) {
+                    for e in entries.filter_map(Result::ok) {
+                        println!("{}", e.path().display());
+                    }
+                }
+            } else {
+                println!("No active session.");
+            }
+            continue;
+        }
+        if input == "/tasks" {
+            if let Some(ref sid) = current_session_id {
+                let task_dir = workdir
+                    .join(".dubu-kimchi")
+                    .join("sessions")
+                    .join(sid)
+                    .join("tasks");
+                if let Ok(entries) = std::fs::read_dir(&task_dir) {
+                    for e in entries.filter_map(Result::ok) {
+                        println!("{}", e.path().display());
+                    }
+                }
+            } else {
+                println!("No active session.");
+            }
+            continue;
+        }
+        if input == "/subagents" {
+            if let Some(ref sid) = current_session_id {
+                let board = workdir
+                    .join(".dubu-kimchi")
+                    .join("sessions")
+                    .join(sid)
+                    .join("swarm_board.jsonl");
+                if let Ok(raw) = std::fs::read_to_string(&board) {
+                    for l in raw
+                        .lines()
+                        .rev()
+                        .take(10)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                    {
+                        println!("{l}");
+                    }
+                } else {
+                    println!("No subagent activity recorded for session `{sid}`.");
+                }
+            } else {
+                println!("No active session.");
+            }
             continue;
         }
         if let Some(arg) = input.strip_prefix("/thinking ") {
@@ -92,7 +208,7 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
         }
         if input == "/compact" {
             println!(
-                "Epoch compaction runs automatically at threshold {} tokens; starting fresh session or use /status.",
+                "Epoch compaction runs automatically at threshold {} tokens.",
                 config.context_budget.epoch_compaction_threshold
             );
             continue;
@@ -156,22 +272,33 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
             mode: config.permission_mode,
             interactive_prompt: true,
         });
+        let interaction = Arc::new(InteractiveCliInteraction);
         let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
         let ui_handle = spawn_ui_renderer(OutputFormat::Text, rx);
 
-        let mut orch = Orchestrator::create(
-            config.clone(),
-            &workdir,
-            approver,
-            OrchestratorOptions {
-                plan_only,
-                stream: true,
-                thinking_override,
-                start_phase,
-                ..OrchestratorOptions::default()
-            },
-        )
-        .await?;
+        let opts = OrchestratorOptions {
+            plan_only,
+            stream: true,
+            thinking_override,
+            start_phase,
+            ..OrchestratorOptions::default()
+        };
+
+        let mut orch = if let Some(ref sid) = current_session_id
+            && start_phase != Phase::Exec
+        {
+            Orchestrator::resume(config.clone(), &workdir, sid, approver, interaction, opts).await?
+        } else {
+            Orchestrator::create_with_runtime(
+                config.clone(),
+                &workdir,
+                approver,
+                interaction,
+                opts,
+                None,
+            )
+            .await?
+        };
 
         if let Some(ref p) = last_plan
             && start_phase == Phase::Exec
@@ -181,6 +308,7 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
 
         match orch.run_task(&prompt, Some(tx)).await {
             Ok(outcome) => {
+                current_session_id = Some(outcome.session_id);
                 if outcome.plan.is_some() {
                     last_plan = outcome.plan;
                 }
@@ -214,10 +342,17 @@ fn print_help() {
         "Commands:\n\
          /plan <prompt>          Run read-only PLAN phase only and store todo.md\n\
          /exec                   Execute the last generated /plan\n\
+         /new                    Start a fresh session (default continues current session)\n\
+         /sessions               List saved sessions\n\
+         /resume <session_id>    Switch active session to a saved session\n\
+         /steps                  Show current task checklist\n\
+         /artifacts              List artifacts written in current session\n\
+         /tasks                  List background task logs in current session\n\
+         /subagents              Show recent subagent board messages\n\
          /swarm <t1> ;; <t2>     Run parallel subtasks in isolated git worktrees\n\
          /thinking <level>       Override thinking effort (off|low|medium|high|xhigh)\n\
          /mode <safe|workspace>  Switch permission mode\n\
-         /status                 Show active topology, models, and git branch\n\
+         /status                 Show active session, topology, models, and git branch\n\
          /trace [n]              Print last n JSONL trace entries\n\
          /quit                   Exit REPL"
     );

@@ -1,5 +1,8 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -15,16 +18,21 @@ use crate::llm::sleep_swap::{ActiveRole, ResidencyManager};
 use crate::orchestrator::swarm::SwarmCoordinator;
 use crate::orchestrator::trace::{TraceLogger, TraceStats};
 use crate::path_util::normalize_path;
+use crate::runtime::artifacts::{ArtifactStore, SessionSnapshot, TranscriptLogger};
+use crate::runtime::interaction::{HeadlessInteraction, SharedInteraction};
+use crate::runtime::messaging::{MessageHub, now_ms};
+use crate::runtime::subagents::SubagentManager;
+use crate::runtime::tasks::TaskManager;
 use crate::sandbox::egress::EgressProxy;
 use crate::sandbox::os::SandboxedRunner;
 use crate::sandbox::policy::SharedApprover;
 use crate::tools::git::{git_branch, git_diff, git_repo_root, git_status_lines};
 use crate::tools::registry::{
-    ToolControlSignal, ToolExecutor, builtin_tool_specs, tools_for_phase,
+    ToolControlSignal, ToolExecutor, builtin_tool_specs, tools_for_phase_filtered,
     validate_json_against_schema,
 };
 use crate::tools::skills::SkillCatalog;
-use crate::types::{Phase, PlanArtifact};
+use crate::types::{ArtifactMetadata, Phase, PlanArtifact, PlanStep, render_steps_markdown};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionOutcome {
@@ -63,6 +71,24 @@ pub enum UiEvent {
         is_error: bool,
         summary: String,
     },
+    FocusUpdated(String),
+    StepsUpdated(Vec<PlanStep>),
+    ArtifactWritten {
+        path: PathBuf,
+        metadata: Box<ArtifactMetadata>,
+    },
+    PlanReviewTriggered {
+        invocations: usize,
+    },
+    SystemNotification {
+        sender: String,
+        title: String,
+    },
+    SubagentEvent {
+        conversation_id: String,
+        role: String,
+        state: String,
+    },
     Compaction(CompactionReport),
     Warning(String),
     Done(Box<SessionOutcome>),
@@ -74,6 +100,7 @@ pub struct OrchestratorOptions {
     pub thinking_override: Option<ThinkingEffort>,
     pub start_phase: Phase,
     pub is_swarm_worker: bool,
+    pub read_only_only: bool,
     pub worker_output_schema: Option<Value>,
     pub session_id: Option<String>,
 }
@@ -86,6 +113,7 @@ impl Default for OrchestratorOptions {
             thinking_override: None,
             start_phase: Phase::Plan,
             is_swarm_worker: false,
+            read_only_only: false,
             worker_output_schema: None,
             session_id: None,
         }
@@ -97,16 +125,30 @@ pub struct Orchestrator {
     pub worktree: PathBuf,
     pub repo_root: PathBuf,
     pub session_id: String,
+    pub agent_id: String,
     pub session_dir: PathBuf,
     pub phase: Phase,
+    pub goal: String,
+    pub focus: Option<String>,
+    pub steps: Vec<PlanStep>,
     pub plan: Option<PlanArtifact>,
+    pub exec_invocations_since_review: usize,
+    pub plan_reviews_done: usize,
+    pub preflight_done: bool,
+    pub created_ms: u128,
     pub ctx: ContextManager,
     pub trace: TraceLogger,
+    pub transcript: TranscriptLogger,
+    pub hub: MessageHub,
+    pub tasks: TaskManager,
+    pub artifacts: ArtifactStore,
+    pub subagents: Arc<SubagentManager>,
     pub client: LlmClient,
     pub residency: ResidencyManager,
     pub executor: ToolExecutor,
     pub egress_proxy: EgressProxy,
     pub options: OrchestratorOptions,
+    pub user_interrupt_rx: Option<mpsc::UnboundedReceiver<String>>,
 }
 
 impl Orchestrator {
@@ -116,6 +158,37 @@ impl Orchestrator {
         approver: SharedApprover,
         options: OrchestratorOptions,
     ) -> Result<Self> {
+        Self::create_with_runtime(
+            config,
+            worktree,
+            approver,
+            Arc::new(HeadlessInteraction),
+            options,
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_with_runtime(
+        config: Config,
+        worktree: &Path,
+        approver: SharedApprover,
+        interaction: SharedInteraction,
+        options: OrchestratorOptions,
+        hub_opt: Option<MessageHub>,
+    ) -> Result<Self> {
+        Self::create_internal(config, worktree, approver, interaction, options, hub_opt, 0).await
+    }
+
+    async fn create_internal(
+        config: Config,
+        worktree: &Path,
+        approver: SharedApprover,
+        interaction: SharedInteraction,
+        options: OrchestratorOptions,
+        hub_opt: Option<MessageHub>,
+        start_step_index: usize,
+    ) -> Result<Self> {
         let worktree = normalize_path(
             &std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf()),
         );
@@ -124,6 +197,11 @@ impl Orchestrator {
             .session_id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string()[..8].to_owned());
+        let agent_id = if options.session_id.is_some() {
+            session_id.clone()
+        } else {
+            "coordinator".to_owned()
+        };
         let session_dir = worktree
             .join(".dubu-kimchi")
             .join("sessions")
@@ -146,6 +224,21 @@ impl Orchestrator {
             );
         }
 
+        let transcript = TranscriptLogger::create(&session_dir, start_step_index)?;
+        let hub = hub_opt.unwrap_or_else(|| MessageHub::new(session_dir.join("messages")));
+        hub.register_inbox(&agent_id);
+        let tasks = TaskManager::new(session_dir.join("tasks"), hub.clone());
+        let artifacts = ArtifactStore::new(&session_dir);
+        let subagents = Arc::new(SubagentManager::new(
+            config.clone(),
+            worktree.clone(),
+            repo_root.clone(),
+            session_dir.clone(),
+            hub.clone(),
+            Arc::clone(&approver),
+            Arc::clone(&interaction),
+        ));
+
         let ctx = ContextManager::new(
             prefix,
             config.context_budget.observation_window_m,
@@ -165,15 +258,23 @@ impl Orchestrator {
         );
 
         let executor = ToolExecutor {
+            agent_id: agent_id.clone(),
             worktree: worktree.clone(),
             specs,
             skills,
             approver,
+            interaction,
             runner: SandboxedRunner::new(),
             proxy_url: Some(proxy_url),
             lsp_command: config.lsp_command.clone(),
             max_output_chars: 16_000,
             is_swarm_worker: options.is_swarm_worker,
+            read_only_only: options.read_only_only,
+            hub: hub.clone(),
+            tasks: tasks.clone(),
+            artifacts: artifacts.clone(),
+            subagents: Arc::clone(&subagents),
+            default_wait_ms: config.orchestrator.default_wait_ms_before_async,
         };
 
         Ok(Self {
@@ -181,24 +282,82 @@ impl Orchestrator {
             worktree,
             repo_root,
             session_id,
+            agent_id,
             session_dir,
             phase: options.start_phase,
+            goal: String::new(),
+            focus: None,
+            steps: Vec::new(),
             plan: None,
+            exec_invocations_since_review: 0,
+            plan_reviews_done: 0,
+            preflight_done: false,
+            created_ms: now_ms(),
             ctx,
             trace,
+            transcript,
+            hub,
+            tasks,
+            artifacts,
+            subagents,
             client,
             residency,
             executor,
             egress_proxy,
             options,
+            user_interrupt_rx: None,
         })
+    }
+
+    /// Resume a persisted session from `<worktree>/.dubu-kimchi/sessions/<session_id>/state.json`
+    /// starting back in `Phase::Plan` with restored turns, steps, focus, and epoch state.
+    pub async fn resume(
+        config: Config,
+        worktree: &Path,
+        session_id: &str,
+        approver: SharedApprover,
+        interaction: SharedInteraction,
+        mut options: OrchestratorOptions,
+    ) -> Result<Self> {
+        let snap = SessionSnapshot::load(worktree, session_id)?;
+        options.session_id = Some(snap.session_id.clone());
+        options.start_phase = Phase::Plan;
+
+        let mut orch = Self::create_internal(
+            config,
+            worktree,
+            approver,
+            interaction,
+            options,
+            None,
+            snap.transcript_step_index,
+        )
+        .await?;
+
+        orch.goal = snap.goal;
+        orch.focus = snap.focus;
+        orch.steps = snap.steps;
+        orch.plan = snap.plan;
+        orch.exec_invocations_since_review = snap.exec_invocations_since_review;
+        orch.created_ms = snap.created_ms;
+        orch.ctx.restore_turns(snap.epoch, snap.turns);
+        Ok(orch)
+    }
+
+    pub fn run_task_boxed<'a>(
+        &'a mut self,
+        goal: &'a str,
+        event_tx: Option<mpsc::UnboundedSender<UiEvent>>,
+    ) -> Pin<Box<dyn Future<Output = Result<SessionOutcome>> + Send + 'a>> {
+        Box::pin(self.run_task(goal, event_tx))
     }
 
     pub async fn run_preflight(
         &mut self,
         event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
     ) -> Result<()> {
-        if self.config.skip_preflight {
+        if self.preflight_done || self.config.skip_preflight {
+            self.preflight_done = true;
             return Ok(());
         }
         let p_report = self
@@ -233,6 +392,7 @@ impl Orchestrator {
                 let _ = tx.send(UiEvent::Preflight(e_report));
             }
         }
+        self.preflight_done = true;
         Ok(())
     }
 
@@ -243,7 +403,12 @@ impl Orchestrator {
     ) -> Result<SessionOutcome> {
         self.run_preflight(event_tx.as_ref()).await?;
 
+        if self.goal.is_empty() {
+            self.goal = goal.to_owned();
+        }
         self.ctx.append_user(goal.to_owned());
+        self.transcript
+            .record_step("USER_EXPLICIT", "USER_INPUT", None, None, None, None, goal);
         self.trace
             .log("task_start", self.phase, None, None, json!({"goal": goal}));
 
@@ -253,6 +418,8 @@ impl Orchestrator {
         let mut consecutive_test_failures = 0usize;
         let mut consecutive_empty_turns = 0usize;
         let mut recoveries_used = 0usize;
+        let mut plan_review_due = false;
+        let mut plan_review_notice_sent = false;
         let mut final_summary = String::new();
         let mut swarm_submitted_results: Option<Value> = None;
 
@@ -261,6 +428,82 @@ impl Orchestrator {
                 self.phase = Phase::Failed;
                 final_summary = format!("Session exceeded timeout of {max_session_secs}s");
                 break;
+            }
+
+            // Check mid-EXEC queued user interrupt (hands back to PLAN cleanly).
+            if let Some(ref mut rx) = self.user_interrupt_rx
+                && let Ok(user_msg) = rx.try_recv()
+            {
+                if self.phase == Phase::Exec {
+                    self.transition_phase(Phase::Plan, "user message interrupt", event_tx.as_ref())
+                        .await?;
+                    plan_review_due = false;
+                    plan_review_notice_sent = false;
+                }
+                self.ctx.append_user(user_msg.clone());
+                self.transcript.record_step(
+                    "USER_EXPLICIT",
+                    "USER_INPUT",
+                    None,
+                    None,
+                    None,
+                    None,
+                    &user_msg,
+                );
+            }
+
+            // Drain any reactive notifications from subagents, background tasks, timers, or cron.
+            let pending_msgs = self.hub.drain_pending(&self.agent_id).await;
+            for msg in pending_msgs {
+                let block = msg.format_system_block();
+                self.ctx.append_user(block.clone());
+                self.transcript.record_step(
+                    "SYSTEM",
+                    "SYSTEM_MESSAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    &block,
+                );
+                if let Some(ref tx) = event_tx {
+                    let _ = tx.send(UiEvent::SystemNotification {
+                        sender: msg.sender,
+                        title: msg.title,
+                    });
+                }
+            }
+
+            // Antigravity periodic plan review cadence check.
+            if self.phase == Phase::Exec
+                && self.config.orchestrator.plan_review_cadence > 0
+                && self.exec_invocations_since_review
+                    >= self.config.orchestrator.plan_review_cadence
+                && self.plan_reviews_done < self.config.orchestrator.max_plan_reviews
+            {
+                plan_review_due = true;
+                if !plan_review_notice_sent {
+                    plan_review_notice_sent = true;
+                    let notice = format!(
+                        "[plan review due] {} execution tool invocations have run since the last plan review. Call `enter_plan_mode` now with a status report.",
+                        self.exec_invocations_since_review
+                    );
+                    self.ctx.append_user(notice.clone());
+                    self.transcript.record_step(
+                        "SYSTEM",
+                        "SYSTEM_MESSAGE",
+                        None,
+                        None,
+                        None,
+                        None,
+                        &notice,
+                    );
+                    if let Some(ref tx) = event_tx {
+                        let _ = tx.send(UiEvent::PlanReviewTriggered {
+                            invocations: self.exec_invocations_since_review,
+                        });
+                    }
+                }
             }
 
             // Pillar 2: verify Token-0 prefix byte-for-byte invariance before every turn.
@@ -305,10 +548,12 @@ impl Orchestrator {
                 );
             }
 
-            let allowed_tools = tools_for_phase(
+            let allowed_tools = tools_for_phase_filtered(
                 &self.executor.specs,
                 self.phase,
                 self.options.is_swarm_worker,
+                self.options.read_only_only,
+                plan_review_due,
             );
             let messages = self.ctx.build_messages();
             let est_tokens = self.ctx.estimated_tokens();
@@ -365,6 +610,21 @@ impl Orchestrator {
                 }),
             );
 
+            let tc_json = if resp.parsed.tool_calls.is_empty() {
+                None
+            } else {
+                serde_json::to_value(&resp.parsed.tool_calls).ok()
+            };
+            self.transcript.record_step(
+                "MODEL",
+                "PLANNER_RESPONSE",
+                Some(&endpoint.model),
+                Some(&resp.usage),
+                resp.parsed.thinking.as_deref(),
+                tc_json.as_ref(),
+                &resp.raw_content,
+            );
+
             self.ctx.append_assistant(resp.raw_content.clone());
 
             // Stall taxonomy mitigation 1: severed/truncated tool calls
@@ -390,14 +650,65 @@ impl Orchestrator {
             }
 
             if resp.parsed.tool_calls.is_empty() {
+                let waiting_async = !resp.parsed.truncated_tool_call
+                    && (self.tasks.active_non_daemon_count() > 0
+                        || self.subagents.active_working_count() > 0);
+                if waiting_async {
+                    // Reactive wakeup (zero polling!): wait for task/timer/subagent notification.
+                    let wait_dur =
+                        Duration::from_secs(self.config.context_budget.turn_timeout_secs.max(10));
+                    if let Some(msg) = self.hub.wait_next(&self.agent_id, wait_dur).await {
+                        let block = msg.format_system_block();
+                        self.ctx.append_user(block.clone());
+                        self.transcript.record_step(
+                            "SYSTEM",
+                            "SYSTEM_MESSAGE",
+                            None,
+                            None,
+                            None,
+                            None,
+                            &block,
+                        );
+                        if let Some(ref tx) = event_tx {
+                            let _ = tx.send(UiEvent::SystemNotification {
+                                sender: msg.sender,
+                                title: msg.title,
+                            });
+                        }
+                        consecutive_empty_turns = 0;
+                        self.save_snapshot();
+                        continue;
+                    }
+                }
+
+                // Direct planner response for pure questions or post-review completion.
+                if self.phase == Phase::Plan
+                    && self.config.orchestrator.allow_direct_plan_answer
+                    && !self.options.plan_only
+                    && !resp.parsed.is_empty
+                    && !resp.parsed.truncated_tool_call
+                {
+                    self.phase = Phase::Done;
+                    final_summary = resp.parsed.content.clone();
+                    self.save_snapshot();
+                    break;
+                }
+
                 if !resp.parsed.is_empty && !resp.parsed.truncated_tool_call {
                     if self.phase == Phase::Exec && !self.options.is_swarm_worker {
-                        self.ctx.append_user(
-                            "Continue with the next tool call or invoke `task_complete` once verification passes.",
-                        );
+                        if plan_review_due {
+                            self.ctx.append_user(
+                                "Call `enter_plan_mode` now to complete the pending plan review.",
+                            );
+                        } else {
+                            self.ctx.append_user(
+                                "Continue with the next tool call or invoke `task_complete` once verification passes.",
+                            );
+                        }
                     } else if self.phase == Phase::Plan || self.phase == Phase::Recover {
-                        self.ctx
-                            .append_user("Please finalize your plan by invoking `plan_submit`.");
+                        self.ctx.append_user(
+                            "Please finalize your plan by invoking `exit_plan_mode` (or `plan_submit`).",
+                        );
                     }
                 }
                 if consecutive_empty_turns >= self.config.escalation.max_empty_turns
@@ -418,6 +729,7 @@ impl Orchestrator {
                     }
                     consecutive_empty_turns = 0;
                 }
+                self.save_snapshot();
                 continue;
             }
 
@@ -431,7 +743,13 @@ impl Orchestrator {
                     });
                 }
 
-                let exec_res = self.executor.execute(self.phase, call).await;
+                let exec_res = self
+                    .executor
+                    .execute(self.phase, plan_review_due, call)
+                    .await;
+                if self.phase == Phase::Exec {
+                    self.exec_invocations_since_review += 1;
+                }
 
                 if call.name == "fs_edit" {
                     self.trace.stats.edit_attempts += 1;
@@ -456,29 +774,129 @@ impl Orchestrator {
                 let mut is_err = exec_res.is_error;
 
                 match exec_res.control {
-                    ToolControlSignal::SubmitPlan(plan) => {
+                    ToolControlSignal::SubmitPlan(mut plan)
+                    | ToolControlSignal::ExitPlanMode(mut plan) => {
+                        if plan.goal.is_empty() {
+                            plan.goal = self.goal.clone();
+                        }
+                        if plan.steps.is_empty() && !self.steps.is_empty() {
+                            plan.steps = self.steps.clone();
+                        } else if !plan.steps.is_empty() {
+                            self.steps = plan.steps.clone();
+                        }
                         let todo = plan.to_todo_markdown();
                         let _ = std::fs::write(self.session_dir.join("todo.md"), &todo);
                         let _ = std::fs::write(
                             self.session_dir.join("plan.json"),
                             serde_json::to_string_pretty(&plan).unwrap_or_default(),
                         );
+                        let _ = std::fs::write(
+                            self.session_dir.join("steps.json"),
+                            serde_json::to_string_pretty(&self.steps).unwrap_or_default(),
+                        );
+                        if let Ok((art_path, meta)) = self.artifacts.write_artifact(
+                            "plan.md",
+                            &format!("{}\n\n{}", plan.summary, todo),
+                            "Execution plan",
+                            true,
+                            false,
+                        ) && let Some(ref tx) = event_tx
+                        {
+                            let _ = tx.send(UiEvent::ArtifactWritten {
+                                path: art_path,
+                                metadata: Box::new(meta),
+                            });
+                        }
                         self.plan = Some(plan);
                         if self.options.plan_only {
                             self.phase = Phase::Done;
                             final_summary = "Plan generated (--plan-only).".to_owned();
                             phase_changed = true;
                         } else {
-                            self.transition_phase(
-                                Phase::Exec,
-                                "plan_submit accepted",
-                                event_tx.as_ref(),
-                            )
-                            .await?;
+                            self.transition_phase(Phase::Exec, "plan accepted", event_tx.as_ref())
+                                .await?;
+                            self.exec_invocations_since_review = 0;
+                            plan_review_due = false;
+                            plan_review_notice_sent = false;
                             consecutive_edit_rejections = 0;
                             consecutive_test_failures = 0;
                             consecutive_empty_turns = 0;
                             phase_changed = true;
+                        }
+                    }
+                    ToolControlSignal::EnterPlanMode(reason) => {
+                        self.transition_phase(Phase::Plan, &reason, event_tx.as_ref())
+                            .await?;
+                        plan_review_due = false;
+                        plan_review_notice_sent = false;
+                        self.exec_invocations_since_review = 0;
+                        self.plan_reviews_done += 1;
+                        let diff = git_diff(&self.worktree, false)
+                            .await
+                            .unwrap_or_default()
+                            .chars()
+                            .take(3000)
+                            .collect::<String>();
+                        self.ctx.append_user(format!(
+                            "[plan review] Entered PLAN mode: {reason}\nReview progress, either call `exit_plan_mode` with a refined plan to continue execution or answer the user directly to finish.\nCurrent diff:\n```diff\n{diff}\n```"
+                        ));
+                        phase_changed = true;
+                    }
+                    ToolControlSignal::UpdateSteps(steps) => {
+                        self.steps = steps.clone();
+                        let _ = std::fs::write(
+                            self.session_dir.join("steps.json"),
+                            serde_json::to_string_pretty(&steps).unwrap_or_default(),
+                        );
+                        if let Some(ref mut plan) = self.plan {
+                            plan.steps = steps.clone();
+                            let _ = std::fs::write(
+                                self.session_dir.join("todo.md"),
+                                plan.to_todo_markdown(),
+                            );
+                        } else {
+                            let _ = std::fs::write(
+                                self.session_dir.join("todo.md"),
+                                render_steps_markdown(&steps),
+                            );
+                        }
+                        if let Some(ref tx) = event_tx {
+                            let _ = tx.send(UiEvent::StepsUpdated(steps));
+                        }
+                    }
+                    ToolControlSignal::UpdateFocus(focus) => {
+                        self.focus = Some(focus.clone());
+                        if let Some(ref tx) = event_tx {
+                            let _ = tx.send(UiEvent::FocusUpdated(focus));
+                        }
+                    }
+                    ToolControlSignal::ArtifactWritten {
+                        path,
+                        metadata,
+                        feedback,
+                    } => {
+                        if let Some(ref tx) = event_tx {
+                            let _ = tx.send(UiEvent::ArtifactWritten {
+                                path,
+                                metadata: Box::new(metadata),
+                            });
+                        }
+                        if let Some(fb) = feedback {
+                            observation_text =
+                                format!("{observation_text}\nUser requested changes: {fb}");
+                        }
+                    }
+                    ToolControlSignal::SubagentChanged {
+                        conversation_id,
+                        role,
+                        state,
+                    } => {
+                        if let Some(ref tx) = event_tx {
+                            let _ = tx.send(UiEvent::SubagentEvent {
+                                conversation_id,
+                                role,
+                                state,
+                            });
                         }
                     }
                     ToolControlSignal::EscalateRecover(reason) => {
@@ -490,6 +908,8 @@ impl Orchestrator {
                             self.phase = Phase::Failed;
                             final_summary = format!("Exceeded max_recoveries: {reason}");
                         }
+                        plan_review_due = false;
+                        plan_review_notice_sent = false;
                         phase_changed = true;
                     }
                     ToolControlSignal::TaskComplete(summary) => {
@@ -537,6 +957,15 @@ impl Orchestrator {
                     ToolControlSignal::None => {}
                 }
 
+                self.transcript.record_step(
+                    "MODEL",
+                    "GENERIC",
+                    Some(&endpoint.model),
+                    None,
+                    None,
+                    None,
+                    &observation_text,
+                );
                 self.trace.log(
                     "tool_result",
                     self.phase,
@@ -572,6 +1001,8 @@ impl Orchestrator {
                 }
             }
 
+            self.save_snapshot();
+
             if matches!(self.phase, Phase::Done | Phase::Failed) {
                 break;
             }
@@ -604,6 +1035,8 @@ impl Orchestrator {
                         final_summary = format!("Exceeded max_recoveries after: {reason}");
                         break;
                     }
+                    plan_review_due = false;
+                    plan_review_notice_sent = false;
                     consecutive_edit_rejections = 0;
                     consecutive_test_failures = 0;
                 }
@@ -618,6 +1051,7 @@ impl Orchestrator {
             );
         }
 
+        self.save_snapshot();
         self.trace.stats.egress_blocked = self.egress_proxy.blocked_count();
         self.trace.log(
             "session_end",
@@ -642,6 +1076,24 @@ impl Orchestrator {
         Ok(outcome)
     }
 
+    fn save_snapshot(&self) {
+        let snap = SessionSnapshot {
+            session_id: self.session_id.clone(),
+            goal: self.goal.clone(),
+            phase: self.phase,
+            focus: self.focus.clone(),
+            steps: self.steps.clone(),
+            plan: self.plan.clone(),
+            exec_invocations_since_review: self.exec_invocations_since_review,
+            transcript_step_index: self.transcript.next_step_index(),
+            epoch: self.ctx.epoch,
+            turns: self.ctx.turns().to_vec(),
+            created_ms: self.created_ms,
+            updated_ms: now_ms(),
+        };
+        let _ = snap.save_atomic(&self.session_dir);
+    }
+
     async fn transition_to_recover(
         &mut self,
         reason: &str,
@@ -660,7 +1112,7 @@ impl Orchestrator {
             .unwrap_or_else(|_| "(git diff unavailable)".to_owned());
         let diff_trimmed: String = diff.chars().take(4000).collect();
         self.ctx.append_user(format!(
-            "RECOVER MODE TRIGGERED ({reason}). Review the failure trace above and current git diff below, then invoke `plan_submit` with a revised plan:\n```diff\n{diff_trimmed}\n```"
+            "RECOVER MODE TRIGGERED ({reason}). Review the failure trace above and current git diff below, then invoke `exit_plan_mode` (or `plan_submit`) with a revised plan:\n```diff\n{diff_trimmed}\n```"
         ));
         Ok(())
     }
@@ -723,10 +1175,12 @@ impl Orchestrator {
             .as_ref()
             .map(PlanArtifact::to_todo_markdown)
             .unwrap_or_default();
-        let allowed_tool_names = tools_for_phase(
+        let allowed_tool_names = tools_for_phase_filtered(
             &self.executor.specs,
             self.phase,
             self.options.is_swarm_worker,
+            self.options.read_only_only,
+            false,
         )
         .into_iter()
         .map(|t| t.name.clone())
@@ -741,6 +1195,10 @@ impl Orchestrator {
             pinned_rules: self.executor.skills.pinned_rules.clone(),
             todo_markdown,
             allowed_tool_names,
+            focus: self.focus.clone(),
+            steps: self.steps.clone(),
+            active_background_tasks: self.tasks.active_non_daemon_count(),
+            active_subagents: self.subagents.active_working_count(),
         }
     }
 }

@@ -1,0 +1,485 @@
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use crate::config::Config;
+use crate::orchestrator::state::{Orchestrator, OrchestratorOptions};
+use crate::runtime::interaction::SharedInteraction;
+use crate::runtime::messaging::{AgentMessage, MessageHub, MessagePriority, now_ms};
+use crate::sandbox::policy::SharedApprover;
+use crate::tools::git::{create_worktree, remove_worktree};
+use crate::types::Phase;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentTypeDef {
+    pub name: String,
+    pub description: String,
+    pub system_prompt: String,
+    pub enable_write_tools: bool,
+    #[serde(default)]
+    pub enable_subagent_tools: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentState {
+    Working,
+    Waiting,
+    Killed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentInfo {
+    pub conversation_id: String,
+    pub type_name: String,
+    pub role: String,
+    pub state: SubagentState,
+    pub workspace_mode: String,
+    pub worktree_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct InvokeSubagentRequest {
+    pub parent_id: String,
+    pub type_name: String,
+    pub role: String,
+    pub prompt: String,
+    pub workspace: String,
+}
+
+struct SubagentEntry {
+    info: SubagentInfo,
+    kill_tx: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmBoardEntry {
+    pub timestamp_ms: u128,
+    pub sender: String,
+    pub text: String,
+    pub mentions: Vec<String>,
+}
+
+/// Shared append-only `/swarm` message board persisting coordinator and worker updates.
+#[derive(Clone)]
+pub struct SwarmBoard {
+    board_path: PathBuf,
+    entries: Arc<Mutex<Vec<SwarmBoardEntry>>>,
+}
+
+impl SwarmBoard {
+    #[must_use]
+    pub fn new(board_path: PathBuf) -> Self {
+        if let Some(p) = board_path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        Self {
+            board_path,
+            entries: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn post(&self, sender: &str, text: &str) -> SwarmBoardEntry {
+        let mentions = text
+            .split_whitespace()
+            .filter_map(|tok| tok.strip_prefix('@'))
+            .map(|m| m.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_'))
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let entry = SwarmBoardEntry {
+            timestamp_ms: now_ms(),
+            sender: sender.to_owned(),
+            text: text.to_owned(),
+            mentions,
+        };
+        if let Ok(line) = serde_json::to_string(&entry)
+            && let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.board_path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(entry.clone());
+        entry
+    }
+
+    #[must_use]
+    pub fn history(&self, limit: usize) -> Vec<SwarmBoardEntry> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let start = guard.len().saturating_sub(limit);
+        guard[start..].to_vec()
+    }
+}
+
+/// Manages persistent Antigravity-style subagents (`research`, `worker`, or custom types)
+/// communicating asynchronously via `MessageHub` without polling.
+pub struct SubagentManager {
+    config: Config,
+    worktree: PathBuf,
+    repo_root: PathBuf,
+    hub: MessageHub,
+    approver: SharedApprover,
+    interaction: SharedInteraction,
+    types: Mutex<BTreeMap<String, SubagentTypeDef>>,
+    agents: Arc<Mutex<BTreeMap<String, SubagentEntry>>>,
+    pub board: SwarmBoard,
+}
+
+impl SubagentManager {
+    #[must_use]
+    pub fn new(
+        config: Config,
+        worktree: PathBuf,
+        repo_root: PathBuf,
+        session_dir: PathBuf,
+        hub: MessageHub,
+        approver: SharedApprover,
+        interaction: SharedInteraction,
+    ) -> Self {
+        let mut types = BTreeMap::new();
+        types.insert(
+            "research".to_owned(),
+            SubagentTypeDef {
+                name: "research".to_owned(),
+                description: "Read-only codebase researcher and verification analyzer".to_owned(),
+                system_prompt: "You are a read-only research subagent. Inspect files and return a concise, verified answer using `task_complete` or plain text.".to_owned(),
+                enable_write_tools: false,
+                enable_subagent_tools: false,
+            },
+        );
+        types.insert(
+            "worker".to_owned(),
+            SubagentTypeDef {
+                name: "worker".to_owned(),
+                description: "Read-write implementation worker for isolated subtasks".to_owned(),
+                system_prompt: "You are an implementation worker subagent. Make scoped edits, run verification, and finish with `task_complete`.".to_owned(),
+                enable_write_tools: true,
+                enable_subagent_tools: false,
+            },
+        );
+
+        Self {
+            config,
+            worktree,
+            repo_root,
+            hub,
+            approver,
+            interaction,
+            types: Mutex::new(types),
+            agents: Arc::new(Mutex::new(BTreeMap::new())),
+            board: SwarmBoard::new(session_dir.join("swarm_board.jsonl")),
+        }
+    }
+
+    pub fn define_type(&self, def: SubagentTypeDef) {
+        self.types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(def.name.clone(), def);
+    }
+
+    pub fn get_type(&self, name: &str) -> Option<SubagentTypeDef> {
+        self.types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
+
+    pub async fn invoke(&self, req: InvokeSubagentRequest) -> Result<SubagentInfo> {
+        let type_def = self
+            .get_type(&req.type_name)
+            .with_context(|| format!("unknown subagent type `{}`", req.type_name))?;
+
+        let short = Uuid::new_v4().to_string()[..8].to_owned();
+        let conversation_id = format!("sub-{short}");
+        let workspace_mode = if req.workspace == "worktree" || req.workspace == "branch" {
+            "worktree".to_owned()
+        } else {
+            "inherit".to_owned()
+        };
+
+        let sub_wt = if workspace_mode == "worktree" {
+            let wt = self
+                .repo_root
+                .join(".dubu-kimchi")
+                .join("worktrees")
+                .join(&conversation_id);
+            let branch = format!("subagent/{conversation_id}");
+            create_worktree(&self.repo_root, &wt, &branch, "HEAD").await?;
+            wt
+        } else {
+            self.worktree.clone()
+        };
+
+        self.hub.register_inbox(&conversation_id);
+        let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
+
+        let info = SubagentInfo {
+            conversation_id: conversation_id.clone(),
+            type_name: type_def.name.clone(),
+            role: req.role.clone(),
+            state: SubagentState::Working,
+            workspace_mode: workspace_mode.clone(),
+            worktree_path: sub_wt.clone(),
+        };
+
+        {
+            let mut guard = self
+                .agents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(
+                conversation_id.clone(),
+                SubagentEntry {
+                    info: info.clone(),
+                    kill_tx: Some(kill_tx),
+                },
+            );
+        }
+
+        self.board.post(
+            &req.parent_id,
+            &format!("@{} [{}]: {}", conversation_id, req.role, req.prompt),
+        );
+
+        let cfg = self.config.clone();
+        let approver = Arc::clone(&self.approver);
+        let interaction = Arc::clone(&self.interaction);
+        let hub = self.hub.clone();
+        let agents = Arc::clone(&self.agents);
+        let board = self.board.clone();
+        let cid = conversation_id.clone();
+        let role = req.role.clone();
+        let parent_id = req.parent_id.clone();
+        let initial_phase = if type_def.enable_write_tools {
+            Phase::Exec
+        } else {
+            Phase::Plan
+        };
+        let initial_prompt = format!(
+            "[Subagent Role: {} ({})]\n{}\n\nTask:\n{}",
+            req.role, type_def.name, type_def.system_prompt, req.prompt
+        );
+
+        tokio::spawn(async move {
+            let orch_res = Orchestrator::create_with_runtime(
+                cfg,
+                &sub_wt,
+                approver,
+                interaction,
+                OrchestratorOptions {
+                    plan_only: false,
+                    stream: false,
+                    thinking_override: None,
+                    start_phase: initial_phase,
+                    is_swarm_worker: false,
+                    read_only_only: !type_def.enable_write_tools,
+                    worker_output_schema: None,
+                    session_id: Some(cid.clone()),
+                },
+                Some(hub.clone()),
+            )
+            .await;
+
+            let mut orch = match orch_res {
+                Ok(o) => o,
+                Err(e) => {
+                    hub.post(AgentMessage::new(
+                        cid.clone(),
+                        parent_id.clone(),
+                        MessagePriority::High,
+                        format!("Subagent `{role}` failed to start"),
+                        format!("Error: {e}"),
+                        false,
+                    ));
+                    if let Some(entry) = agents
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_mut(&cid)
+                    {
+                        entry.info.state = SubagentState::Killed;
+                        entry.kill_tx = None;
+                    }
+                    return;
+                }
+            };
+
+            let mut next_prompt = Some(initial_prompt);
+            let mut reply_target = parent_id.clone();
+
+            loop {
+                if let Some(prompt_str) = next_prompt.take() {
+                    if let Some(entry) = agents
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_mut(&cid)
+                    {
+                        entry.info.state = SubagentState::Working;
+                    }
+
+                    orch.phase = initial_phase;
+                    let res = tokio::select! {
+                        _ = &mut kill_rx => {
+                            break;
+                        }
+                        r = orch.run_task_boxed(&prompt_str, None) => r,
+                    };
+
+                    let content = match res {
+                        Ok(outcome) => outcome.summary,
+                        Err(e) => format!("Subagent error: {e}"),
+                    };
+
+                    board.post(&cid, &format!("@{reply_target} {content}"));
+                    hub.post(AgentMessage::new(
+                        cid.clone(),
+                        reply_target.clone(),
+                        MessagePriority::High,
+                        format!("Subagent `{role}` ({cid}) finished"),
+                        content,
+                        false,
+                    ));
+
+                    if let Some(entry) = agents
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_mut(&cid)
+                    {
+                        entry.info.state = SubagentState::Waiting;
+                    }
+                }
+
+                // Sleep reactively at zero CPU until parent sends a follow-up or kills us.
+                tokio::select! {
+                    _ = &mut kill_rx => break,
+                    msg_opt = hub.recv_next(&cid) => {
+                        let Some(msg) = msg_opt else { break };
+                        reply_target = msg.sender;
+                        next_prompt = Some(msg.content);
+                    }
+                }
+            }
+
+            if let Some(entry) = agents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_mut(&cid)
+            {
+                entry.info.state = SubagentState::Killed;
+                entry.kill_tx = None;
+            }
+        });
+
+        Ok(info)
+    }
+
+    pub fn send_message(&self, sender_id: &str, recipient_id: &str, message: &str) -> Result<()> {
+        {
+            let guard = self
+                .agents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = guard
+                .get(recipient_id)
+                .with_context(|| format!("unknown subagent `{recipient_id}`"))?;
+            if entry.info.state == SubagentState::Killed {
+                bail!("subagent `{recipient_id}` has been killed");
+            }
+        }
+        self.board
+            .post(sender_id, &format!("@{recipient_id} {message}"));
+        self.hub.post(AgentMessage::new(
+            sender_id.to_owned(),
+            recipient_id.to_owned(),
+            MessagePriority::Normal,
+            format!("Message from `{sender_id}`"),
+            message.to_owned(),
+            false,
+        ));
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn list(&self) -> Vec<SubagentInfo> {
+        self.agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(|e| e.info.clone())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn active_working_count(&self) -> usize {
+        self.agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|e| e.info.state == SubagentState::Working)
+            .count()
+    }
+
+    pub async fn kill(&self, ids: &[String]) -> Vec<String> {
+        struct CleanupItem {
+            worktree: PathBuf,
+            kill_tx: Option<oneshot::Sender<()>>,
+        }
+        let mut killed = Vec::new();
+        let mut to_cleanup: Vec<CleanupItem> = Vec::new();
+        {
+            let mut guard = self
+                .agents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in ids {
+                if let Some(entry) = guard.get_mut(id) {
+                    entry.info.state = SubagentState::Killed;
+                    let tx = entry.kill_tx.take();
+                    if entry.info.workspace_mode == "worktree" {
+                        to_cleanup.push(CleanupItem {
+                            worktree: entry.info.worktree_path.clone(),
+                            kill_tx: tx,
+                        });
+                    } else if let Some(sender) = tx {
+                        let _ = sender.send(());
+                    }
+                    killed.push(id.clone());
+                }
+            }
+        }
+        for item in to_cleanup {
+            if let Some(sender) = item.kill_tx {
+                let _ = sender.send(());
+            }
+            let _ = remove_worktree(&self.repo_root, &item.worktree).await;
+        }
+        killed
+    }
+
+    pub async fn kill_all(&self) -> Vec<String> {
+        let ids: Vec<String> = self
+            .agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        self.kill(&ids).await
+    }
+}

@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::context::sanitize::sanitize_untrusted_text;
+use crate::runtime::artifacts::ArtifactStore;
+use crate::runtime::interaction::{ArtifactFeedbackDecision, SharedInteraction};
+use crate::runtime::messaging::MessageHub;
+use crate::runtime::subagents::{InvokeSubagentRequest, SubagentManager, SubagentTypeDef};
+use crate::runtime::tasks::{SpawnCommandResult, TaskManager};
 use crate::sandbox::os::SandboxedRunner;
 use crate::sandbox::policy::{
     ApprovalDecision, ApprovalRequest, SharedApprover, classify_shell_command,
@@ -19,7 +24,10 @@ use crate::tools::lsp::code_diagnostics;
 use crate::tools::outline::extract_outline;
 use crate::tools::search::{fs_glob, fs_grep, fs_read};
 use crate::tools::skills::SkillCatalog;
-use crate::types::{Phase, PlanArtifact, RiskTier, ToolInvocation, ToolSpec};
+use crate::types::{
+    ArtifactMetadata, Phase, PlanArtifact, PlanStep, QuestionSpec, RiskTier, ToolInvocation,
+    ToolSpec,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwarmTaskInput {
@@ -32,10 +40,24 @@ pub struct SwarmTaskInput {
 pub enum ToolControlSignal {
     None,
     SubmitPlan(PlanArtifact),
+    ExitPlanMode(PlanArtifact),
+    EnterPlanMode(String),
+    UpdateSteps(Vec<PlanStep>),
+    UpdateFocus(String),
+    ArtifactWritten {
+        path: PathBuf,
+        metadata: ArtifactMetadata,
+        feedback: Option<String>,
+    },
     EscalateRecover(String),
     TaskComplete(String),
     DispatchSwarm(Vec<SwarmTaskInput>),
     SubmitResults(Value),
+    SubagentChanged {
+        conversation_id: String,
+        role: String,
+        state: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -218,17 +240,232 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "shell_exec".to_owned(),
-            description: "Run a shell command inside the OS-sandboxed worktree.".to_owned(),
+            description: "Run a shell command inside the OS-sandboxed worktree (supports optional `wait_ms` / `is_daemon` backgrounding).".to_owned(),
             parameters: json!({
                 "type": "object",
                 "required": ["command"],
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout_secs": {"type": "integer", "minimum": 1}
+                    "timeout_secs": {"type": "integer", "minimum": 1},
+                    "wait_ms": {"type": "integer", "minimum": 50, "maximum": 10000},
+                    "is_daemon": {"type": "boolean"},
+                    "notification_timeout_secs": {"type": "integer", "minimum": 1},
+                    "summary": {"type": "string"}
                 }
             }),
             risk_tier: RiskTier::Tier2ScopedWrite,
             allowed_phases: vec![Phase::Exec],
+        },
+        ToolSpec {
+            name: "update_steps".to_owned(),
+            description: "Replace the live task checklist shown to the user (statuses: pending, in_progress, done, skipped, failed).".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "required": ["steps"],
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["title", "status"],
+                            "properties": {
+                                "title": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]},
+                                "target_files": {"type": "array", "items": {"type": "string"}}
+                            }
+                        }
+                    }
+                }
+            }),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
+        },
+        ToolSpec {
+            name: "update_focus".to_owned(),
+            description: "Update the concise high-level live status phrase shown to the user.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "required": ["focus"],
+                "properties": {
+                    "focus": {"type": "string"}
+                }
+            }),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
+        },
+        ToolSpec {
+            name: "exit_plan_mode".to_owned(),
+            description: "Exit PLAN/RECOVER and hand off the finalized plan to EXEC.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "required": ["plan"],
+                "properties": {
+                    "plan": {"type": "string"},
+                    "goal": {"type": "string"},
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["title", "status"],
+                            "properties": {
+                                "title": {"type": "string"},
+                                "status": {"type": "string"},
+                                "target_files": {"type": "array", "items": {"type": "string"}}
+                            }
+                        }
+                    },
+                    "replan_conditions": {"type": "array", "items": {"type": "string"}}
+                }
+            }),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![Phase::Plan, Phase::Recover],
+        },
+        ToolSpec {
+            name: "enter_plan_mode".to_owned(),
+            description: "Hand back from EXEC to PLAN for design decision or periodic plan review.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "required": ["reason"],
+                "properties": {
+                    "reason": {"type": "string"}
+                }
+            }),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![Phase::Exec],
+        },
+        ToolSpec {
+            name: "ask_question".to_owned(),
+            description: "Ask the user one or more structured multiple-choice questions and wait for answers.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "required": ["questions"],
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["question", "options"],
+                            "properties": {
+                                "question": {"type": "string"},
+                                "options": {"type": "array", "items": {"type": "string"}},
+                                "is_multi_select": {"type": "boolean"}
+                            }
+                        }
+                    }
+                }
+            }),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
+        },
+        ToolSpec {
+            name: "artifact_write".to_owned(),
+            description: "Write a Markdown artifact in the session artifacts directory and optionally request user review feedback.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "required": ["name", "content", "summary"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "content": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "user_facing": {"type": "boolean"},
+                    "request_feedback": {"type": "boolean"}
+                }
+            }),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
+        },
+        ToolSpec {
+            name: "manage_task".to_owned(),
+            description: "List, inspect, send stdin to, or kill background tasks and scheduled jobs.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "status", "send_input", "kill"]},
+                    "task_id": {"type": "string"},
+                    "input": {"type": "string"}
+                }
+            }),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
+        },
+        ToolSpec {
+            name: "schedule".to_owned(),
+            description: "Schedule a one-shot timer (with optional early cancellation condition) or a 5-field UTC cron job.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "required": ["prompt"],
+                "properties": {
+                    "duration_seconds": {"type": "integer", "minimum": 1},
+                    "cron_expression": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "timer_condition": {"type": "string"},
+                    "max_iterations": {"type": "integer", "minimum": 1},
+                    "is_daemon": {"type": "boolean"}
+                }
+            }),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
+        },
+        ToolSpec {
+            name: "subagent_define".to_owned(),
+            description: "Define a reusable custom subagent type.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "required": ["name", "description", "system_prompt"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "system_prompt": {"type": "string"},
+                    "enable_write_tools": {"type": "boolean"}
+                }
+            }),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
+        },
+        ToolSpec {
+            name: "subagent_invoke".to_owned(),
+            description: "Launch a persistent background subagent (`research`, `worker`, or custom type) that notifies via MessageHub.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "required": ["type_name", "role", "prompt"],
+                "properties": {
+                    "type_name": {"type": "string"},
+                    "role": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "workspace": {"type": "string", "enum": ["inherit", "worktree", "branch"]}
+                }
+            }),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
+        },
+        ToolSpec {
+            name: "subagent_message".to_owned(),
+            description: "Send a follow-up message to an existing subagent conversationId.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "required": ["recipient", "message"],
+                "properties": {
+                    "recipient": {"type": "string"},
+                    "message": {"type": "string"}
+                }
+            }),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
+        },
+        ToolSpec {
+            name: "subagent_manage".to_owned(),
+            description: "List active subagents or terminate specific/all subagents.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "kill", "kill_all"]},
+                    "conversation_ids": {"type": "array", "items": {"type": "string"}}
+                }
+            }),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
         },
         ToolSpec {
             name: "swarm_dispatch".to_owned(),
@@ -300,9 +537,30 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
 
 #[must_use]
 pub fn tools_for_phase(all: &[ToolSpec], phase: Phase, is_swarm_worker: bool) -> Vec<&ToolSpec> {
+    tools_for_phase_filtered(all, phase, is_swarm_worker, false, false)
+}
+
+#[must_use]
+pub fn tools_for_phase_filtered(
+    all: &[ToolSpec],
+    phase: Phase,
+    is_swarm_worker: bool,
+    read_only_only: bool,
+    plan_review_due: bool,
+) -> Vec<&ToolSpec> {
+    if plan_review_due && phase == Phase::Exec {
+        return all
+            .iter()
+            .filter(|t| t.name == "enter_plan_mode" || t.name == "escalate_recover")
+            .collect();
+    }
+
     all.iter()
         .filter(|t| {
             if !t.allowed_phases.contains(&phase) {
+                return false;
+            }
+            if read_only_only && t.risk_tier != RiskTier::Tier1ReadOnly {
                 return false;
             }
             if is_swarm_worker && (t.name == "swarm_dispatch" || t.name == "task_complete") {
@@ -317,19 +575,32 @@ pub fn tools_for_phase(all: &[ToolSpec], phase: Phase, is_swarm_worker: bool) ->
 }
 
 pub struct ToolExecutor {
+    pub agent_id: String,
     pub worktree: PathBuf,
     pub specs: Vec<ToolSpec>,
     pub skills: SkillCatalog,
     pub approver: SharedApprover,
+    pub interaction: SharedInteraction,
     pub runner: SandboxedRunner,
     pub proxy_url: Option<String>,
     pub lsp_command: Option<Vec<String>>,
     pub max_output_chars: usize,
     pub is_swarm_worker: bool,
+    pub read_only_only: bool,
+    pub hub: MessageHub,
+    pub tasks: TaskManager,
+    pub artifacts: ArtifactStore,
+    pub subagents: std::sync::Arc<SubagentManager>,
+    pub default_wait_ms: Option<u64>,
 }
 
 impl ToolExecutor {
-    pub async fn execute(&self, phase: Phase, call: &ToolInvocation) -> ToolExecutionResult {
+    pub async fn execute(
+        &self,
+        phase: Phase,
+        plan_review_due: bool,
+        call: &ToolInvocation,
+    ) -> ToolExecutionResult {
         let Some(spec) = self.specs.iter().find(|s| s.name == call.name) else {
             return ToolExecutionResult {
                 output: format!("Error: unknown tool `{}`", call.name),
@@ -341,13 +612,24 @@ impl ToolExecutor {
             };
         };
 
-        let allowed = tools_for_phase(&self.specs, phase, self.is_swarm_worker);
+        let allowed = tools_for_phase_filtered(
+            &self.specs,
+            phase,
+            self.is_swarm_worker,
+            self.read_only_only,
+            plan_review_due,
+        );
         if !allowed.iter().any(|t| t.name == spec.name) {
             return ToolExecutionResult {
                 output: format!(
-                    "Error: tool `{}` is not permitted in phase {}",
+                    "Error: tool `{}` is not permitted in phase {}{}",
                     call.name,
-                    phase.as_str()
+                    phase.as_str(),
+                    if plan_review_due {
+                        " (plan review due: call enter_plan_mode)"
+                    } else {
+                        ""
+                    }
                 ),
                 target_hint: None,
                 is_error: true,
@@ -368,6 +650,31 @@ impl ToolExecutor {
             "git_log" => self.exec_git_log(&call.arguments).await,
             "skill_load" => self.exec_skill_load(&call.arguments),
             "plan_submit" => self.exec_plan_submit(&call.arguments),
+            "exit_plan_mode" => self.exec_exit_plan_mode(&call.arguments),
+            "enter_plan_mode" => {
+                let reason = call.arguments["reason"]
+                    .as_str()
+                    .unwrap_or("plan review requested")
+                    .to_owned();
+                ToolExecutionResult {
+                    output: format!("Handing back to PLAN mode: {reason}"),
+                    target_hint: None,
+                    is_error: false,
+                    is_edit_rejection: false,
+                    is_test_failure: false,
+                    control: ToolControlSignal::EnterPlanMode(reason),
+                }
+            }
+            "update_steps" => self.exec_update_steps(&call.arguments),
+            "update_focus" => self.exec_update_focus(&call.arguments),
+            "ask_question" => self.exec_ask_question(&call.arguments).await,
+            "artifact_write" => self.exec_artifact_write(&call.arguments).await,
+            "manage_task" => self.exec_manage_task(&call.arguments).await,
+            "schedule" => self.exec_schedule(&call.arguments),
+            "subagent_define" => self.exec_subagent_define(&call.arguments),
+            "subagent_invoke" => self.exec_subagent_invoke(phase, &call.arguments).await,
+            "subagent_message" => self.exec_subagent_message(&call.arguments),
+            "subagent_manage" => self.exec_subagent_manage(&call.arguments).await,
             "fs_edit" => self.exec_fs_edit(&call.arguments).await,
             "shell_exec" => self.exec_shell_exec(&call.arguments).await,
             "swarm_dispatch" => self.exec_swarm_dispatch(&call.arguments),
@@ -721,6 +1028,18 @@ impl ToolExecutor {
             .and_then(Value::as_u64)
             .unwrap_or(60)
             .clamp(1, 600);
+        let wait_ms = args
+            .get("wait_ms")
+            .and_then(Value::as_u64)
+            .or(self.default_wait_ms);
+        let is_daemon = args
+            .get("is_daemon")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let notif_timeout = args
+            .get("notification_timeout_secs")
+            .and_then(Value::as_u64);
+        let summary = args.get("summary").and_then(Value::as_str);
 
         let risk = classify_shell_command(cmd, &self.worktree);
         let decision = self
@@ -753,16 +1072,21 @@ impl ToolExecutor {
         }
 
         match self
-            .runner
-            .run_command(
+            .tasks
+            .spawn_or_run(
                 cmd,
+                summary,
                 &self.worktree,
                 Duration::from_secs(timeout_secs),
                 self.proxy_url.as_deref(),
+                wait_ms,
+                is_daemon,
+                notif_timeout,
+                &self.agent_id,
             )
             .await
         {
-            Ok(out) => {
+            Ok(SpawnCommandResult::Finished(out)) => {
                 let clean_stdout = sanitize_untrusted_text(&out.stdout).clean;
                 let clean_stderr = sanitize_untrusted_text(&out.stderr).clean;
                 let failed = out.timed_out || out.exit_code != 0;
@@ -784,6 +1108,18 @@ impl ToolExecutor {
                     control: ToolControlSignal::None,
                 }
             }
+            Ok(SpawnCommandResult::Backgrounded {
+                task_id,
+                log_path,
+                initial_log,
+            }) => ok_res(
+                self.bound_output(format!(
+                    "Command moved to background: task_id={task_id} is_daemon={is_daemon}\nlog={}\ninitial_output:\n{}",
+                    log_path.display(),
+                    initial_log
+                )),
+                Some(task_id),
+            ),
             Err(e) => ToolExecutionResult {
                 output: format!("shell_exec spawn error: {e}"),
                 target_hint: Some(cmd.chars().take(60).collect()),
@@ -792,6 +1128,383 @@ impl ToolExecutor {
                 is_test_failure: true,
                 control: ToolControlSignal::None,
             },
+        }
+    }
+
+    fn exec_update_steps(&self, args: &Value) -> ToolExecutionResult {
+        let steps_val = args.get("steps").cloned().unwrap_or_else(|| json!([]));
+        match serde_json::from_value::<Vec<PlanStep>>(steps_val) {
+            Ok(steps) => {
+                let count = steps.len();
+                ToolExecutionResult {
+                    output: format!("Updated checklist with {count} step(s)."),
+                    target_hint: Some("todo.md".to_owned()),
+                    is_error: false,
+                    is_edit_rejection: false,
+                    is_test_failure: false,
+                    control: ToolControlSignal::UpdateSteps(steps),
+                }
+            }
+            Err(e) => err_res(format!("update_steps invalid schema: {e}"), None),
+        }
+    }
+
+    fn exec_update_focus(&self, args: &Value) -> ToolExecutionResult {
+        let Some(focus) = args.get("focus").and_then(Value::as_str) else {
+            return err_res("update_focus requires string `focus`", None);
+        };
+        ToolExecutionResult {
+            output: format!("Focus updated: {focus}"),
+            target_hint: None,
+            is_error: false,
+            is_edit_rejection: false,
+            is_test_failure: false,
+            control: ToolControlSignal::UpdateFocus(focus.to_owned()),
+        }
+    }
+
+    fn exec_exit_plan_mode(&self, args: &Value) -> ToolExecutionResult {
+        let Some(plan_text) = args.get("plan").and_then(Value::as_str) else {
+            return err_res("exit_plan_mode requires string `plan`", None);
+        };
+        let goal = args
+            .get("goal")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let steps: Vec<PlanStep> = args
+            .get("steps")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let replan_conditions = args
+            .get("replan_conditions")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let plan = PlanArtifact {
+            goal,
+            summary: plan_text.to_owned(),
+            steps,
+            replan_conditions,
+        };
+        ToolExecutionResult {
+            output: "Plan approved; transitioning to EXEC mode.".to_owned(),
+            target_hint: Some("artifacts/plan.md".to_owned()),
+            is_error: false,
+            is_edit_rejection: false,
+            is_test_failure: false,
+            control: ToolControlSignal::ExitPlanMode(plan),
+        }
+    }
+
+    async fn exec_ask_question(&self, args: &Value) -> ToolExecutionResult {
+        let q_val = args.get("questions").cloned().unwrap_or_else(|| json!([]));
+        let questions: Vec<QuestionSpec> = match serde_json::from_value(q_val) {
+            Ok(q) if !Vec::<QuestionSpec>::is_empty(&q) => q,
+            Ok(_) => return err_res("ask_question requires non-empty `questions`", None),
+            Err(e) => return err_res(format!("ask_question invalid schema: {e}"), None),
+        };
+        let answers = self.interaction.ask(questions).await;
+        ok_res(
+            serde_json::to_string_pretty(&answers).unwrap_or_default(),
+            None,
+        )
+    }
+
+    async fn exec_artifact_write(&self, args: &Value) -> ToolExecutionResult {
+        let Some(name) = args.get("name").and_then(Value::as_str) else {
+            return err_res("artifact_write requires string `name`", None);
+        };
+        let Some(content) = args.get("content").and_then(Value::as_str) else {
+            return err_res("artifact_write requires string `content`", None);
+        };
+        let summary = args
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("Artifact");
+        let user_facing = args
+            .get("user_facing")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let request_feedback = args
+            .get("request_feedback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        match self
+            .artifacts
+            .write_artifact(name, content, summary, user_facing, request_feedback)
+        {
+            Ok((path, meta)) => {
+                let feedback = if request_feedback {
+                    match self.interaction.review(&path, &meta).await {
+                        ArtifactFeedbackDecision::Proceed => None,
+                        ArtifactFeedbackDecision::Feedback(fb) => Some(fb),
+                    }
+                } else {
+                    None
+                };
+                let msg = if let Some(ref fb) = feedback {
+                    format!("Wrote artifact {} with user feedback: {fb}", path.display())
+                } else {
+                    format!("Wrote artifact {}", path.display())
+                };
+                ToolExecutionResult {
+                    output: msg,
+                    target_hint: Some(name.to_owned()),
+                    is_error: false,
+                    is_edit_rejection: false,
+                    is_test_failure: false,
+                    control: ToolControlSignal::ArtifactWritten {
+                        path,
+                        metadata: meta,
+                        feedback,
+                    },
+                }
+            }
+            Err(e) => err_res(format!("artifact_write error: {e}"), Some(name.to_owned())),
+        }
+    }
+
+    async fn exec_manage_task(&self, args: &Value) -> ToolExecutionResult {
+        let Some(action) = args.get("action").and_then(Value::as_str) else {
+            return err_res("manage_task requires string `action`", None);
+        };
+        match action {
+            "list" => ok_res(
+                serde_json::to_string_pretty(&self.tasks.list()).unwrap_or_default(),
+                None,
+            ),
+            "status" => {
+                let Some(tid) = args.get("task_id").and_then(Value::as_str) else {
+                    return err_res("manage_task status requires `task_id`", None);
+                };
+                match self.tasks.status(tid) {
+                    Ok((info, tail)) => ok_res(
+                        self.bound_output(format!(
+                            "{}\n--- log tail ---\n{tail}",
+                            serde_json::to_string_pretty(&info).unwrap_or_default()
+                        )),
+                        Some(tid.to_owned()),
+                    ),
+                    Err(e) => err_res(format!("manage_task error: {e}"), Some(tid.to_owned())),
+                }
+            }
+            "send_input" => {
+                let Some(tid) = args.get("task_id").and_then(Value::as_str) else {
+                    return err_res("manage_task send_input requires `task_id`", None);
+                };
+                let input = args
+                    .get("input")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.tasks.send_input(tid, input).await {
+                    Ok(()) => ok_res(format!("Sent input to `{tid}`."), Some(tid.to_owned())),
+                    Err(e) => err_res(format!("manage_task error: {e}"), Some(tid.to_owned())),
+                }
+            }
+            "kill" => {
+                let Some(tid) = args.get("task_id").and_then(Value::as_str) else {
+                    return err_res("manage_task kill requires `task_id`", None);
+                };
+                match self.tasks.kill(tid) {
+                    Ok(()) => ok_res(format!("Killed task `{tid}`."), Some(tid.to_owned())),
+                    Err(e) => err_res(format!("manage_task error: {e}"), Some(tid.to_owned())),
+                }
+            }
+            other => err_res(format!("unknown manage_task action `{other}`"), None),
+        }
+    }
+
+    fn exec_schedule(&self, args: &Value) -> ToolExecutionResult {
+        let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
+            return err_res("schedule requires string `prompt`", None);
+        };
+        if let Some(secs) = args.get("duration_seconds").and_then(Value::as_u64) {
+            let cond = args
+                .get("timer_condition")
+                .and_then(Value::as_str)
+                .unwrap_or("never");
+            let tid =
+                self.tasks
+                    .schedule_timer(secs.max(1), prompt.to_owned(), cond, &self.agent_id);
+            return ok_res(
+                format!("Scheduled timer `{tid}` for {secs}s (condition={cond})."),
+                Some(tid),
+            );
+        }
+        if let Some(cron) = args.get("cron_expression").and_then(Value::as_str) {
+            let max_iter = args
+                .get("max_iterations")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let is_daemon = args
+                .get("is_daemon")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return match self.tasks.schedule_cron(
+                cron,
+                prompt.to_owned(),
+                max_iter,
+                is_daemon,
+                &self.agent_id,
+            ) {
+                Ok(tid) => ok_res(
+                    format!("Scheduled cron `{tid}` (`{cron}`, is_daemon={is_daemon})."),
+                    Some(tid),
+                ),
+                Err(e) => err_res(format!("schedule cron error: {e}"), None),
+            };
+        }
+        err_res(
+            "schedule requires either `duration_seconds` or `cron_expression`",
+            None,
+        )
+    }
+
+    fn exec_subagent_define(&self, args: &Value) -> ToolExecutionResult {
+        let Some(name) = args.get("name").and_then(Value::as_str) else {
+            return err_res("subagent_define requires `name`", None);
+        };
+        let description = args
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let system_prompt = args
+            .get("system_prompt")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let enable_write_tools = args
+            .get("enable_write_tools")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.subagents.define_type(SubagentTypeDef {
+            name: name.to_owned(),
+            description,
+            system_prompt,
+            enable_write_tools,
+            enable_subagent_tools: false,
+        });
+        ok_res(
+            format!("Defined subagent type `{name}`."),
+            Some(name.to_owned()),
+        )
+    }
+
+    async fn exec_subagent_invoke(&self, phase: Phase, args: &Value) -> ToolExecutionResult {
+        let Some(type_name) = args.get("type_name").and_then(Value::as_str) else {
+            return err_res("subagent_invoke requires `type_name`", None);
+        };
+        let role = args
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or(type_name);
+        let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
+            return err_res("subagent_invoke requires `prompt`", None);
+        };
+        let workspace = args
+            .get("workspace")
+            .and_then(Value::as_str)
+            .unwrap_or("inherit");
+
+        if (phase != Phase::Exec || self.read_only_only)
+            && let Some(def) = self.subagents.get_type(type_name)
+            && def.enable_write_tools
+        {
+            return err_res(
+                format!(
+                    "subagent type `{type_name}` enables write tools and cannot be invoked in {} phase",
+                    phase.as_str()
+                ),
+                Some(type_name.to_owned()),
+            );
+        }
+
+        match self
+            .subagents
+            .invoke(InvokeSubagentRequest {
+                parent_id: self.agent_id.clone(),
+                type_name: type_name.to_owned(),
+                role: role.to_owned(),
+                prompt: prompt.to_owned(),
+                workspace: workspace.to_owned(),
+            })
+            .await
+        {
+            Ok(info) => ToolExecutionResult {
+                output: serde_json::to_string_pretty(&info).unwrap_or_default(),
+                target_hint: Some(info.conversation_id.clone()),
+                is_error: false,
+                is_edit_rejection: false,
+                is_test_failure: false,
+                control: ToolControlSignal::SubagentChanged {
+                    conversation_id: info.conversation_id,
+                    role: info.role,
+                    state: "working".to_owned(),
+                },
+            },
+            Err(e) => err_res(format!("subagent_invoke error: {e}"), None),
+        }
+    }
+
+    fn exec_subagent_message(&self, args: &Value) -> ToolExecutionResult {
+        let Some(recipient) = args.get("recipient").and_then(Value::as_str) else {
+            return err_res("subagent_message requires `recipient`", None);
+        };
+        let Some(message) = args.get("message").and_then(Value::as_str) else {
+            return err_res("subagent_message requires `message`", None);
+        };
+        match self
+            .subagents
+            .send_message(&self.agent_id, recipient, message)
+        {
+            Ok(()) => ok_res(
+                format!("Sent message to subagent `{recipient}`."),
+                Some(recipient.to_owned()),
+            ),
+            Err(e) => err_res(
+                format!("subagent_message error: {e}"),
+                Some(recipient.to_owned()),
+            ),
+        }
+    }
+
+    async fn exec_subagent_manage(&self, args: &Value) -> ToolExecutionResult {
+        let Some(action) = args.get("action").and_then(Value::as_str) else {
+            return err_res("subagent_manage requires `action`", None);
+        };
+        match action {
+            "list" => ok_res(
+                serde_json::to_string_pretty(&self.subagents.list()).unwrap_or_default(),
+                None,
+            ),
+            "kill" => {
+                let ids: Vec<String> = args
+                    .get("conversation_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let killed = self.subagents.kill(&ids).await;
+                ok_res(format!("Killed subagent(s): {killed:?}"), None)
+            }
+            "kill_all" => {
+                let killed = self.subagents.kill_all().await;
+                ok_res(format!("Killed all subagents: {killed:?}"), None)
+            }
+            other => err_res(format!("unknown subagent_manage action `{other}`"), None),
         }
     }
 

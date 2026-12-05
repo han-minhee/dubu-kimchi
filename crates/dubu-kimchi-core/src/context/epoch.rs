@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::prefix::FrozenPrefix;
 use crate::path_util::display_path_slash;
-use crate::types::{ChatMessage, Phase};
+use crate::types::{ChatMessage, Phase, PlanStep, render_steps_markdown};
 
 #[derive(Debug, Clone)]
 pub struct RuntimeStateTail {
@@ -16,6 +16,10 @@ pub struct RuntimeStateTail {
     pub pinned_rules: String,
     pub todo_markdown: String,
     pub allowed_tool_names: Vec<String>,
+    pub focus: Option<String>,
+    pub steps: Vec<PlanStep>,
+    pub active_background_tasks: usize,
+    pub active_subagents: usize,
 }
 
 impl RuntimeStateTail {
@@ -24,6 +28,9 @@ impl RuntimeStateTail {
         let mut out = String::new();
         out.push_str("<runtime_state>\n");
         out.push_str(&format!("phase: {}\n", self.phase.as_str()));
+        if let Some(ref f) = self.focus {
+            out.push_str(&format!("focus: {f}\n"));
+        }
         out.push_str(&format!(
             "repo_root: {}\n",
             display_path_slash(&self.repo_root)
@@ -33,6 +40,10 @@ impl RuntimeStateTail {
             display_path_slash(&self.worktree_path)
         ));
         out.push_str(&format!("git_branch: {}\n", self.git_branch));
+        out.push_str(&format!(
+            "active_background_tasks: {}\nactive_subagents: {}\n",
+            self.active_background_tasks, self.active_subagents
+        ));
         out.push_str(&format!(
             "allowed_tools: {}\n",
             self.allowed_tool_names.join(", ")
@@ -52,13 +63,16 @@ impl RuntimeStateTail {
             out.push_str("\n# Active Plan (todo.md)\n");
             out.push_str(self.todo_markdown.trim());
             out.push('\n');
+        } else if !self.steps.is_empty() {
+            out.push_str("\n# Active Steps\n");
+            out.push_str(&render_steps_markdown(&self.steps));
         }
         out.push_str("</runtime_state>");
         out
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnRecord {
     pub index: usize,
     pub message: ChatMessage,
@@ -264,6 +278,12 @@ impl ContextManager {
         &self.turns
     }
 
+    pub fn restore_turns(&mut self, epoch: u32, turns: Vec<TurnRecord>) {
+        self.epoch = epoch;
+        self.turns = turns;
+        self.last_tail_rendered = None;
+    }
+
     #[must_use]
     pub fn obs_dir(&self) -> &Path {
         &self.obs_dir
@@ -291,6 +311,10 @@ mod tests {
             pinned_rules: "Always keep pure Rust.".to_owned(),
             todo_markdown: "- [ ] 1. Edit lib.rs".to_owned(),
             allowed_tool_names: vec!["fs_read".to_owned(), "fs_edit".to_owned()],
+            focus: None,
+            steps: Vec::new(),
+            active_background_tasks: 0,
+            active_subagents: 0,
         };
 
         ctx.append_user("Fix lib.rs");

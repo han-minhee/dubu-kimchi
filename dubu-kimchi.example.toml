@@ -40,6 +40,11 @@ max_consecutive_test_failures = 3
 max_empty_turns = 2
 max_recoveries = 3
 
+[orchestrator]
+plan_review_cadence = 30
+allow_direct_plan_answer = true
+max_plan_reviews = 10
+
 [egress]
 allow_localhost = true
 allowlist_hosts = []

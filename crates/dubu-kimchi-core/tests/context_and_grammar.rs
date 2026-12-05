@@ -43,6 +43,10 @@ fn epoch_observation_masking_preserves_trailing_window_and_appends_tail() {
         pinned_rules: "Do not add C dependencies.".to_owned(),
         todo_markdown: "- [~] 1. Update parser".to_owned(),
         allowed_tool_names: vec!["fs_read".to_owned(), "fs_edit".to_owned()],
+        focus: None,
+        steps: Vec::new(),
+        active_background_tasks: 0,
+        active_subagents: 0,
     };
 
     ctx.append_user("Implement feature X");

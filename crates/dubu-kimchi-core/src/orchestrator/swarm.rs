@@ -131,6 +131,7 @@ impl SwarmCoordinator {
                         is_swarm_worker: true,
                         worker_output_schema: Some(task.output_schema.clone()),
                         session_id: Some(format!("swarm-{swarm_id_cl}-{safe_id}")),
+                        ..OrchestratorOptions::default()
                     },
                 )
                 .await?;

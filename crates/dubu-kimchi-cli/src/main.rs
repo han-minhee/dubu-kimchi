@@ -11,6 +11,10 @@ use dubu_kimchi_core::config::{Config, PermissionMode, ThinkingEffort};
 use dubu_kimchi_core::llm::client::LlmClient;
 use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
 use dubu_kimchi_core::orchestrator::swarm::{SwarmCoordinator, SwarmSpec};
+use dubu_kimchi_core::runtime::artifacts::list_sessions;
+use dubu_kimchi_core::runtime::interaction::{
+    HeadlessInteraction, InteractiveCliInteraction, SharedInteraction,
+};
 use dubu_kimchi_core::sandbox::policy::AutoPolicyApprover;
 use dubu_kimchi_core::tools::git::git_repo_root;
 use tokio::sync::mpsc;
@@ -50,6 +54,21 @@ enum Commands {
         plan_only: bool,
         #[arg(long)]
         thinking: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// List persisted sessions in the active workspace
+    Sessions {
+        #[arg(long, value_enum, default_value = "text")]
+        format: CliFormat,
+    },
+    /// Resume a persisted session by ID
+    Resume {
+        session_id: String,
+        #[arg(default_value = "Continue from the saved session state.")]
+        prompt: String,
+        #[arg(long, value_enum, default_value = "text")]
+        format: CliFormat,
         #[arg(long)]
         mode: Option<String>,
     },
@@ -148,22 +167,95 @@ async fn main() -> Result<()> {
                 mode: config.permission_mode,
                 interactive_prompt: interactive,
             });
+            let interaction: SharedInteraction = if interactive {
+                Arc::new(InteractiveCliInteraction)
+            } else {
+                Arc::new(HeadlessInteraction)
+            };
             let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
             let ui_handle = spawn_ui_renderer(out_fmt, rx);
 
-            let mut orch = Orchestrator::create(
+            let mut orch = Orchestrator::create_with_runtime(
                 config,
                 &workdir,
                 approver,
+                interaction,
                 OrchestratorOptions {
                     plan_only,
                     stream: out_fmt == OutputFormat::Text,
                     thinking_override,
                     ..OrchestratorOptions::default()
                 },
+                None,
             )
             .await?;
 
+            let outcome = orch.run_task(&prompt, Some(tx)).await?;
+            let _ = ui_handle.await;
+
+            if outcome.final_phase == dubu_kimchi_core::types::Phase::Failed {
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::Sessions { format }) => {
+            let sessions = list_sessions(&workdir)?;
+            match format {
+                CliFormat::Json => println!("{}", serde_json::to_string_pretty(&sessions)?),
+                CliFormat::Text => {
+                    if sessions.is_empty() {
+                        println!("No saved sessions under {}", workdir.display());
+                    } else {
+                        for s in sessions {
+                            println!(
+                                "{} [{}] steps={}/{} focus={} goal={}",
+                                s.session_id,
+                                s.phase.as_str(),
+                                s.steps_done,
+                                s.steps_total,
+                                s.focus.as_deref().unwrap_or("-"),
+                                s.goal
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Some(Commands::Resume {
+            session_id,
+            prompt,
+            format,
+            mode,
+        }) => {
+            if let Some(m) = mode.as_deref().and_then(PermissionMode::parse) {
+                config.permission_mode = m;
+            }
+            let out_fmt: OutputFormat = format.into();
+            let interactive = out_fmt == OutputFormat::Text
+                && config.permission_mode != PermissionMode::HeadlessDenyTier3;
+            let approver = Arc::new(AutoPolicyApprover {
+                mode: config.permission_mode,
+                interactive_prompt: interactive,
+            });
+            let interaction: SharedInteraction = if interactive {
+                Arc::new(InteractiveCliInteraction)
+            } else {
+                Arc::new(HeadlessInteraction)
+            };
+            let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
+            let ui_handle = spawn_ui_renderer(out_fmt, rx);
+
+            let mut orch = Orchestrator::resume(
+                config,
+                &workdir,
+                &session_id,
+                approver,
+                interaction,
+                OrchestratorOptions {
+                    stream: out_fmt == OutputFormat::Text,
+                    ..OrchestratorOptions::default()
+                },
+            )
+            .await?;
             let outcome = orch.run_task(&prompt, Some(tx)).await?;
             let _ = ui_handle.await;
 

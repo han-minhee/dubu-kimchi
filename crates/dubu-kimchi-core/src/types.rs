@@ -104,12 +104,51 @@ impl ChatMessage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlanStep {
     pub title: String,
     pub status: String,
     #[serde(default)]
     pub target_files: Vec<String>,
+}
+
+impl PlanStep {
+    #[must_use]
+    pub fn normalized_status(&self) -> &'static str {
+        match self.status.trim().to_ascii_lowercase().as_str() {
+            "done" => "done",
+            "in_progress" => "in_progress",
+            "skipped" => "skipped",
+            "failed" => "failed",
+            _ => "pending",
+        }
+    }
+
+    #[must_use]
+    pub fn checkbox(&self) -> &'static str {
+        match self.normalized_status() {
+            "done" => "x",
+            "in_progress" => "~",
+            "skipped" => "-",
+            "failed" => "!",
+            _ => " ",
+        }
+    }
+}
+
+#[must_use]
+pub fn render_steps_markdown(steps: &[PlanStep]) -> String {
+    let mut out = String::new();
+    for (idx, step) in steps.iter().enumerate() {
+        out.push_str(&format!(
+            "- [{}] {}. {} ({})\n",
+            step.checkbox(),
+            idx + 1,
+            step.title,
+            step.normalized_status()
+        ));
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,14 +167,7 @@ impl PlanArtifact {
         out.push_str("# Goal\n");
         out.push_str(&self.goal);
         out.push_str("\n\n# Plan\n");
-        for (idx, step) in self.steps.iter().enumerate() {
-            let mark = match step.status.as_str() {
-                "done" => "x",
-                "in_progress" => "~",
-                _ => " ",
-            };
-            out.push_str(&format!("- [{}] {}. {}\n", mark, idx + 1, step.title));
-        }
+        out.push_str(&render_steps_markdown(&self.steps));
         if !self.replan_conditions.is_empty() {
             out.push_str("\n# Re-plan Conditions\n");
             for cond in &self.replan_conditions {
@@ -144,4 +176,31 @@ impl PlanArtifact {
         }
         out
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionSpec {
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub is_multi_select: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    pub question: String,
+    pub selected: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactMetadata {
+    pub name: String,
+    pub summary: String,
+    #[serde(default)]
+    pub user_facing: bool,
+    #[serde(default)]
+    pub request_feedback: bool,
+    pub created_ms: u128,
+    pub updated_ms: u128,
 }

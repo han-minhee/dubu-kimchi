@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 use crate::path_util::display_path_slash;
 
@@ -15,6 +15,51 @@ pub struct CommandOutput {
     pub stderr: String,
     pub timed_out: bool,
     pub duration_ms: u64,
+    pub sandbox_backend: String,
+}
+
+#[cfg(windows)]
+pub struct ProcessJobGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for ProcessJobGuard {}
+#[cfg(windows)]
+unsafe impl Sync for ProcessJobGuard {}
+
+#[cfg(windows)]
+impl ProcessJobGuard {
+    pub fn terminate_now(&self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct ProcessJobGuard;
+
+#[cfg(not(windows))]
+impl ProcessJobGuard {
+    pub fn terminate_now(&self) {}
+}
+
+pub struct ManagedChild {
+    pub child: Child,
+    pub job_guard: Option<ProcessJobGuard>,
     pub sandbox_backend: String,
 }
 
@@ -34,22 +79,198 @@ impl SandboxedRunner {
         timeout: Duration,
         proxy_url: Option<&str>,
     ) -> Result<CommandOutput> {
-        #[cfg(windows)]
-        {
-            run_windows_job_sandbox(cmd, worktree, timeout, proxy_url).await
+        let started = Instant::now();
+        let mut managed = spawn_managed_command(cmd, worktree, proxy_url, false).await?;
+
+        let mut stdout_pipe = managed.child.stdout.take();
+        let mut stderr_pipe = managed.child.stderr.take();
+        let out_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(ref mut s) = stdout_pipe {
+                let _ = tokio::io::AsyncReadExt::read_to_end(s, &mut buf).await;
+            }
+            buf
+        });
+        let err_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(ref mut s) = stderr_pipe {
+                let _ = tokio::io::AsyncReadExt::read_to_end(s, &mut buf).await;
+            }
+            buf
+        });
+
+        let wait_res = tokio::time::timeout(timeout, managed.child.wait()).await;
+        let (exit_code, timed_out) = match wait_res {
+            Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                drop(managed.job_guard.take());
+                let _ = managed.child.kill().await;
+                (-1, true)
+            }
+        };
+
+        let stdout_bytes = out_task.await.unwrap_or_default();
+        let stderr_bytes = err_task.await.unwrap_or_default();
+
+        Ok(CommandOutput {
+            exit_code,
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            timed_out,
+            duration_ms: started.elapsed().as_millis() as u64,
+            sandbox_backend: managed.sandbox_backend,
+        })
+    }
+}
+
+pub async fn spawn_managed_command(
+    cmd: &str,
+    worktree: &Path,
+    proxy_url: Option<&str>,
+    pipe_stdin: bool,
+) -> Result<ManagedChild> {
+    let stdin_cfg = || {
+        if pipe_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
         }
-        #[cfg(target_os = "linux")]
-        {
-            run_linux_bwrap_sandbox(cmd, worktree, timeout, proxy_url).await
+    };
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+
+        let mut command = Command::new("cmd");
+        command
+            .args(["/C", cmd])
+            .current_dir(worktree)
+            .stdin(stdin_cfg())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        apply_proxy_env(&mut command, proxy_url);
+
+        let child = command
+            .spawn()
+            .with_context(|| format!("failed to spawn sandboxed cmd `{cmd}`"))?;
+
+        let job_guard = if let Some(proc_handle) = child.raw_handle() {
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if !job.is_null() {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+                info.BasicLimitInformation.LimitFlags =
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                info.BasicLimitInformation.ActiveProcessLimit = 64;
+                let ok_set = unsafe {
+                    SetInformationJobObject(
+                        job,
+                        JobObjectExtendedLimitInformation,
+                        (&raw const info).cast(),
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    )
+                };
+                let ok_assign = if ok_set != 0 {
+                    unsafe { AssignProcessToJobObject(job, proc_handle as HANDLE) }
+                } else {
+                    0
+                };
+                if ok_assign == 0 {
+                    unsafe { CloseHandle(job) };
+                    None
+                } else {
+                    Some(ProcessJobGuard(job))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(ManagedChild {
+            child,
+            job_guard,
+            sandbox_backend: "windows_job_object".to_owned(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if which_exists("bwrap").await {
+            let args = build_linux_bwrap_args(cmd, worktree, proxy_url.is_some());
+            let mut command = Command::new("bwrap");
+            command
+                .args(&args)
+                .stdin(stdin_cfg())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            apply_proxy_env(&mut command, proxy_url);
+            let child = command
+                .spawn()
+                .with_context(|| format!("failed to spawn bwrap `{cmd}`"))?;
+            return Ok(ManagedChild {
+                child,
+                job_guard: None,
+                sandbox_backend: "linux_bubblewrap".to_owned(),
+            });
         }
-        #[cfg(target_os = "macos")]
-        {
-            run_macos_seatbelt_sandbox(cmd, worktree, timeout, proxy_url).await
-        }
-        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-        {
-            run_basic_scoped(cmd, worktree, timeout, proxy_url, "basic_scoped").await
-        }
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", cmd])
+            .current_dir(worktree)
+            .stdin(stdin_cfg())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        apply_proxy_env(&mut command, proxy_url);
+        let child = command.spawn()?;
+        return Ok(ManagedChild {
+            child,
+            job_guard: None,
+            sandbox_backend: "linux_unboxed_fallback".to_owned(),
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let profile = build_macos_seatbelt_profile(worktree, proxy_url.is_some());
+        let mut command = Command::new("sandbox-exec");
+        command
+            .args(["-p", &profile, "/bin/sh", "-c", cmd])
+            .current_dir(worktree)
+            .stdin(stdin_cfg())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        apply_proxy_env(&mut command, proxy_url);
+        let child = command.spawn()?;
+        return Ok(ManagedChild {
+            child,
+            job_guard: None,
+            sandbox_backend: "macos_seatbelt".to_owned(),
+        });
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", cmd])
+            .current_dir(worktree)
+            .stdin(stdin_cfg())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        apply_proxy_env(&mut command, proxy_url);
+        let child = command.spawn()?;
+        Ok(ManagedChild {
+            child,
+            job_guard: None,
+            sandbox_backend: "basic_scoped".to_owned(),
+        })
     }
 }
 
@@ -116,230 +337,6 @@ pub fn build_macos_seatbelt_profile(worktree: &Path, allow_loopback_proxy: bool)
          (allow file-write* (subpath \"{wt}\") (subpath \"/private/tmp\") (subpath \"/tmp\"))\n\
          {net_rule}\n"
     )
-}
-
-#[cfg(windows)]
-async fn run_windows_job_sandbox(
-    cmd: &str,
-    worktree: &Path,
-    timeout: Duration,
-    proxy_url: Option<&str>,
-) -> Result<CommandOutput> {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
-    };
-
-    struct JobGuard(HANDLE);
-    // Win32 HANDLEs can safely be dropped/closed from another thread in tokio.
-    unsafe impl Send for JobGuard {}
-    unsafe impl Sync for JobGuard {}
-    impl Drop for JobGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    TerminateJobObject(self.0, 1);
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    let started = Instant::now();
-    let mut command = Command::new("cmd");
-    command
-        .args(["/C", cmd])
-        .current_dir(worktree)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    apply_proxy_env(&mut command, proxy_url);
-
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("failed to spawn sandboxed cmd `{cmd}`"))?;
-
-    let job_guard = if let Some(proc_handle) = child.raw_handle() {
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if !job.is_null() {
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            info.BasicLimitInformation.LimitFlags =
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-            info.BasicLimitInformation.ActiveProcessLimit = 64;
-            let ok_set = unsafe {
-                SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    (&raw const info).cast(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-            };
-            let ok_assign = if ok_set != 0 {
-                unsafe { AssignProcessToJobObject(job, proc_handle as HANDLE) }
-            } else {
-                0
-            };
-            if ok_assign == 0 {
-                unsafe { CloseHandle(job) };
-                None
-            } else {
-                Some(JobGuard(job))
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    // Read stdout/stderr concurrently while waiting with timeout.
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stdout_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(s, &mut buf).await;
-        }
-        buf
-    });
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stderr_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(s, &mut buf).await;
-        }
-        buf
-    });
-
-    let wait_res = tokio::time::timeout(timeout, child.wait()).await;
-    let (exit_code, timed_out) = match wait_res {
-        Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => {
-            // Drop job_guard explicitly first so TerminateJobObject kills entire tree immediately.
-            drop(job_guard);
-            let _ = child.kill().await;
-            (-1, true)
-        }
-    };
-
-    let stdout_bytes = out_task.await.unwrap_or_default();
-    let stderr_bytes = err_task.await.unwrap_or_default();
-
-    Ok(CommandOutput {
-        exit_code,
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        timed_out,
-        duration_ms: started.elapsed().as_millis() as u64,
-        sandbox_backend: "windows_job_object".to_owned(),
-    })
-}
-
-#[cfg(target_os = "linux")]
-async fn run_linux_bwrap_sandbox(
-    cmd: &str,
-    worktree: &Path,
-    timeout: Duration,
-    proxy_url: Option<&str>,
-) -> Result<CommandOutput> {
-    if which_exists("bwrap").await {
-        let started = Instant::now();
-        let args = build_linux_bwrap_args(cmd, worktree, proxy_url.is_some());
-        let mut command = Command::new("bwrap");
-        command
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        apply_proxy_env(&mut command, proxy_url);
-        return await_command_with_timeout(command, timeout, started, "linux_bubblewrap").await;
-    }
-    run_basic_scoped(cmd, worktree, timeout, proxy_url, "linux_unboxed_fallback").await
-}
-
-#[cfg(target_os = "macos")]
-async fn run_macos_seatbelt_sandbox(
-    cmd: &str,
-    worktree: &Path,
-    timeout: Duration,
-    proxy_url: Option<&str>,
-) -> Result<CommandOutput> {
-    let started = Instant::now();
-    let profile = build_macos_seatbelt_profile(worktree, proxy_url.is_some());
-    let mut command = Command::new("sandbox-exec");
-    command
-        .args(["-p", &profile, "/bin/sh", "-c", cmd])
-        .current_dir(worktree)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    apply_proxy_env(&mut command, proxy_url);
-    await_command_with_timeout(command, timeout, started, "macos_seatbelt").await
-}
-
-#[cfg(not(windows))]
-async fn run_basic_scoped(
-    cmd: &str,
-    worktree: &Path,
-    timeout: Duration,
-    proxy_url: Option<&str>,
-    backend: &str,
-) -> Result<CommandOutput> {
-    let started = Instant::now();
-    let mut command = Command::new("/bin/sh");
-    command
-        .args(["-c", cmd])
-        .current_dir(worktree)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    apply_proxy_env(&mut command, proxy_url);
-    await_command_with_timeout(command, timeout, started, backend).await
-}
-
-#[cfg(not(windows))]
-async fn await_command_with_timeout(
-    mut command: Command,
-    timeout: Duration,
-    started: Instant,
-    backend: &str,
-) -> Result<CommandOutput> {
-    let mut child = command.spawn()?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stdout_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(s, &mut buf).await;
-        }
-        buf
-    });
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stderr_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(s, &mut buf).await;
-        }
-        buf
-    });
-
-    let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(st)) => (st.code().unwrap_or(-1), false),
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => {
-            let _ = child.kill().await;
-            (-1, true)
-        }
-    };
-    Ok(CommandOutput {
-        exit_code,
-        stdout: String::from_utf8_lossy(&out_task.await.unwrap_or_default()).into_owned(),
-        stderr: String::from_utf8_lossy(&err_task.await.unwrap_or_default()).into_owned(),
-        timed_out,
-        duration_ms: started.elapsed().as_millis() as u64,
-        sandbox_backend: backend.to_owned(),
-    })
 }
 
 #[cfg(target_os = "linux")]

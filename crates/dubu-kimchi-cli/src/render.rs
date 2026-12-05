@@ -2,6 +2,7 @@ use std::io::{self, Write};
 
 use dubu_kimchi_core::llm::client::StreamDelta;
 use dubu_kimchi_core::orchestrator::state::UiEvent;
+use dubu_kimchi_core::types::render_steps_markdown;
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -96,6 +97,28 @@ pub fn spawn_ui_renderer(
                         let tag = if is_error { "ERR" } else { "OK" };
                         println!("[tool:{tag} {}] {} -> {}", phase.as_str(), name, summary);
                     }
+                    UiEvent::FocusUpdated(focus) => {
+                        eprintln!("[focus] {focus}");
+                    }
+                    UiEvent::StepsUpdated(steps) => {
+                        eprintln!("[steps]\n{}", render_steps_markdown(&steps).trim_end());
+                    }
+                    UiEvent::ArtifactWritten { path, metadata } => {
+                        eprintln!("[artifact] {} ({})", path.display(), metadata.summary);
+                    }
+                    UiEvent::PlanReviewTriggered { invocations } => {
+                        eprintln!("[plan review due after {invocations} invocations]");
+                    }
+                    UiEvent::SystemNotification { sender, title } => {
+                        eprintln!("[system:{sender}] {title}");
+                    }
+                    UiEvent::SubagentEvent {
+                        conversation_id,
+                        role,
+                        state,
+                    } => {
+                        eprintln!("[subagent {conversation_id} | {role}] state={state}");
+                    }
                     UiEvent::Compaction(c) => {
                         eprintln!(
                             "[epoch {}] masked {} observations (trailing M={}), tokens {} -> {}",
@@ -115,7 +138,8 @@ pub fn spawn_ui_renderer(
                             in_thinking = false;
                         }
                         println!(
-                            "\n[done phase={}] {}\ntrace: {}",
+                            "\n[done session={} phase={}] {}\ntrace: {}",
+                            out.session_id,
                             out.final_phase.as_str(),
                             out.summary,
                             out.trace_path.display()
@@ -175,6 +199,27 @@ fn event_to_json(ev: &UiEvent) -> serde_json::Value {
             "name": name,
             "is_error": is_error,
             "summary": summary,
+        }),
+        UiEvent::FocusUpdated(focus) => json!({"event": "focus_updated", "focus": focus}),
+        UiEvent::StepsUpdated(steps) => json!({"event": "steps_updated", "steps": steps}),
+        UiEvent::ArtifactWritten { path, metadata } => {
+            json!({"event": "artifact_written", "path": path, "metadata": &**metadata})
+        }
+        UiEvent::PlanReviewTriggered { invocations } => {
+            json!({"event": "plan_review_due", "invocations": invocations})
+        }
+        UiEvent::SystemNotification { sender, title } => {
+            json!({"event": "system_notification", "sender": sender, "title": title})
+        }
+        UiEvent::SubagentEvent {
+            conversation_id,
+            role,
+            state,
+        } => json!({
+            "event": "subagent_event",
+            "conversation_id": conversation_id,
+            "role": role,
+            "state": state,
         }),
         UiEvent::Compaction(c) => json!({"event": "compaction", "data": c}),
         UiEvent::Warning(w) => json!({"event": "warning", "message": w}),

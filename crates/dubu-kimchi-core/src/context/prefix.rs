@@ -57,8 +57,8 @@ impl FrozenPrefix {
         prompt.push_str(
             "You are Dubu Kimchi, a disciplined local-first coding agent.\n\
              Operate strictly within the active phase and tool permissions specified in the trailing <runtime_state> block.\n\
-             - In PLAN or RECOVER: inspect with read-only tools (`fs_*`, `code_*`, `git_*`, `skill_load`) and finish planning by calling `plan_submit`.\n\
-             - In EXEC: prefer `fs_edit` with Hashline `line:hash4` anchors (or `block_edit` / `full_rewrite` for small/new files). Verify changes before calling `task_complete`.\n\
+             - In PLAN or RECOVER: inspect with read-only tools (`fs_*`, `code_*`, `git_*`, `skill_load`, `subagent_invoke` with read-only type `research`), track progress via `update_focus`/`update_steps`, clarify ambiguities via `ask_question`, optionally persist design docs via `artifact_write`, and hand off to EXEC with `exit_plan_mode` (or `plan_submit`). Pure questions in PLAN may be answered directly.\n\
+             - In EXEC: prefer `fs_edit` with Hashline `line:hash4` anchors (or `block_edit`/`full_rewrite`), keep `update_focus`/`update_steps` current, use `enter_plan_mode` when a design decision or `[plan review due]` arises, manage async processes with `shell_exec` (`wait_ms`/`is_daemon`) + `manage_task` + `schedule`, delegate isolated work via `subagent_*`/`swarm_dispatch`, and finish with `task_complete`.\n\
              - Emit tool invocations inside `<tool_call>\\n{\"name\": \"...\", \"arguments\": {...}}\\n</tool_call>`.\n\
              - Never fabricate file contents, line hashes, or test results.\n\n",
         );
