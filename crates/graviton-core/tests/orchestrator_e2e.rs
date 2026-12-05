@@ -1,0 +1,472 @@
+mod common;
+
+use std::sync::Arc;
+
+use common::{MockLlmState, MockReply, start_mock_server};
+use graviton_core::bench::{BenchProfile, BenchSuite, BenchTask, run_benchmark_suite};
+use graviton_core::config::{
+    BackendKind, Config, PermissionMode, ServingTopology, SleepModeConfig,
+};
+use graviton_core::llm::client::LlmClient;
+use graviton_core::orchestrator::state::{Orchestrator, OrchestratorOptions};
+use graviton_core::orchestrator::swarm::{SwarmCoordinator, SwarmSpec};
+use graviton_core::sandbox::policy::StaticTestApprover;
+use graviton_core::tools::git::git_output;
+use graviton_core::tools::hashline::line_hash4;
+use graviton_core::tools::registry::SwarmTaskInput;
+use graviton_core::types::Phase;
+use serde_json::json;
+use tempfile::tempdir;
+
+async fn init_temp_git_repo(dir: &std::path::Path) {
+    git_output(dir, &["init", "-b", "main"]).await.unwrap();
+    git_output(dir, &["config", "user.email", "test@graviton.local"])
+        .await
+        .unwrap();
+    git_output(dir, &["config", "user.name", "Graviton Test"])
+        .await
+        .unwrap();
+    std::fs::write(dir.join("AGENTS.md"), "Keep edits minimal.\n").unwrap();
+    std::fs::write(dir.join("lib.rs"), "pub fn val() -> i32 {\n    1\n}\n").unwrap();
+    git_output(dir, &["add", "AGENTS.md", "lib.rs"])
+        .await
+        .unwrap();
+    git_output(dir, &["commit", "-m", "chore: initial commit"])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn preflight_rejects_under_budget_context_window() {
+    let state = MockLlmState::new(4096);
+    let server = start_mock_server(state).await;
+
+    let mut cfg = Config::default();
+    cfg.planner.backend = BackendKind::Ollama;
+    cfg.planner.base_url = server.base_url.clone();
+    cfg.context_budget.target_context_tokens = 32768;
+
+    let client = LlmClient::new();
+    let err = client
+        .preflight(&cfg.planner, &cfg.context_budget)
+        .await
+        .expect_err("4096 ctx must fail preflight");
+    assert!(err.to_string().contains("4096"));
+}
+
+#[tokio::test]
+async fn orchestrator_plan_exec_done_with_sse_and_prefix_invariance() {
+    let dir = tempdir().expect("tempdir");
+    init_temp_git_repo(dir.path()).await;
+
+    let state = MockLlmState::new(32768);
+    let l2_hash = line_hash4("    1");
+
+    // Turn 1 (PLAN): read file
+    state.push_reply(MockReply::StreamChunks {
+        thinking_chunks: vec!["Inspecting lib.rs ".to_owned()],
+        content_chunks: vec![
+            "<tool_call>\n{\"name\":\"fs_read\",\"arguments\":{\"path\":\"lib.rs\"}}\n</tool_call>"
+                .to_owned(),
+        ],
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 1000,
+        cached_tokens: 0,
+        completion_tokens: 40,
+    });
+    // Turn 2 (PLAN): submit plan -> EXEC
+    state.push_reply(MockReply::StreamChunks {
+        thinking_chunks: vec!["Planning change ".to_owned()],
+        content_chunks: vec![
+            "<tool_call>\n{\"name\":\"plan_submit\",\"arguments\":{\"goal\":\"Change 1 to 2\",\"summary\":\"Update val()\",\"steps\":[{\"title\":\"Patch lib.rs\",\"status\":\"pending\",\"target_files\":[\"lib.rs\"]}]}}\n</tool_call>".to_owned(),
+        ],
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 1200,
+        cached_tokens: 950,
+        completion_tokens: 60,
+    });
+    // Turn 3 (EXEC): hashline edit
+    state.push_reply(MockReply::StreamChunks {
+        thinking_chunks: vec![],
+        content_chunks: vec![format!(
+            "<tool_call>\n{{\"name\":\"fs_edit\",\"arguments\":{{\"path\":\"lib.rs\",\"edits\":[{{\"op\":\"replace_range\",\"start_anchor\":\"2:{l2_hash}\",\"end_anchor\":\"2:{l2_hash}\",\"new_lines\":[\"    2\"]}}]}}}}\n</tool_call>"
+        )],
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 1400,
+        cached_tokens: 1150,
+        completion_tokens: 55,
+    });
+    // Turn 4 (EXEC): task_complete
+    state.push_reply(MockReply::StreamChunks {
+        thinking_chunks: vec![],
+        content_chunks: vec![
+            "<tool_call>\n{\"name\":\"task_complete\",\"arguments\":{\"summary\":\"Updated val() to 2.\"}}\n</tool_call>"
+                .to_owned(),
+        ],
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 1550,
+        cached_tokens: 1350,
+        completion_tokens: 30,
+    });
+
+    let server = start_mock_server(Arc::clone(&state)).await;
+    let mut cfg = Config::default();
+    cfg.planner.base_url = server.base_url.clone();
+    cfg.executor.base_url = server.base_url.clone();
+
+    let approver = Arc::new(StaticTestApprover { allow_tier3: false });
+    let mut orch = Orchestrator::create(cfg, dir.path(), approver, OrchestratorOptions::default())
+        .await
+        .expect("create orch");
+
+    let outcome = orch
+        .run_task("Change val() from 1 to 2", None)
+        .await
+        .expect("run task");
+    assert_eq!(outcome.final_phase, Phase::Done);
+    assert_eq!(outcome.stats.prefix_invariance_violations, 0);
+    assert!(outcome.stats.kv_cache_hit_ratio > 0.5);
+    assert_eq!(outcome.stats.edit_attempts, 1);
+    assert_eq!(outcome.stats.edit_rejections, 0);
+    assert!(outcome.trace_path.exists());
+
+    let lib_content = std::fs::read_to_string(dir.path().join("lib.rs")).unwrap();
+    assert!(lib_content.contains("    2\n"));
+
+    // Verify system prompt byte-for-byte invariance across all 4 LLM requests.
+    let reqs = state.chat_requests();
+    assert_eq!(reqs.len(), 4);
+    let sys0 = reqs[0]["messages"][0]["content"].as_str().unwrap();
+    for r in &reqs[1..] {
+        assert_eq!(r["messages"][0]["content"].as_str().unwrap(), sys0);
+    }
+    // Verify structural tags enforced PLAN -> EXEC restrictions
+    let plan_tags = serde_json::to_string(&reqs[0]["structured_outputs"]).unwrap();
+    assert!(plan_tags.contains("plan_submit"));
+    assert!(!plan_tags.contains("fs_edit"));
+    let exec_tags = serde_json::to_string(&reqs[2]["structured_outputs"]).unwrap();
+    assert!(exec_tags.contains("fs_edit"));
+    assert!(!exec_tags.contains("plan_submit"));
+}
+
+#[tokio::test]
+async fn orchestrator_escalates_to_recover_and_swaps_models() {
+    let dir = tempdir().expect("tempdir");
+    init_temp_git_repo(dir.path()).await;
+
+    let planner_state = MockLlmState::new(32768);
+    let exec_state = MockLlmState::new(32768);
+    let l2_hash = line_hash4("    1");
+
+    // Planner Turn 1: initial plan
+    planner_state.push_reply(MockReply::Text {
+        content: "<tool_call>\n{\"name\":\"plan_submit\",\"arguments\":{\"summary\":\"Plan 1\",\"steps\":[{\"title\":\"Edit\",\"status\":\"pending\"}]}}\n</tool_call>".to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 800,
+        cached_tokens: 0,
+        completion_tokens: 30,
+    });
+    // Executor Turn 1 & 2: two consecutive stale-hash rejections trigger RECOVER (threshold=2)
+    exec_state.push_reply(MockReply::Text {
+        content: "<tool_call>\n{\"name\":\"fs_edit\",\"arguments\":{\"path\":\"lib.rs\",\"edits\":[{\"op\":\"replace_range\",\"start_anchor\":\"2:0000\",\"end_anchor\":\"2:0000\",\"new_lines\":[\"    9\"]}]}}\n</tool_call>".to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 900,
+        cached_tokens: 0,
+        completion_tokens: 30,
+    });
+    exec_state.push_reply(MockReply::Text {
+        content: "<tool_call>\n{\"name\":\"fs_edit\",\"arguments\":{\"path\":\"lib.rs\",\"edits\":[{\"op\":\"replace_range\",\"start_anchor\":\"2:0000\",\"end_anchor\":\"2:0000\",\"new_lines\":[\"    9\"]}]}}\n</tool_call>".to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 1000,
+        cached_tokens: 700,
+        completion_tokens: 30,
+    });
+    // Planner RECOVER turn: submits revised plan -> EXEC
+    planner_state.push_reply(MockReply::Text {
+        content: "<tool_call>\n{\"name\":\"plan_submit\",\"arguments\":{\"summary\":\"Recovered plan\",\"steps\":[{\"title\":\"Use exact hash\",\"status\":\"pending\"}]}}\n</tool_call>".to_owned(),
+        reasoning: Some("Stale hash detected; re-anchoring".to_owned()),
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 1100,
+        cached_tokens: 500,
+        completion_tokens: 30,
+    });
+    // Executor Turn 3: correct hash edit
+    exec_state.push_reply(MockReply::Text {
+        content: format!("<tool_call>\n{{\"name\":\"fs_edit\",\"arguments\":{{\"path\":\"lib.rs\",\"edits\":[{{\"op\":\"replace_range\",\"start_anchor\":\"2:{l2_hash}\",\"end_anchor\":\"2:{l2_hash}\",\"new_lines\":[\"    7\"]}}]}}}}\n</tool_call>"),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 1200,
+        cached_tokens: 900,
+        completion_tokens: 30,
+    });
+    // Executor Turn 4: complete
+    exec_state.push_reply(MockReply::Text {
+        content: "<tool_call>\n{\"name\":\"task_complete\",\"arguments\":{\"summary\":\"Recovered and applied.\"}}\n</tool_call>".to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 1300,
+        cached_tokens: 1100,
+        completion_tokens: 20,
+    });
+
+    let planner_srv = start_mock_server(Arc::clone(&planner_state)).await;
+    let exec_srv = start_mock_server(Arc::clone(&exec_state)).await;
+
+    let mut cfg = Config {
+        topology: ServingTopology::SleepSwappedDual,
+        sleep_mode: SleepModeConfig::VllmSleep { level: 1 },
+        ..Config::default()
+    };
+    cfg.escalation.max_consecutive_edit_rejections = 2;
+    cfg.planner.base_url = planner_srv.base_url.clone();
+    cfg.planner.model = "planner-35b".to_owned();
+    cfg.executor.base_url = exec_srv.base_url.clone();
+    cfg.executor.model = "exec-12b".to_owned();
+
+    let approver = Arc::new(StaticTestApprover { allow_tier3: false });
+    let mut orch = Orchestrator::create(
+        cfg,
+        dir.path(),
+        approver,
+        OrchestratorOptions {
+            stream: false,
+            ..OrchestratorOptions::default()
+        },
+    )
+    .await
+    .expect("create");
+
+    let outcome = orch.run_task("Change val() to 7", None).await.expect("run");
+    assert_eq!(outcome.final_phase, Phase::Done);
+    assert_eq!(outcome.stats.recoveries, 1);
+    assert_eq!(outcome.stats.edit_rejections, 2);
+    assert!(outcome.stats.model_swaps >= 3);
+    assert!(!planner_state.sleep_calls.lock().unwrap().is_empty());
+    assert!(!exec_state.sleep_calls.lock().unwrap().is_empty());
+    assert!(
+        std::fs::read_to_string(dir.path().join("lib.rs"))
+            .unwrap()
+            .contains("    7\n")
+    );
+}
+
+#[tokio::test]
+async fn dubu_residency_swap_calls_load_and_unload() {
+    let dir = tempdir().expect("tempdir");
+    init_temp_git_repo(dir.path()).await;
+
+    let state = MockLlmState::new(32768);
+    state.push_reply(MockReply::Text {
+        content: "<tool_call>\n{\"name\":\"plan_submit\",\"arguments\":{\"summary\":\"Dubu plan\",\"steps\":[{\"title\":\"Done\",\"status\":\"pending\"}]}}\n</tool_call>".to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 500,
+        cached_tokens: 0,
+        completion_tokens: 20,
+    });
+    state.push_reply(MockReply::Text {
+        content: "<tool_call>\n{\"name\":\"task_complete\",\"arguments\":{\"summary\":\"Dubu done.\"}}\n</tool_call>".to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 600,
+        cached_tokens: 400,
+        completion_tokens: 20,
+    });
+
+    let srv = start_mock_server(Arc::clone(&state)).await;
+    let mut cfg = Config {
+        topology: ServingTopology::SleepSwappedDual,
+        sleep_mode: SleepModeConfig::DubuResidency,
+        ..Config::default()
+    };
+    cfg.planner.backend = BackendKind::Dubu;
+    cfg.planner.base_url = srv.base_url.clone();
+    cfg.planner.model = "dubu-planner".to_owned();
+    cfg.executor.backend = BackendKind::Dubu;
+    cfg.executor.base_url = srv.base_url.clone();
+    cfg.executor.model = "dubu-exec".to_owned();
+
+    let approver = Arc::new(StaticTestApprover { allow_tier3: false });
+    let mut orch = Orchestrator::create(
+        cfg,
+        dir.path(),
+        approver,
+        OrchestratorOptions {
+            stream: false,
+            ..OrchestratorOptions::default()
+        },
+    )
+    .await
+    .expect("create");
+    let out = orch.run_task("Test dubu swap", None).await.expect("run");
+    assert_eq!(out.final_phase, Phase::Done);
+
+    let loads = state.dubu_loads.lock().unwrap().clone();
+    let unloads = state.dubu_unloads.lock().unwrap().clone();
+    assert!(loads.contains(&"dubu-planner".to_owned()));
+    assert!(loads.contains(&"dubu-exec".to_owned()));
+    assert!(unloads.contains(&"dubu-planner".to_owned()));
+}
+
+#[tokio::test]
+async fn swarm_runs_parallel_git_worktrees_and_validates_schema() {
+    let dir = tempdir().expect("tempdir");
+    init_temp_git_repo(dir.path()).await;
+
+    let state = MockLlmState::new(32768);
+    // Worker 1 & Worker 2 replies (note concurrency=1 for deterministic mock reply queue, or two independent valid submit_results replies)
+    state.push_reply(MockReply::Text {
+        content: "<tool_call>\n{\"name\":\"submit_results\",\"arguments\":{\"results\":{\"module\":\"a\",\"passed\":true}}}\n</tool_call>".to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 700,
+        cached_tokens: 0,
+        completion_tokens: 20,
+    });
+    state.push_reply(MockReply::Text {
+        content: "<tool_call>\n{\"name\":\"submit_results\",\"arguments\":{\"results\":{\"module\":\"b\",\"passed\":true}}}\n</tool_call>".to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 700,
+        cached_tokens: 500,
+        completion_tokens: 20,
+    });
+
+    let srv = start_mock_server(Arc::clone(&state)).await;
+    let mut cfg = Config::default();
+    cfg.planner.base_url = srv.base_url.clone();
+    cfg.executor.base_url = srv.base_url.clone();
+    cfg.swarm.max_concurrency = 2;
+    cfg.swarm.cleanup_worktrees = true;
+
+    let spec = SwarmSpec {
+        base_ref: Some("HEAD".to_owned()),
+        tasks: vec![
+            SwarmTaskInput {
+                id: "w1".to_owned(),
+                prompt: "Audit module A".to_owned(),
+                output_schema: json!({
+                    "type": "object",
+                    "required": ["module", "passed"],
+                    "properties": {
+                        "module": {"type": "string"},
+                        "passed": {"type": "boolean"}
+                    }
+                }),
+            },
+            SwarmTaskInput {
+                id: "w2".to_owned(),
+                prompt: "Audit module B".to_owned(),
+                output_schema: json!({
+                    "type": "object",
+                    "required": ["module", "passed"],
+                    "properties": {
+                        "module": {"type": "string"},
+                        "passed": {"type": "boolean"}
+                    }
+                }),
+            },
+        ],
+    };
+
+    let approver = Arc::new(StaticTestApprover { allow_tier3: false });
+    let coord = SwarmCoordinator::new(cfg, dir.path().to_path_buf(), approver);
+    let report = coord.run_spec(spec, None).await.expect("swarm run");
+    assert_eq!(report.workers.len(), 2);
+    assert!(report.workers.iter().all(|w| w.final_phase == Phase::Done));
+    assert!(report.workers.iter().all(|w| w.submitted_results.is_some()));
+    // Both workers share identical Token-0 prefix hash!
+    assert_eq!(
+        report.workers[0].stats.prefix_sha256,
+        report.workers[1].stats.prefix_sha256
+    );
+}
+
+#[tokio::test]
+async fn stage6_benchmark_alternates_profiles_and_computes_metrics() {
+    let dir = tempdir().expect("tempdir");
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_temp_git_repo(&repo_dir).await;
+
+    let state = MockLlmState::new(32768);
+    // 2 tasks x 2 profiles = 4 runs x 2 turns (plan_submit + task_complete) = 8 replies
+    for _ in 0..4 {
+        state.push_reply(MockReply::Text {
+            content: "<tool_call>\n{\"name\":\"plan_submit\",\"arguments\":{\"summary\":\"Bench plan\",\"steps\":[{\"title\":\"Complete\",\"status\":\"pending\"}]}}\n</tool_call>".to_owned(),
+            reasoning: None,
+            finish_reason: "stop".to_owned(),
+            prompt_tokens: 800,
+            cached_tokens: 0,
+            completion_tokens: 20,
+        });
+        state.push_reply(MockReply::Text {
+            content: "<tool_call>\n{\"name\":\"task_complete\",\"arguments\":{\"summary\":\"Bench done.\"}}\n</tool_call>".to_owned(),
+            reasoning: None,
+            finish_reason: "stop".to_owned(),
+            prompt_tokens: 900,
+            cached_tokens: 750,
+            completion_tokens: 20,
+        });
+    }
+
+    let srv = start_mock_server(Arc::clone(&state)).await;
+    let p1_path = dir.path().join("p1.toml");
+    let p2_path = dir.path().join("p2.toml");
+    let cfg_body = format!(
+        "topology = \"single_model_adaptive\"\npermission_mode = \"{}\"\n[planner]\nbackend = \"vllm\"\nbase_url = \"{}\"\nmodel = \"m1\"\n[executor]\nbackend = \"vllm\"\nbase_url = \"{}\"\nmodel = \"m1\"\n",
+        match PermissionMode::HeadlessDenyTier3 {
+            PermissionMode::HeadlessDenyTier3 => "headless_deny_tier3",
+            _ => "workspace",
+        },
+        srv.base_url,
+        srv.base_url
+    );
+    std::fs::write(&p1_path, &cfg_body).unwrap();
+    std::fs::write(&p2_path, &cfg_body).unwrap();
+
+    let suite = BenchSuite {
+        tasks: vec![
+            BenchTask {
+                id: "t1".to_owned(),
+                repo_path: repo_dir.clone(),
+                commit_ref: Some("HEAD".to_owned()),
+                prompt: "Task 1".to_owned(),
+                verify_command: "echo ok".to_owned(),
+            },
+            BenchTask {
+                id: "t2".to_owned(),
+                repo_path: repo_dir,
+                commit_ref: Some("HEAD".to_owned()),
+                prompt: "Task 2".to_owned(),
+                verify_command: "echo ok".to_owned(),
+            },
+        ],
+        profiles: vec![
+            BenchProfile {
+                name: "single_adaptive".to_owned(),
+                config_path: p1_path,
+            },
+            BenchProfile {
+                name: "baseline".to_owned(),
+                config_path: p2_path,
+            },
+        ],
+    };
+
+    let approver = Arc::new(StaticTestApprover { allow_tier3: false });
+    let report = run_benchmark_suite(&suite, approver).await.expect("bench");
+    assert_eq!(report.runs.len(), 4);
+    // Task 0 runs single_adaptive then baseline; Task 1 alternates to baseline then single_adaptive
+    assert_eq!(report.runs[0].profile, "single_adaptive");
+    assert_eq!(report.runs[1].profile, "baseline");
+    assert_eq!(report.runs[2].profile, "baseline");
+    assert_eq!(report.runs[3].profile, "single_adaptive");
+    assert!(report.runs.iter().all(|r| r.verify_passed));
+    let md = report.to_markdown();
+    assert!(md.contains("single_adaptive"));
+    assert!(md.contains("baseline"));
+}

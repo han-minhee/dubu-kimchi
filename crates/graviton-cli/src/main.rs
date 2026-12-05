@@ -1,0 +1,273 @@
+mod render;
+mod repl;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use graviton_core::bench::{BenchSuite, run_benchmark_suite};
+use graviton_core::config::{Config, PermissionMode, ThinkingEffort};
+use graviton_core::llm::client::LlmClient;
+use graviton_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
+use graviton_core::orchestrator::swarm::{SwarmCoordinator, SwarmSpec};
+use graviton_core::sandbox::policy::AutoPolicyApprover;
+use graviton_core::tools::git::git_repo_root;
+use tokio::sync::mpsc;
+
+use crate::render::{OutputFormat, spawn_ui_renderer};
+
+#[derive(Parser)]
+#[command(
+    name = "graviton",
+    version,
+    about = "Pure-Rust Antigravity-class local-LLM coding agent harness"
+)]
+struct Cli {
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    #[arg(long, global = true)]
+    workdir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Launch interactive streaming REPL (default when no subcommand is provided)
+    Repl {
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Execute a single autonomous task
+    Run {
+        prompt: String,
+        #[arg(long, value_enum, default_value = "text")]
+        format: CliFormat,
+        #[arg(long)]
+        plan_only: bool,
+        #[arg(long)]
+        thinking: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Preflight-verify planner and executor endpoints (health & active n_ctx/max_model_len)
+    Preflight {
+        #[arg(long, value_enum, default_value = "text")]
+        format: CliFormat,
+    },
+    /// Run parallel subtasks in isolated git worktrees from a TOML spec
+    Swarm {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long, value_enum, default_value = "text")]
+        format: CliFormat,
+    },
+    /// Run a Stage 6 controlled benchmark suite alternating profiles
+    Bench {
+        #[arg(long)]
+        suite: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Inspect a session's JSONL audit trace
+    Trace {
+        target: String,
+        #[arg(long, default_value_t = 30)]
+        tail: usize,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliFormat {
+    Text,
+    Json,
+}
+
+impl From<CliFormat> for OutputFormat {
+    fn from(value: CliFormat) -> Self {
+        match value {
+            CliFormat::Text => Self::Text,
+            CliFormat::Json => Self::Json,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    let workdir = match cli.workdir {
+        Some(p) => p,
+        None => std::env::current_dir()?,
+    };
+
+    let default_cfg_path = workdir.join("graviton.toml");
+    let cfg_path = cli.config.as_deref().or_else(|| {
+        default_cfg_path
+            .exists()
+            .then_some(default_cfg_path.as_path())
+    });
+    let mut config = Config::load(cfg_path)?;
+
+    match cli.command {
+        None => {
+            repl::run_repl(config, workdir).await?;
+        }
+        Some(Commands::Repl { mode }) => {
+            if let Some(m) = mode.as_deref().and_then(PermissionMode::parse) {
+                config.permission_mode = m;
+            }
+            repl::run_repl(config, workdir).await?;
+        }
+        Some(Commands::Run {
+            prompt,
+            format,
+            plan_only,
+            thinking,
+            mode,
+        }) => {
+            if let Some(m) = mode.as_deref().and_then(PermissionMode::parse) {
+                config.permission_mode = m;
+            }
+            let thinking_override = thinking.as_deref().and_then(ThinkingEffort::parse);
+            let out_fmt: OutputFormat = format.into();
+            let interactive = out_fmt == OutputFormat::Text
+                && config.permission_mode != PermissionMode::HeadlessDenyTier3;
+
+            let approver = Arc::new(AutoPolicyApprover {
+                mode: config.permission_mode,
+                interactive_prompt: interactive,
+            });
+            let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
+            let ui_handle = spawn_ui_renderer(out_fmt, rx);
+
+            let mut orch = Orchestrator::create(
+                config,
+                &workdir,
+                approver,
+                OrchestratorOptions {
+                    plan_only,
+                    stream: out_fmt == OutputFormat::Text,
+                    thinking_override,
+                    ..OrchestratorOptions::default()
+                },
+            )
+            .await?;
+
+            let outcome = orch.run_task(&prompt, Some(tx)).await?;
+            let _ = ui_handle.await;
+
+            if outcome.final_phase == graviton_core::types::Phase::Failed {
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::Preflight { format }) => {
+            let client = LlmClient::new();
+            let p_rep = client
+                .preflight(&config.planner, &config.context_budget)
+                .await?;
+            let e_rep = client
+                .preflight(&config.executor, &config.context_budget)
+                .await?;
+            match format {
+                CliFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "planner": p_rep,
+                            "executor": e_rep,
+                        }))?
+                    );
+                }
+                CliFormat::Text => {
+                    println!(
+                        "planner : backend={} model={} ctx={:?}",
+                        p_rep.backend.as_str(),
+                        p_rep.model,
+                        p_rep.reported_context_len
+                    );
+                    println!(
+                        "executor: backend={} model={} ctx={:?}",
+                        e_rep.backend.as_str(),
+                        e_rep.model,
+                        e_rep.reported_context_len
+                    );
+                }
+            }
+        }
+        Some(Commands::Swarm { spec, format }) => {
+            let raw = std::fs::read_to_string(&spec)
+                .with_context(|| format!("failed to read swarm spec {}", spec.display()))?;
+            let parsed: SwarmSpec = toml::from_str(&raw)
+                .with_context(|| format!("failed to parse swarm spec {}", spec.display()))?;
+            let repo_root = git_repo_root(&workdir).await;
+            let approver = Arc::new(AutoPolicyApprover {
+                mode: config.permission_mode,
+                interactive_prompt: false,
+            });
+            let coord = SwarmCoordinator::new(config, repo_root, approver);
+            let report = coord.run_spec(parsed, None).await?;
+            match format {
+                CliFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                CliFormat::Text => {
+                    println!(
+                        "Swarm {} complete (prefix_sha={})",
+                        report.swarm_id, report.prefix_sha256
+                    );
+                    for w in report.workers {
+                        println!(
+                            "  - {} [{}] branch={} summary={}",
+                            w.task_id,
+                            w.final_phase.as_str(),
+                            w.branch,
+                            w.summary
+                        );
+                    }
+                }
+            }
+        }
+        Some(Commands::Bench { suite, out }) => {
+            let raw = std::fs::read_to_string(&suite)
+                .with_context(|| format!("failed to read bench suite {}", suite.display()))?;
+            let parsed: BenchSuite = toml::from_str(&raw)
+                .with_context(|| format!("failed to parse bench suite {}", suite.display()))?;
+            let approver = Arc::new(AutoPolicyApprover {
+                mode: PermissionMode::HeadlessDenyTier3,
+                interactive_prompt: false,
+            });
+            let report = run_benchmark_suite(&parsed, approver).await?;
+            if let Some(out_path) = out {
+                std::fs::write(&out_path, serde_json::to_string_pretty(&report)?)?;
+            }
+            println!("{}", report.to_markdown());
+        }
+        Some(Commands::Trace { target, tail }) => {
+            let path = resolve_trace_path(&workdir, &target);
+            repl::print_trace_tail(&path, tail);
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_trace_path(workdir: &Path, target: &str) -> PathBuf {
+    let p = Path::new(target);
+    if p.exists() {
+        return p.to_path_buf();
+    }
+    workdir
+        .join(".graviton")
+        .join("sessions")
+        .join(target)
+        .join("trace.jsonl")
+}

@@ -1,4 +1,32 @@
-# graviton
+# Graviton
 
-Pure-Rust Antigravity-class local-LLM coding agent harness.
+Pure-Rust, Antigravity-class coding agent harness optimized for local LLMs (`vLLM`, `llama.cpp`, `Ollama`, `dubu-server`, and OpenAI-compatible endpoints).
 
+## Architecture
+
+- **Deterministic State Machine**: `PLAN` (read-only inspection) -> `EXEC` (Hashline edits, sandboxed execution, `/swarm` dispatch) -> `RECOVER` (automatic escalation on consecutive edit rejections, test failures, or empty/truncated stalls).
+- **Serving Topologies**:
+  - `single_model_adaptive`: keeps one hybrid MoE / reasoning model resident, switching thinking effort across `PLAN`/`EXEC`/`RECOVER` while preserving Token-0 KV prefix cache.
+  - `sleep_swapped_dual`: swaps planner and executor models via vLLM Sleep Mode (`/sleep`, `/wake_up`) or `dubu-server` residency endpoints (`/models/unload`, `/models/load`).
+- **Five Local-Efficiency Pillars**:
+  1. **Hashline + Structure-Aware Editing**: `line:hash4|` anchors with deterministic indentation recovery, AdaEdit symbol `block_edit`, and small-file `full_rewrite`.
+  2. **KV-Cache-First Epoch Observation Masking**: frozen SHA-256-verified prefix, append-only intra-epoch turns, trailing `M`-turn verbatim window, disk-backed observation spillover, and tail-injected `AGENTS.md` / `todo.md` / worktree context.
+  3. **Structural Tag Decoding & Preflight**: XGrammar 2 `structural_tag` descriptors (vLLM), GBNF grammars (`llama.cpp`), active `n_ctx` / `max_model_len` preflight checks, output-token headroom reservation, and severed/empty-turn detection.
+  4. **Hardware-Aware Context Caps**: configurable `target_context_tokens`, `min_output_headroom`, and `epoch_compaction_threshold`.
+  5. **OS Sandboxing & Egress Proxy**: Windows Job Objects / Linux `bwrap` / macOS `sandbox-exec`, 3-tier risk classification, Unicode tag/BiDi sanitization, and loopback HTTP/CONNECT egress allowlist proxy.
+- **Parallel `/swarm`**: isolates subtasks in `git worktree` checkouts and validates worker completion against planner-defined JSON Schemas via `submit_results`.
+
+## Quick Start
+
+```bash
+cp graviton.example.toml graviton.toml
+cargo run -p graviton-cli -- preflight --config graviton.toml
+cargo run -p graviton-cli -- repl --config graviton.toml
+cargo run -p graviton-cli -- run "Add unit tests for parser" --format json
+```
+
+Verify the workspace:
+
+```bash
+bash scripts/check.sh
+```

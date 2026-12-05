@@ -1,0 +1,49 @@
+# Graviton configuration example
+
+# Serving topology: "single_model_adaptive" or "sleep_swapped_dual"
+topology = "single_model_adaptive"
+permission_mode = "workspace"
+
+[planner]
+backend = "vllm" # vllm | llamacpp | ollama | dubu | openai_compat
+base_url = "http://127.0.0.1:8000"
+model = "Qwen/Qwen3.5-35B-A3B"
+thinking_effort = "high"
+use_structural_tags = true
+temperature = 0.0
+
+[executor]
+backend = "vllm"
+base_url = "http://127.0.0.1:8000"
+model = "Qwen/Qwen3.5-35B-A3B"
+thinking_effort = "low"
+use_structural_tags = true
+temperature = 0.0
+
+[sleep_mode]
+# none | vllm_sleep | dubu_residency
+kind = "none"
+level = 1
+
+[context_budget]
+target_context_tokens = 32768
+min_output_headroom = 4096
+epoch_compaction_threshold = 24576
+observation_window_m = 10
+max_turns = 48
+turn_timeout_secs = 120
+session_timeout_secs = 1800
+
+[escalation]
+max_consecutive_edit_rejections = 3
+max_consecutive_test_failures = 3
+max_empty_turns = 2
+max_recoveries = 3
+
+[egress]
+allow_localhost = true
+allowlist_hosts = []
+
+[swarm]
+max_concurrency = 4
+cleanup_worktrees = true
