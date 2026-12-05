@@ -1,4 +1,4 @@
-# Graviton configuration example
+# Dubu Kimchi configuration example
 
 # Serving topology: "single_model_adaptive" or "sleep_swapped_dual"
 topology = "single_model_adaptive"

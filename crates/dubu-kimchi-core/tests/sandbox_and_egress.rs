@@ -1,12 +1,12 @@
 use std::time::Duration;
 
-use graviton_core::config::EgressPolicy;
-use graviton_core::sandbox::egress::EgressProxy;
-use graviton_core::sandbox::os::{
+use dubu_kimchi_core::config::EgressPolicy;
+use dubu_kimchi_core::sandbox::egress::EgressProxy;
+use dubu_kimchi_core::sandbox::os::{
     SandboxedRunner, build_linux_bwrap_args, build_macos_seatbelt_profile,
 };
-use graviton_core::sandbox::policy::{classify_shell_command, ensure_within_worktree};
-use graviton_core::types::RiskTier;
+use dubu_kimchi_core::sandbox::policy::{classify_shell_command, ensure_within_worktree};
+use dubu_kimchi_core::types::RiskTier;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -60,7 +60,7 @@ async fn sandboxed_runner_executes_and_kills_on_timeout() {
 
     let ok = runner
         .run_command(
-            "echo graviton_ok",
+            "echo dubu-kimchi_ok",
             dir.path(),
             Duration::from_secs(10),
             None,
@@ -69,7 +69,7 @@ async fn sandboxed_runner_executes_and_kills_on_timeout() {
         .expect("run command");
     assert_eq!(ok.exit_code, 0);
     assert!(!ok.timed_out);
-    assert!(ok.stdout.contains("graviton_ok"));
+    assert!(ok.stdout.contains("dubu-kimchi_ok"));
 
     #[cfg(windows)]
     let sleep_cmd = "ping -n 10 127.0.0.1 >nul";

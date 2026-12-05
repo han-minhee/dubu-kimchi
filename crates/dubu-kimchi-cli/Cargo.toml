@@ -1,18 +1,18 @@
 [package]
-name = "graviton-cli"
+name = "dubu-kimchi-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "graviton"
+name = "dubu-kimchi"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-graviton-core.workspace = true
+dubu-kimchi-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

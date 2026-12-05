@@ -187,7 +187,7 @@ fn walk_files(root: &Path, dir: &Path, on_file: &mut impl FnMut(&str)) -> Result
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         if matches!(
             name,
-            ".git" | ".graviton" | "target" | "node_modules" | ".bare"
+            ".git" | ".dubu-kimchi" | "target" | "node_modules" | ".bare"
         ) {
             continue;
         }

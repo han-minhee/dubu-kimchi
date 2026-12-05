@@ -21,7 +21,7 @@ pub struct SkillCatalog {
 
 impl SkillCatalog {
     /// Discover repository rule files (`AGENTS.md`, `CLAUDE.md`, `CONTEXT.md`) and `SKILL.md`
-    /// specifications under `.graviton/skills/` and `.agents/skills/`, sanitizing all untrusted text.
+    /// specifications under `.dubu-kimchi/skills/` and `.agents/skills/`, sanitizing all untrusted text.
     #[must_use]
     pub fn discover(worktree: &Path) -> Self {
         let mut catalog = Self::default();
@@ -41,7 +41,7 @@ impl SkillCatalog {
         }
         catalog.pinned_rules = rule_sections.join("\n\n");
 
-        for rel_dir in [".graviton/skills", ".agents/skills"] {
+        for rel_dir in [".dubu-kimchi/skills", ".agents/skills"] {
             let dir = worktree.join(rel_dir);
             if dir.is_dir() {
                 catalog.scan_skill_dir(&dir);

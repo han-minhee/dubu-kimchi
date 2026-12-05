@@ -125,7 +125,7 @@ impl Orchestrator {
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string()[..8].to_owned());
         let session_dir = worktree
-            .join(".graviton")
+            .join(".dubu-kimchi")
             .join("sessions")
             .join(&session_id);
         let obs_dir = session_dir.join("obs");

@@ -1,11 +1,11 @@
-use graviton_core::context::epoch::{ContextManager, RuntimeStateTail};
-use graviton_core::context::prefix::{FrozenPrefix, SkillIndexEntry};
-use graviton_core::context::sanitize::sanitize_untrusted_text;
-use graviton_core::llm::canonical::to_canonical_json;
-use graviton_core::llm::grammar::{build_llamacpp_gbnf, build_vllm_structural_tags};
-use graviton_core::llm::parser::parse_assistant_turn;
-use graviton_core::tools::registry::{builtin_tool_specs, tools_for_phase};
-use graviton_core::types::Phase;
+use dubu_kimchi_core::context::epoch::{ContextManager, RuntimeStateTail};
+use dubu_kimchi_core::context::prefix::{FrozenPrefix, SkillIndexEntry};
+use dubu_kimchi_core::context::sanitize::sanitize_untrusted_text;
+use dubu_kimchi_core::llm::canonical::to_canonical_json;
+use dubu_kimchi_core::llm::grammar::{build_llamacpp_gbnf, build_vllm_structural_tags};
+use dubu_kimchi_core::llm::parser::parse_assistant_turn;
+use dubu_kimchi_core::tools::registry::{builtin_tool_specs, tools_for_phase};
+use dubu_kimchi_core::types::Phase;
 use serde_json::json;
 use tempfile::tempdir;
 

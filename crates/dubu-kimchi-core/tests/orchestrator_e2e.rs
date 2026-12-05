@@ -3,27 +3,27 @@ mod common;
 use std::sync::Arc;
 
 use common::{MockLlmState, MockReply, start_mock_server};
-use graviton_core::bench::{BenchProfile, BenchSuite, BenchTask, run_benchmark_suite};
-use graviton_core::config::{
+use dubu_kimchi_core::bench::{BenchProfile, BenchSuite, BenchTask, run_benchmark_suite};
+use dubu_kimchi_core::config::{
     BackendKind, Config, PermissionMode, ServingTopology, SleepModeConfig,
 };
-use graviton_core::llm::client::LlmClient;
-use graviton_core::orchestrator::state::{Orchestrator, OrchestratorOptions};
-use graviton_core::orchestrator::swarm::{SwarmCoordinator, SwarmSpec};
-use graviton_core::sandbox::policy::StaticTestApprover;
-use graviton_core::tools::git::git_output;
-use graviton_core::tools::hashline::line_hash4;
-use graviton_core::tools::registry::SwarmTaskInput;
-use graviton_core::types::Phase;
+use dubu_kimchi_core::llm::client::LlmClient;
+use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions};
+use dubu_kimchi_core::orchestrator::swarm::{SwarmCoordinator, SwarmSpec};
+use dubu_kimchi_core::sandbox::policy::StaticTestApprover;
+use dubu_kimchi_core::tools::git::git_output;
+use dubu_kimchi_core::tools::hashline::line_hash4;
+use dubu_kimchi_core::tools::registry::SwarmTaskInput;
+use dubu_kimchi_core::types::Phase;
 use serde_json::json;
 use tempfile::tempdir;
 
 async fn init_temp_git_repo(dir: &std::path::Path) {
     git_output(dir, &["init", "-b", "main"]).await.unwrap();
-    git_output(dir, &["config", "user.email", "test@graviton.local"])
+    git_output(dir, &["config", "user.email", "test@dubu-kimchi.local"])
         .await
         .unwrap();
-    git_output(dir, &["config", "user.name", "Graviton Test"])
+    git_output(dir, &["config", "user.name", "Dubu Kimchi Test"])
         .await
         .unwrap();
     std::fs::write(dir.join("AGENTS.md"), "Keep edits minimal.\n").unwrap();

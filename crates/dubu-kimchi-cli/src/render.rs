@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
-use graviton_core::llm::client::StreamDelta;
-use graviton_core::orchestrator::state::UiEvent;
+use dubu_kimchi_core::llm::client::StreamDelta;
+use dubu_kimchi_core::orchestrator::state::UiEvent;
 use serde_json::json;
 use tokio::sync::mpsc;
 

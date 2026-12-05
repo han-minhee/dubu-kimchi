@@ -262,7 +262,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Load configuration merging defaults -> optional TOML file -> `GRAVITON_*` env overrides.
+    /// Load configuration merging defaults -> optional TOML file -> `DUBU_KIMCHI_*` env overrides.
     pub fn load(path_opt: Option<&Path>) -> Result<Self> {
         let mut cfg = if let Some(path) = path_opt {
             let text = std::fs::read_to_string(path)
@@ -277,7 +277,7 @@ impl Config {
     }
 
     pub fn apply_env_overrides(&mut self) {
-        if let Ok(val) = std::env::var("GRAVITON_TOPOLOGY") {
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_TOPOLOGY") {
             match val.trim().to_ascii_lowercase().as_str() {
                 "single" | "single_model_adaptive" => {
                     self.topology = ServingTopology::SingleModelAdaptive;
@@ -288,38 +288,38 @@ impl Config {
                 _ => {}
             }
         }
-        if let Ok(val) = std::env::var("GRAVITON_PLANNER_URL") {
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_PLANNER_URL") {
             self.planner.base_url = val;
         }
-        if let Ok(val) = std::env::var("GRAVITON_PLANNER_MODEL") {
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_PLANNER_MODEL") {
             self.planner.model = val;
         }
-        if let Ok(val) = std::env::var("GRAVITON_PLANNER_BACKEND")
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_PLANNER_BACKEND")
             && let Some(kind) = BackendKind::from_env_str(&val)
         {
             self.planner.backend = kind;
         }
-        if let Ok(val) = std::env::var("GRAVITON_EXECUTOR_URL") {
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_EXECUTOR_URL") {
             self.executor.base_url = val;
         }
-        if let Ok(val) = std::env::var("GRAVITON_EXECUTOR_MODEL") {
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_EXECUTOR_MODEL") {
             self.executor.model = val;
         }
-        if let Ok(val) = std::env::var("GRAVITON_EXECUTOR_BACKEND")
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_EXECUTOR_BACKEND")
             && let Some(kind) = BackendKind::from_env_str(&val)
         {
             self.executor.backend = kind;
         }
-        if let Ok(val) = std::env::var("GRAVITON_API_KEY") {
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_API_KEY") {
             self.planner.api_key = Some(val.clone());
             self.executor.api_key = Some(val);
         }
-        if let Ok(val) = std::env::var("GRAVITON_PERMISSION_MODE")
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_PERMISSION_MODE")
             && let Some(mode) = PermissionMode::parse(&val)
         {
             self.permission_mode = mode;
         }
-        if let Ok(val) = std::env::var("GRAVITON_TARGET_CONTEXT")
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_TARGET_CONTEXT")
             && let Ok(parsed) = val.parse::<usize>()
         {
             self.context_budget.target_context_tokens = parsed;

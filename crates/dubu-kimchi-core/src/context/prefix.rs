@@ -55,7 +55,7 @@ impl FrozenPrefix {
 
         let mut prompt = String::new();
         prompt.push_str(
-            "You are Graviton, a disciplined local-first coding agent.\n\
+            "You are Dubu Kimchi, a disciplined local-first coding agent.\n\
              Operate strictly within the active phase and tool permissions specified in the trailing <runtime_state> block.\n\
              - In PLAN or RECOVER: inspect with read-only tools (`fs_*`, `code_*`, `git_*`, `skill_load`) and finish planning by calling `plan_submit`.\n\
              - In EXEC: prefer `fs_edit` with Hashline `line:hash4` anchors (or `block_edit` / `full_rewrite` for small/new files). Verify changes before calling `task_complete`.\n\

@@ -6,20 +6,20 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use graviton_core::bench::{BenchSuite, run_benchmark_suite};
-use graviton_core::config::{Config, PermissionMode, ThinkingEffort};
-use graviton_core::llm::client::LlmClient;
-use graviton_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
-use graviton_core::orchestrator::swarm::{SwarmCoordinator, SwarmSpec};
-use graviton_core::sandbox::policy::AutoPolicyApprover;
-use graviton_core::tools::git::git_repo_root;
+use dubu_kimchi_core::bench::{BenchSuite, run_benchmark_suite};
+use dubu_kimchi_core::config::{Config, PermissionMode, ThinkingEffort};
+use dubu_kimchi_core::llm::client::LlmClient;
+use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
+use dubu_kimchi_core::orchestrator::swarm::{SwarmCoordinator, SwarmSpec};
+use dubu_kimchi_core::sandbox::policy::AutoPolicyApprover;
+use dubu_kimchi_core::tools::git::git_repo_root;
 use tokio::sync::mpsc;
 
 use crate::render::{OutputFormat, spawn_ui_renderer};
 
 #[derive(Parser)]
 #[command(
-    name = "graviton",
+    name = "dubu-kimchi",
     version,
     about = "Pure-Rust Antigravity-class local-LLM coding agent harness"
 )]
@@ -111,7 +111,7 @@ async fn main() -> Result<()> {
         None => std::env::current_dir()?,
     };
 
-    let default_cfg_path = workdir.join("graviton.toml");
+    let default_cfg_path = workdir.join("dubu-kimchi.toml");
     let cfg_path = cli.config.as_deref().or_else(|| {
         default_cfg_path
             .exists()
@@ -167,7 +167,7 @@ async fn main() -> Result<()> {
             let outcome = orch.run_task(&prompt, Some(tx)).await?;
             let _ = ui_handle.await;
 
-            if outcome.final_phase == graviton_core::types::Phase::Failed {
+            if outcome.final_phase == dubu_kimchi_core::types::Phase::Failed {
                 std::process::exit(1);
             }
         }
@@ -266,7 +266,7 @@ fn resolve_trace_path(workdir: &Path, target: &str) -> PathBuf {
         return p.to_path_buf();
     }
     workdir
-        .join(".graviton")
+        .join(".dubu-kimchi")
         .join("sessions")
         .join(target)
         .join("trace.jsonl")

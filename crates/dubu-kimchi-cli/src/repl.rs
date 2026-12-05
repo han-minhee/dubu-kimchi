@@ -3,20 +3,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use graviton_core::config::{Config, PermissionMode, ThinkingEffort};
-use graviton_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
-use graviton_core::orchestrator::swarm::SwarmCoordinator;
-use graviton_core::sandbox::policy::AutoPolicyApprover;
-use graviton_core::tools::git::{git_branch, git_repo_root};
-use graviton_core::tools::registry::SwarmTaskInput;
-use graviton_core::types::{Phase, PlanArtifact};
+use dubu_kimchi_core::config::{Config, PermissionMode, ThinkingEffort};
+use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
+use dubu_kimchi_core::orchestrator::swarm::SwarmCoordinator;
+use dubu_kimchi_core::sandbox::policy::AutoPolicyApprover;
+use dubu_kimchi_core::tools::git::{git_branch, git_repo_root};
+use dubu_kimchi_core::tools::registry::SwarmTaskInput;
+use dubu_kimchi_core::types::{Phase, PlanArtifact};
 use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::render::{OutputFormat, spawn_ui_renderer};
 
 pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
-    println!("Graviton REPL (workdir: {})", workdir.display());
+    println!("Dubu Kimchi REPL (workdir: {})", workdir.display());
     println!("Type a task prompt or /help for commands.");
 
     let mut thinking_override: Option<ThinkingEffort> = None;
@@ -25,7 +25,7 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
 
     let stdin = io::stdin();
     loop {
-        print!("\ngraviton> ");
+        print!("\ndubu-kimchi> ");
         io::stdout().flush()?;
         let mut line = String::new();
         let bytes = stdin.lock().read_line(&mut line)?;

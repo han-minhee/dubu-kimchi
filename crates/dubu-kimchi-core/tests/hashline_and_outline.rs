@@ -1,11 +1,11 @@
 use std::path::Path;
 
-use graviton_core::llm::canonical::sha256_hex;
-use graviton_core::tools::hashline::{
+use dubu_kimchi_core::llm::canonical::sha256_hex;
+use dubu_kimchi_core::tools::hashline::{
     EditError, HashlineEdit, apply_block_edit, apply_full_rewrite, apply_hashline_patch,
     format_hashline_slice, line_hash4,
 };
-use graviton_core::tools::outline::extract_outline;
+use dubu_kimchi_core::tools::outline::extract_outline;
 use tempfile::tempdir;
 
 #[test]

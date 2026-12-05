@@ -129,7 +129,7 @@ async fn handle_proxy_conn(
 
     let mut client = reader.into_inner();
     if !allowed {
-        let body = b"Blocked by graviton egress policy\n";
+        let body = b"Blocked by dubu-kimchi egress policy\n";
         let resp = format!(
             "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()

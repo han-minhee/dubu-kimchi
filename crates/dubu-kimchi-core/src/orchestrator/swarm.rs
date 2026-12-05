@@ -105,7 +105,7 @@ impl SwarmCoordinator {
                     .collect();
                 let branch = format!("swarm/{swarm_id_cl}/{safe_id}");
                 let wt_path = repo_root
-                    .join(".graviton")
+                    .join(".dubu-kimchi")
                     .join("worktrees")
                     .join(&swarm_id_cl)
                     .join(&safe_id);

@@ -1,4 +1,4 @@
-# Graviton
+# Dubu Kimchi
 
 Pure-Rust, Antigravity-class coding agent harness optimized for local LLMs (`vLLM`, `llama.cpp`, `Ollama`, `dubu-server`, and OpenAI-compatible endpoints).
 
@@ -19,10 +19,10 @@ Pure-Rust, Antigravity-class coding agent harness optimized for local LLMs (`vLL
 ## Quick Start
 
 ```bash
-cp graviton.example.toml graviton.toml
-cargo run -p graviton-cli -- preflight --config graviton.toml
-cargo run -p graviton-cli -- repl --config graviton.toml
-cargo run -p graviton-cli -- run "Add unit tests for parser" --format json
+cp dubu-kimchi.example.toml dubu-kimchi.toml
+cargo run -p dubu-kimchi-cli -- preflight --config dubu-kimchi.toml
+cargo run -p dubu-kimchi-cli -- repl --config dubu-kimchi.toml
+cargo run -p dubu-kimchi-cli -- run "Add unit tests for parser" --format json
 ```
 
 Verify the workspace:
