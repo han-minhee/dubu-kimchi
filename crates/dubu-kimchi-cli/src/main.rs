@@ -1,5 +1,6 @@
 mod render;
 mod repl;
+mod tui;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,6 +18,8 @@ use dubu_kimchi_core::runtime::interaction::{
 };
 use dubu_kimchi_core::sandbox::policy::AutoPolicyApprover;
 use dubu_kimchi_core::tools::git::git_repo_root;
+use dubu_kimchi_web::api::serve;
+use dubu_kimchi_web::hub::DaemonState;
 use tokio::sync::mpsc;
 
 use crate::render::{OutputFormat, spawn_ui_renderer};
@@ -40,7 +43,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Launch interactive streaming REPL (default when no subcommand is provided)
+    /// Launch full 3-pane Antigravity-style TUI (default when no subcommand is provided)
+    Tui {
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Start the remote Web UI & API server (alias: serve)
+    #[command(visible_alias = "serve")]
+    Web {
+        #[arg(long, default_value = "127.0.0.1:7842")]
+        bind: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        no_auth: bool,
+        #[arg(long)]
+        open: bool,
+    },
+    /// Launch interactive line-based streaming REPL
     Repl {
         #[arg(long)]
         mode: Option<String>,
@@ -140,7 +164,57 @@ async fn main() -> Result<()> {
 
     match cli.command {
         None => {
-            repl::run_repl(config, workdir).await?;
+            tui::runner::run_tui(config, workdir, None, None).await?;
+        }
+        Some(Commands::Tui {
+            remote,
+            token,
+            mode,
+        }) => {
+            if let Some(m) = mode.as_deref().and_then(PermissionMode::parse) {
+                config.permission_mode = m;
+            }
+            let resolved_tok = token.or_else(|| std::env::var("DUBU_KIMCHI_WEB_TOKEN").ok());
+            tui::runner::run_tui(config, workdir, remote, resolved_tok).await?;
+        }
+        Some(Commands::Web {
+            bind,
+            token,
+            no_auth,
+            open,
+        }) => {
+            let auth_token = if no_auth {
+                None
+            } else {
+                Some(
+                    token
+                        .or_else(|| std::env::var("DUBU_KIMCHI_WEB_TOKEN").ok())
+                        .unwrap_or_else(|| {
+                            format!(
+                                "dk_{}",
+                                &dubu_kimchi_core::llm::canonical::sha256_hex(&format!(
+                                    "{:?}-{}",
+                                    std::time::SystemTime::now(),
+                                    std::process::id()
+                                ))[..16]
+                            )
+                        }),
+                )
+            };
+            let state = DaemonState::new(config, workdir, auth_token.clone());
+            let display_url = format!("http://{bind}");
+            println!("Dubu Kimchi Web UI listening on {display_url}");
+            if let Some(ref tok) = auth_token {
+                println!("Access token : {tok}");
+                println!("Remote TUI   : dubu-kimchi tui --remote {display_url} --token {tok}");
+            } else {
+                println!("Auth disabled (--no-auth)");
+                println!("Remote TUI   : dubu-kimchi tui --remote {display_url}");
+            }
+            if open {
+                open_browser(&display_url);
+            }
+            serve(state, &bind).await?;
         }
         Some(Commands::Repl { mode }) => {
             if let Some(m) = mode.as_deref().and_then(PermissionMode::parse) {
@@ -362,4 +436,21 @@ fn resolve_trace_path(workdir: &Path, target: &str) -> PathBuf {
         .join("sessions")
         .join(target)
         .join("trace.jsonl")
+}
+
+fn open_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }

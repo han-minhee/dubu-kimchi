@@ -21,9 +21,26 @@ Pure-Rust, Antigravity-class coding agent harness optimized for local LLMs (`vLL
 ```bash
 cp dubu-kimchi.example.toml dubu-kimchi.toml
 cargo run -p dubu-kimchi-cli -- preflight --config dubu-kimchi.toml
+
+# Full 3-pane Antigravity-style TUI (local)
+cargo run -p dubu-kimchi-cli -- tui --config dubu-kimchi.toml
+
+# Remote Web UI + API daemon (also supports `serve` alias)
+cargo run -p dubu-kimchi-cli -- web --bind 127.0.0.1:7842 --open
+
+# Attach TUI remotely to a running Web UI daemon
+cargo run -p dubu-kimchi-cli -- tui --remote http://127.0.0.1:7842 --token <token>
+
+# Classic streaming line REPL or headless NDJSON run
 cargo run -p dubu-kimchi-cli -- repl --config dubu-kimchi.toml
 cargo run -p dubu-kimchi-cli -- run "Add unit tests for parser" --format json
 ```
+
+### TUI Keybindings
+
+- `Tab`: Cycle focus (`Prompt` -> `Sessions` -> `Chat` -> `Auxiliary`)
+- `F2`..`F6`: Switch Auxiliary pane tabs (`Steps`, `Tasks`, `Subagents`, `Artifacts`, `Trace`)
+- `Ctrl+N`: New session | `Ctrl+T`: Toggle `<think>` blocks | `Ctrl+E`: Cycle thinking effort | `Ctrl+P`: Cycle permission mode | `F1`: Help | `Ctrl+Q`: Quit
 
 Verify the workspace:
 

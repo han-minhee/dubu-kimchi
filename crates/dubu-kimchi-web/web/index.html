@@ -1,0 +1,1199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Dubu Kimchi — Local Agent Orchestrator</title>
+  <style>
+    :root {
+      --bg-canvas-light: #f6f8fb;
+      --bg-canvas-dark: #0e1116;
+      --bg-panel-light: #ffffff;
+      --bg-panel-dark: #151a22;
+      --bg-elev-light: #eef2f7;
+      --bg-elev-dark: #1d2430;
+      --border-light: #d7dee8;
+      --border-dark: #2a3342;
+      --text-primary-light: #111827;
+      --text-primary-dark: #e6edf5;
+      --text-muted-light: #4b5563;
+      --text-muted-dark: #9aa7b8;
+      --accent-light: #0d5bd9;
+      --accent-dark: #58a6ff;
+      --ok-light: #166534;
+      --ok-dark: #3fb950;
+      --warn-light: #9a6700;
+      --warn-dark: #d29922;
+      --err-light: #b91c1c;
+      --err-dark: #f85149;
+
+      --bg-canvas: var(--bg-canvas-light);
+      --bg-panel: var(--bg-panel-light);
+      --bg-elev: var(--bg-elev-light);
+      --border: var(--border-light);
+      --text-primary: var(--text-primary-light);
+      --text-muted: var(--text-muted-light);
+      --accent: var(--accent-light);
+      --ok: var(--ok-light);
+      --warn: var(--warn-light);
+      --err: var(--err-light);
+
+      color-scheme: light dark;
+      accent-color: var(--accent);
+      scrollbar-color: var(--text-muted) var(--bg-elev);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg-canvas: var(--bg-canvas-dark);
+        --bg-panel: var(--bg-panel-dark);
+        --bg-elev: var(--bg-elev-dark);
+        --border: var(--border-dark);
+        --text-primary: var(--text-primary-dark);
+        --text-muted: var(--text-muted-dark);
+        --accent: var(--accent-dark);
+        --ok: var(--ok-dark);
+        --warn: var(--warn-dark);
+        --err: var(--err-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
+        --bg-panel: light-dark(var(--bg-panel-light), var(--bg-panel-dark));
+        --bg-elev: light-dark(var(--bg-elev-light), var(--bg-elev-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+        --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --ok: light-dark(var(--ok-light), var(--ok-dark));
+        --warn: light-dark(var(--warn-light), var(--warn-dark));
+        --err: light-dark(var(--err-light), var(--err-dark));
+      }
+    }
+
+    :root[data-theme="light"] { color-scheme: light; }
+    :root[data-theme="dark"] { color-scheme: dark; }
+
+    @supports not (scrollbar-color: auto) {
+      .scroller { scrollbar-width: auto; }
+      .scroller::-webkit-scrollbar { width: 10px; height: 10px; }
+      .scroller::-webkit-scrollbar-thumb { background: var(--text-muted); border-radius: 6px; }
+      .scroller::-webkit-scrollbar-track { background: var(--bg-elev); }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      height: 100dvh;
+      display: grid;
+      grid-template-rows: 48px 1fr;
+    }
+
+    code, pre, .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+    }
+
+    button, select, input, textarea {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+    }
+
+    button:hover { border-color: var(--accent); }
+    button.primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    button.danger {
+      border-color: var(--err);
+      color: var(--err);
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 14px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+    }
+
+    .badge.ok { color: var(--ok); border-color: var(--ok); }
+    .badge.warn { color: var(--warn); border-color: var(--warn); }
+    .badge.err { color: var(--err); border-color: var(--err); }
+
+    .workspace-grid {
+      display: grid;
+      grid-template-columns: 260px minmax(360px, 1fr) 360px;
+      min-height: 0;
+    }
+
+    @media (max-width: 1020px) {
+      .workspace-grid {
+        grid-template-columns: 220px 1fr;
+      }
+      .aux-pane {
+        display: none;
+      }
+    }
+
+    .sidebar, .aux-pane {
+      background: var(--bg-panel);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .sidebar { border-right: 1px solid var(--border); }
+    .aux-pane { border-left: 1px solid var(--border); }
+
+    .section-hdr {
+      padding: 10px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .scroller {
+      overflow-y: auto;
+      min-height: 0;
+      flex: 1;
+      padding: 10px;
+    }
+
+    .session-item {
+      width: 100%;
+      text-align: left;
+      padding: 8px 10px;
+      margin-bottom: 6px;
+      border-radius: 6px;
+      background: var(--bg-elev);
+      border: 1px solid transparent;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .session-item.active {
+      border-color: var(--accent);
+    }
+
+    .session-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .sidebar-controls {
+      padding: 10px 12px;
+      border-top: 1px solid var(--border);
+      display: grid;
+      gap: 8px;
+      font-size: 12.5px;
+    }
+
+    .ctrl-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .ctrl-row select {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 3px 6px;
+    }
+
+    .chat-pane {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--bg-canvas);
+    }
+
+    .focus-bar {
+      padding: 8px 14px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      font-size: 12.5px;
+    }
+
+    .chat-feed {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .card.user {
+      border-left: 3px solid var(--accent);
+    }
+
+    .card.system {
+      border-left: 3px solid var(--warn);
+      background: var(--bg-elev);
+      font-size: 12.5px;
+    }
+
+    .card.tool {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      background: var(--bg-elev);
+    }
+
+    .card.tool.err {
+      border-left: 3px solid var(--err);
+    }
+
+    .card.phase-divider {
+      text-align: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      background: transparent;
+      border-style: dashed;
+      padding: 6px 10px;
+    }
+
+    details.thinking-box {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      color: var(--text-muted);
+      font-size: 12.5px;
+    }
+
+    details.thinking-box summary {
+      cursor: pointer;
+      font-weight: 600;
+      user-select: none;
+    }
+
+    .composer {
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border);
+      padding: 10px 14px;
+      display: grid;
+      gap: 8px;
+    }
+
+    .composer textarea {
+      width: 100%;
+      min-height: 46px;
+      max-height: 180px;
+      field-sizing: content;
+      resize: vertical;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+
+    .composer-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .tab-bar {
+      display: flex;
+      gap: 4px;
+      padding: 8px;
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .tab-btn {
+      font-size: 12px;
+      padding: 4px 8px;
+    }
+
+    .tab-btn.active {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }
+
+    .step-row {
+      display: flex;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--bg-elev);
+      margin-bottom: 6px;
+      font-size: 13px;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 6px 10px;
+      font-size: 12.5px;
+      background: var(--bg-elev);
+      padding: 10px;
+      border-radius: 6px;
+    }
+
+    dialog {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--bg-panel);
+      color: var(--text-primary);
+      max-width: 560px;
+      width: 92vw;
+      padding: 18px;
+    }
+
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+
+    dialog::backdrop {
+      background: rgb(0 0 0 / 0.55);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 14px;
+    }
+
+    .field-input {
+      width: 100%;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      margin-top: 6px;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>Dubu Kimchi</span>
+      <span id="conn-badge" class="badge warn">Connecting...</span>
+      <span id="branch-badge" class="badge mono">branch: -</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;">
+      <label class="mono" style="font-size:12px;">Theme
+        <select id="theme-select">
+          <option value="system">System</option>
+          <option value="dark">Dark</option>
+          <option value="light">Light</option>
+        </select>
+      </label>
+      <button type="button" id="btn-auth">Token</button>
+    </div>
+  </header>
+
+  <main class="workspace-grid">
+    <aside class="sidebar">
+      <div class="section-hdr">
+        <span>Sessions</span>
+        <button type="button" id="btn-new-session" class="primary">+ New</button>
+      </div>
+      <div id="session-list" class="scroller"></div>
+      <div class="sidebar-controls">
+        <div class="ctrl-row">
+          <span>Planner</span>
+          <span id="lbl-planner" class="mono">-</span>
+        </div>
+        <div class="ctrl-row">
+          <span>Executor</span>
+          <span id="lbl-executor" class="mono">-</span>
+        </div>
+        <div class="ctrl-row">
+          <label for="sel-thinking">Thinking</label>
+          <select id="sel-thinking">
+            <option value="off">off</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+          </select>
+        </div>
+        <div class="ctrl-row">
+          <label for="sel-mode">Permissions</label>
+          <select id="sel-mode">
+            <option value="safe">safe</option>
+            <option value="workspace">workspace</option>
+            <option value="headless_deny_tier3">headless</option>
+          </select>
+        </div>
+      </div>
+    </aside>
+
+    <section class="chat-pane">
+      <div class="focus-bar">
+        <span id="phase-badge" class="badge">PLAN</span>
+        <span id="focus-text" style="flex:1;min-width:140px;">Idle — enter a task below</span>
+        <span id="kv-badge" class="badge mono">KV: 0%</span>
+        <span id="prefix-badge" class="badge ok mono">Prefix OK</span>
+      </div>
+      <div id="chat-feed" class="chat-feed scroller"></div>
+      <form id="composer-form" class="composer">
+        <textarea id="prompt-input" placeholder="Describe a task, ask a question, or send a mid-execution instruction... (Enter to send, Shift+Enter for newline)"></textarea>
+        <div class="composer-actions">
+          <div style="display:flex;align-items:center;gap:12px;">
+            <label style="display:flex;align-items:center;gap:5px;font-size:12.5px;">
+              <input type="checkbox" id="chk-plan-only"> Plan only
+            </label>
+            <button type="button" id="btn-open-swarm">/swarm</button>
+          </div>
+          <button type="submit" class="primary">Send</button>
+        </div>
+      </form>
+    </section>
+
+    <aside class="aux-pane">
+      <div class="tab-bar" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="steps">Steps</button>
+        <button type="button" class="tab-btn" data-tab="tasks">Tasks</button>
+        <button type="button" class="tab-btn" data-tab="subagents">Subagents</button>
+        <button type="button" class="tab-btn" data-tab="artifacts">Artifacts</button>
+        <button type="button" class="tab-btn" data-tab="trace">Files &amp; Trace</button>
+      </div>
+      <div id="aux-content" class="scroller"></div>
+    </aside>
+  </main>
+
+  <dialog id="auth-dialog" aria-labelledby="auth-title">
+    <h2 id="auth-title" style="margin-top:0;">Remote Access Token</h2>
+    <p style="color:var(--text-muted);margin:6px 0;">Enter the bearer token printed by <code>dubu-kimchi web</code>.</p>
+    <form method="dialog" id="auth-form">
+      <input id="auth-token-input" class="field-input mono" type="password" placeholder="Token" autofocus>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel">Cancel</button>
+        <button type="submit" value="login" class="primary">Authenticate</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="approval-dialog" aria-labelledby="approval-title">
+    <h2 id="approval-title" style="margin-top:0;">Privileged Action Approval</h2>
+    <p id="approval-summary" class="mono" style="background:var(--bg-elev);padding:8px;border-radius:6px;"></p>
+    <p id="approval-reasons" style="color:var(--warn);font-size:13px;"></p>
+    <form method="dialog">
+      <div class="dialog-actions">
+        <button type="submit" value="deny" autofocus>Deny</button>
+        <button type="submit" value="allow" class="primary">Allow</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="question-dialog" aria-labelledby="question-title">
+    <h2 id="question-title" style="margin-top:0;">Agent Question</h2>
+    <form method="dialog" id="question-form">
+      <div id="question-fields"></div>
+      <div class="dialog-actions">
+        <button type="submit" value="submit" class="primary">Submit Answers</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="artifact-dialog" aria-labelledby="artifact-title">
+    <h2 id="artifact-title" style="margin-top:0;">Artifact Feedback Requested</h2>
+    <p id="artifact-review-meta" style="color:var(--text-muted);"></p>
+    <form method="dialog">
+      <textarea id="artifact-feedback-input" class="field-input" rows="3" placeholder="Optional feedback (leave empty to proceed)..."></textarea>
+      <div class="dialog-actions">
+        <button type="submit" value="feedback">Send Feedback</button>
+        <button type="submit" value="proceed" class="primary" autofocus>Proceed</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="swarm-dialog" aria-labelledby="swarm-title">
+    <h2 id="swarm-title" style="margin-top:0;">Launch /swarm Subtasks</h2>
+    <p style="color:var(--text-muted);font-size:13px;">Enter one subtask prompt per line. Each runs in an isolated git worktree.</p>
+    <form method="dialog">
+      <textarea id="swarm-tasks-input" class="field-input" rows="5" placeholder="Audit crate A for unwrap() calls&#10;Add unit tests for parser"></textarea>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel">Cancel</button>
+        <button type="submit" value="run" class="primary">Launch Swarm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module">
+    const state = {
+      sessionId: null,
+      sessions: [],
+      status: null,
+      activeTab: 'steps',
+      steps: [],
+      tasks: [],
+      subagents: [],
+      board: [],
+      artifacts: [],
+      selectedArtifactContent: null,
+      stats: null,
+      streamThinkEl: null,
+      streamTextEl: null,
+      pendingQueue: [],
+      activePrompt: null,
+    };
+
+    const el = (id) => document.getElementById(id);
+
+    // Theme selector
+    const themeSelect = el('theme-select');
+    const savedTheme = localStorage.getItem('dk-theme') || 'system';
+    themeSelect.value = savedTheme;
+    applyTheme(savedTheme);
+    themeSelect.addEventListener('change', () => {
+      localStorage.setItem('dk-theme', themeSelect.value);
+      applyTheme(themeSelect.value);
+    });
+    function applyTheme(val) {
+      if (val === 'system') document.documentElement.removeAttribute('data-theme');
+      else document.documentElement.setAttribute('data-theme', val);
+    }
+
+    async function api(path, opts = {}) {
+      const resp = await fetch(path, {
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+      if (resp.status === 401) {
+        openAuthDialog();
+        throw new Error('Unauthorized');
+      }
+      if (!resp.ok) {
+        throw new Error(await resp.text());
+      }
+      return resp.json();
+    }
+
+    function openAuthDialog() {
+      const dlg = el('auth-dialog');
+      if (!dlg.open) dlg.showModal();
+    }
+
+    el('btn-auth').addEventListener('click', openAuthDialog);
+    el('auth-dialog').addEventListener('close', async () => {
+      const dlg = el('auth-dialog');
+      const val = dlg.returnValue;
+      dlg.returnValue = '';
+      if (val === 'login') {
+        const token = el('auth-token-input').value.trim();
+        if (token) {
+          await fetch('/api/auth/login', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ token }),
+          });
+          await refreshAll();
+          connectEvents();
+        }
+      }
+    });
+
+    async function refreshStatusAndSessions() {
+      const [status, sessResp] = await Promise.all([
+        api('/api/status'),
+        api('/api/sessions'),
+      ]);
+      state.status = status;
+      state.sessions = sessResp.sessions || [];
+      el('branch-badge').textContent = `branch: ${status.git_branch}`;
+      el('lbl-planner').textContent = `${status.planner_model} (${status.planner_backend})`;
+      el('lbl-executor').textContent = `${status.executor_model} (${status.executor_backend})`;
+      el('sel-thinking').value = status.thinking_effort;
+      el('sel-mode').value = status.permission_mode;
+      renderSessions();
+    }
+
+    function renderSessions() {
+      const list = el('session-list');
+      list.replaceChildren();
+      for (const s of state.sessions) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'session-item' + (s.session_id === state.sessionId ? ' active' : '');
+        const title = document.createElement('div');
+        title.textContent = s.goal || s.session_id;
+        title.style.fontWeight = '600';
+        const meta = document.createElement('div');
+        meta.className = 'session-meta';
+        const left = document.createElement('span');
+        left.textContent = `${s.session_id} · ${s.phase}`;
+        const right = document.createElement('span');
+        right.textContent = `${s.steps_done}/${s.steps_total}`;
+        meta.append(left, right);
+        btn.append(title, meta);
+        btn.addEventListener('click', () => loadSession(s.session_id));
+        list.appendChild(btn);
+      }
+    }
+
+    async function loadSession(sid) {
+      state.sessionId = sid;
+      state.selectedArtifactContent = null;
+      renderSessions();
+      const detail = await api(`/api/sessions/${encodeURIComponent(sid)}`);
+      const snap = detail.snapshot;
+      state.steps = snap.steps || [];
+      state.tasks = detail.tasks || [];
+      state.subagents = detail.subagents || [];
+      state.board = detail.board || [];
+      state.artifacts = detail.artifacts || [];
+
+      el('phase-badge').textContent = snap.phase;
+      el('focus-text').textContent = snap.focus || snap.goal || 'Active session';
+
+      const feed = el('chat-feed');
+      feed.replaceChildren();
+      state.streamThinkEl = null;
+      state.streamTextEl = null;
+      for (const t of (snap.turns || [])) {
+        if (t.message.role === 'system') continue;
+        if (t.message.content && t.message.content.startsWith('<runtime_state>')) continue;
+        if (t.message.role === 'user') {
+          appendCard('user', t.message.content);
+        } else if (t.message.role === 'tool') {
+          appendToolCard(`${t.tool_name || 'tool'} result`, t.message.content, t.is_error);
+        } else {
+          appendCard('assistant', t.message.content);
+        }
+      }
+      renderAux();
+    }
+
+    function appendCard(kind, text) {
+      state.streamThinkEl = null;
+      state.streamTextEl = null;
+      const feed = el('chat-feed');
+      const div = document.createElement('div');
+      div.className = `card ${kind}`;
+      div.textContent = text;
+      feed.appendChild(div);
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function appendToolCard(header, body, isErr) {
+      state.streamThinkEl = null;
+      state.streamTextEl = null;
+      const feed = el('chat-feed');
+      const div = document.createElement('div');
+      div.className = 'card tool' + (isErr ? ' err' : '');
+      const title = document.createElement('div');
+      title.style.fontWeight = '700';
+      title.textContent = header;
+      const pre = document.createElement('div');
+      pre.textContent = body;
+      div.append(title, pre);
+      feed.appendChild(div);
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function appendDelta(kind, chunk) {
+      const feed = el('chat-feed');
+      if (kind === 'thinking') {
+        if (!state.streamThinkEl) {
+          const det = document.createElement('details');
+          det.className = 'thinking-box';
+          const sum = document.createElement('summary');
+          sum.textContent = 'Thinking';
+          const body = document.createElement('div');
+          body.style.whiteSpace = 'pre-wrap';
+          det.append(sum, body);
+          feed.appendChild(det);
+          state.streamThinkEl = body;
+        }
+        state.streamThinkEl.textContent += chunk;
+      } else {
+        if (!state.streamTextEl) {
+          const div = document.createElement('div');
+          div.className = 'card assistant';
+          feed.appendChild(div);
+          state.streamTextEl = div;
+        }
+        state.streamTextEl.textContent += chunk;
+      }
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function renderAux() {
+      const box = el('aux-content');
+      box.replaceChildren();
+      if (state.activeTab === 'steps') {
+        if (!state.steps.length) {
+          const p = document.createElement('p');
+          p.style.color = 'var(--text-muted)';
+          p.textContent = 'No steps yet.';
+          box.appendChild(p);
+          return;
+        }
+        for (const s of state.steps) {
+          const row = document.createElement('div');
+          row.className = 'step-row';
+          const mark = s.status === 'done' ? '[x]' : s.status === 'in_progress' ? '[~]' : s.status === 'skipped' ? '[-]' : s.status === 'failed' ? '[!]' : '[ ]';
+          const mSpan = document.createElement('span');
+          mSpan.className = 'mono';
+          mSpan.textContent = mark;
+          const tSpan = document.createElement('span');
+          tSpan.textContent = s.title;
+          row.append(mSpan, tSpan);
+          box.appendChild(row);
+        }
+      } else if (state.activeTab === 'tasks') {
+        if (!state.tasks.length) {
+          const p = document.createElement('p');
+          p.style.color = 'var(--text-muted)';
+          p.textContent = 'No background tasks or schedules.';
+          box.appendChild(p);
+          return;
+        }
+        for (const t of state.tasks) {
+          const card = document.createElement('div');
+          card.className = 'card';
+          card.style.marginBottom = '8px';
+          const hdr = document.createElement('div');
+          hdr.style.display = 'flex';
+          hdr.style.justifyContent = 'space-between';
+          const lbl = document.createElement('strong');
+          lbl.className = 'mono';
+          lbl.textContent = `${t.task_id} (${t.state.status})`;
+          hdr.appendChild(lbl);
+          if (t.state.status === 'running' && state.sessionId) {
+            const killBtn = document.createElement('button');
+            killBtn.type = 'button';
+            killBtn.className = 'danger';
+            killBtn.textContent = 'Kill';
+            killBtn.addEventListener('click', async () => {
+              await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/tasks/${encodeURIComponent(t.task_id)}/kill`, { method: 'POST', body: '{}' });
+              state.tasks = (await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/tasks`)).tasks;
+              renderAux();
+            });
+            hdr.appendChild(killBtn);
+          }
+          const sum = document.createElement('div');
+          sum.textContent = t.summary;
+          card.append(hdr, sum);
+          box.appendChild(card);
+        }
+      } else if (state.activeTab === 'subagents') {
+        for (const sub of state.subagents) {
+          const card = document.createElement('div');
+          card.className = 'card';
+          card.style.marginBottom = '8px';
+          card.textContent = `${sub.conversation_id} | ${sub.role} (${sub.type_name}) — ${sub.state}`;
+          box.appendChild(card);
+        }
+        for (const b of state.board.slice(-15)) {
+          const card = document.createElement('div');
+          card.className = 'card system';
+          card.style.marginBottom = '6px';
+          card.textContent = `[${b.sender}] ${b.text}`;
+          box.appendChild(card);
+        }
+        if (!state.subagents.length && !state.board.length) {
+          const p = document.createElement('p');
+          p.style.color = 'var(--text-muted)';
+          p.textContent = 'No subagent or /swarm activity yet.';
+          box.appendChild(p);
+        }
+      } else if (state.activeTab === 'artifacts') {
+        for (const art of state.artifacts) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'session-item';
+          btn.textContent = `${art.name} — ${art.metadata.summary}`;
+          btn.addEventListener('click', async () => {
+            const res = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/artifacts/${encodeURIComponent(art.name)}`);
+            state.selectedArtifactContent = res.content;
+            renderAux();
+          });
+          box.appendChild(btn);
+        }
+        if (state.selectedArtifactContent !== null) {
+          const pre = document.createElement('pre');
+          pre.className = 'card';
+          pre.textContent = state.selectedArtifactContent;
+          box.appendChild(pre);
+        }
+      } else if (state.activeTab === 'trace') {
+        const grid = document.createElement('div');
+        grid.className = 'kv-grid';
+        const st = state.stats || {};
+        const entries = [
+          ['Turns', st.turns ?? 0],
+          ['Phase transitions', st.phase_transitions ?? 0],
+          ['Recoveries', st.recoveries ?? 0],
+          ['Model swaps', st.model_swaps ?? 0],
+          ['Prompt tokens', st.total_prompt_tokens ?? 0],
+          ['Cached tokens', st.total_cached_tokens ?? 0],
+          ['KV hit ratio', ((st.kv_cache_hit_ratio ?? 0) * 100).toFixed(1) + '%'],
+          ['Prefix violations', st.prefix_invariance_violations ?? 0],
+          ['Edit rejections', `${st.edit_rejections ?? 0}/${st.edit_attempts ?? 0}`],
+          ['Egress blocked', st.egress_blocked ?? 0],
+        ];
+        for (const [k, v] of entries) {
+          const kl = document.createElement('span');
+          kl.style.color = 'var(--text-muted)';
+          kl.textContent = k;
+          const vl = document.createElement('span');
+          vl.className = 'mono';
+          vl.textContent = String(v);
+          grid.append(kl, vl);
+        }
+        box.appendChild(grid);
+        if (state.status && state.status.dirty_files.length) {
+          const hdr = document.createElement('div');
+          hdr.style.margin = '12px 0 6px';
+          hdr.style.fontWeight = '700';
+          hdr.textContent = 'Modified Files';
+          box.appendChild(hdr);
+          for (const f of state.status.dirty_files) {
+            const row = document.createElement('div');
+            row.className = 'mono';
+            row.textContent = f;
+            box.appendChild(row);
+          }
+        }
+      }
+    }
+
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.activeTab = btn.dataset.tab;
+        renderAux();
+      });
+    });
+
+    el('btn-new-session').addEventListener('click', () => {
+      state.sessionId = null;
+      state.steps = [];
+      state.tasks = [];
+      state.subagents = [];
+      state.artifacts = [];
+      el('chat-feed').replaceChildren();
+      el('focus-text').textContent = 'New session — enter a task below';
+      renderSessions();
+      renderAux();
+    });
+
+    el('sel-thinking').addEventListener('change', async () => {
+      await api('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({ thinking_effort: el('sel-thinking').value }),
+      });
+    });
+
+    el('sel-mode').addEventListener('change', async () => {
+      await api('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({ permission_mode: el('sel-mode').value }),
+      });
+    });
+
+    el('prompt-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        el('composer-form').requestSubmit();
+      }
+    });
+
+    el('composer-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = el('prompt-input');
+      const prompt = input.value.trim();
+      if (!prompt) return;
+      input.value = '';
+      appendCard('user', prompt);
+      if (state.sessionId) {
+        await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/prompt`, {
+          method: 'POST',
+          body: JSON.stringify({ prompt }),
+        });
+      } else {
+        const res = await api('/api/sessions', {
+          method: 'POST',
+          body: JSON.stringify({ prompt, plan_only: el('chk-plan-only').checked }),
+        });
+        state.sessionId = res.session_id;
+        await refreshStatusAndSessions();
+      }
+    });
+
+    el('btn-open-swarm').addEventListener('click', () => el('swarm-dialog').showModal());
+    el('swarm-dialog').addEventListener('close', async () => {
+      const dlg = el('swarm-dialog');
+      const val = dlg.returnValue;
+      dlg.returnValue = '';
+      if (val !== 'run') return;
+      const lines = el('swarm-tasks-input').value.split('\n').map((s) => s.trim()).filter(Boolean);
+      if (!lines.length) return;
+      const tasks = lines.map((p, idx) => ({
+        id: `swarm-${idx + 1}`,
+        prompt: p,
+        output_schema: { type: 'object', required: ['summary'], properties: { summary: { type: 'string' } } },
+      }));
+      const sid = state.sessionId || 'swarm';
+      const rep = await api(`/api/sessions/${encodeURIComponent(sid)}/swarm`, {
+        method: 'POST',
+        body: JSON.stringify({ tasks }),
+      });
+      appendToolCard('/swarm completed', JSON.stringify(rep, null, 2), false);
+    });
+
+    function showNextInteraction() {
+      if (state.activePrompt || !state.pendingQueue.length) return;
+      const next = state.pendingQueue.shift();
+      state.activePrompt = next;
+      const req = next.request;
+
+      if (req.kind === 'approval') {
+        el('approval-summary').textContent = `${req.tool_name}: ${req.summary}`;
+        el('approval-reasons').textContent = (req.reasons || []).join('; ');
+        el('approval-dialog').showModal();
+      } else if (req.kind === 'questions') {
+        const container = el('question-fields');
+        container.replaceChildren();
+        req.questions.forEach((q, qi) => {
+          const fs = document.createElement('fieldset');
+          fs.style.border = '1px solid var(--border)';
+          fs.style.borderRadius = '6px';
+          fs.style.marginBottom = '10px';
+          const leg = document.createElement('legend');
+          leg.textContent = q.question;
+          fs.appendChild(leg);
+          q.options.forEach((opt, oi) => {
+            const lbl = document.createElement('label');
+            lbl.style.display = 'block';
+            const inp = document.createElement('input');
+            inp.type = q.is_multi_select ? 'checkbox' : 'radio';
+            inp.name = `q_${qi}`;
+            inp.value = opt;
+            if (oi === 0 && !q.is_multi_select) inp.checked = true;
+            lbl.append(inp, ' ', opt);
+            fs.appendChild(lbl);
+          });
+          const custom = document.createElement('input');
+          custom.type = 'text';
+          custom.className = 'field-input';
+          custom.placeholder = 'Other (optional)';
+          custom.dataset.customFor = String(qi);
+          fs.appendChild(custom);
+          container.appendChild(fs);
+        });
+        el('question-dialog').showModal();
+      } else if (req.kind === 'artifact_review') {
+        el('artifact-review-meta').textContent = `${req.path} — ${req.metadata.summary}`;
+        el('artifact-feedback-input').value = '';
+        el('artifact-dialog').showModal();
+      }
+    }
+
+    el('approval-dialog').addEventListener('close', async () => {
+      const dlg = el('approval-dialog');
+      const allow = dlg.returnValue === 'allow';
+      dlg.returnValue = '';
+      const prm = state.activePrompt;
+      state.activePrompt = null;
+      if (prm) {
+        await api(`/api/interactions/${encodeURIComponent(prm.prompt_id)}`, {
+          method: 'POST',
+          body: JSON.stringify({ kind: 'approval', allow }),
+        });
+      }
+      showNextInteraction();
+    });
+
+    el('question-dialog').addEventListener('close', async () => {
+      const dlg = el('question-dialog');
+      dlg.returnValue = '';
+      const prm = state.activePrompt;
+      state.activePrompt = null;
+      if (prm && prm.request.kind === 'questions') {
+        const answers = prm.request.questions.map((q, qi) => {
+          const checked = [...document.querySelectorAll(`input[name="q_${qi}"]:checked`)].map((i) => i.value);
+          const custom = document.querySelector(`input[data-custom-for="${qi}"]`)?.value.trim();
+          if (custom) checked.push(custom);
+          return { question: q.question, selected: checked };
+        });
+        await api(`/api/interactions/${encodeURIComponent(prm.prompt_id)}`, {
+          method: 'POST',
+          body: JSON.stringify({ kind: 'questions', answers }),
+        });
+      }
+      showNextInteraction();
+    });
+
+    el('artifact-dialog').addEventListener('close', async () => {
+      const dlg = el('artifact-dialog');
+      const val = dlg.returnValue;
+      dlg.returnValue = '';
+      const prm = state.activePrompt;
+      state.activePrompt = null;
+      if (prm) {
+        const fb = el('artifact-feedback-input').value.trim();
+        const proceed = val === 'proceed' || !fb;
+        await api(`/api/interactions/${encodeURIComponent(prm.prompt_id)}`, {
+          method: 'POST',
+          body: JSON.stringify({ kind: 'artifact_review', proceed, feedback: proceed ? null : fb }),
+        });
+      }
+      showNextInteraction();
+    });
+
+    function handleRemoteEvent(ev) {
+      if (ev.event === 'session_started') {
+        if (!state.sessionId) state.sessionId = ev.session_id;
+        refreshStatusAndSessions().catch(() => {});
+      } else if (ev.event === 'interaction_required') {
+        state.pendingQueue.push(ev);
+        showNextInteraction();
+      } else if (ev.event === 'settings_updated') {
+        el('sel-thinking').value = ev.thinking_effort;
+        el('sel-mode').value = ev.permission_mode;
+      } else if (ev.event === 'ui') {
+        if (state.sessionId && ev.session_id !== state.sessionId) return;
+        const p = ev.payload;
+        if (p.kind === 'thinking_delta') appendDelta('thinking', p.text);
+        else if (p.kind === 'content_delta') appendDelta('content', p.text);
+        else if (p.kind === 'phase_transition') {
+          el('phase-badge').textContent = p.to;
+          appendCard('phase-divider', `${p.from} -> ${p.to} | model=${p.model} | thinking=${p.thinking} | swap=${p.swap_ms}ms (${p.reason})`);
+        } else if (p.kind === 'tool_call') {
+          appendToolCard(`tool:call ${p.name}`, JSON.stringify(p.arguments), false);
+        } else if (p.kind === 'tool_result') {
+          appendToolCard(`tool:${p.is_error ? 'ERR' : 'OK'} ${p.name}`, p.summary, p.is_error);
+        } else if (p.kind === 'focus_updated') {
+          el('focus-text').textContent = p.focus;
+        } else if (p.kind === 'steps_updated') {
+          state.steps = p.steps;
+          renderAux();
+        } else if (p.kind === 'artifact_written') {
+          api(`/api/sessions/${encodeURIComponent(ev.session_id)}/artifacts`).then((r) => {
+            state.artifacts = r.artifacts || [];
+            renderAux();
+          }).catch(() => {});
+        } else if (p.kind === 'system_notification') {
+          appendCard('system', `[${p.sender}] ${p.title}`);
+        } else if (p.kind === 'plan_review_due') {
+          appendCard('system', `Plan review due after ${p.invocations} execution tool calls.`);
+        } else if (p.kind === 'done') {
+          const out = p.outcome;
+          state.stats = out.stats;
+          el('phase-badge').textContent = out.final_phase;
+          const kv = ((out.stats.kv_cache_hit_ratio || 0) * 100).toFixed(1);
+          el('kv-badge').textContent = `KV: ${kv}%`;
+          const viol = out.stats.prefix_invariance_violations || 0;
+          el('prefix-badge').textContent = viol === 0 ? 'Prefix OK' : `Prefix Violation (${viol})`;
+          el('prefix-badge').className = viol === 0 ? 'badge ok mono' : 'badge err mono';
+          appendCard('phase-divider', `Session ${out.session_id} finished [${out.final_phase}]: ${out.summary}`);
+          refreshStatusAndSessions().catch(() => {});
+          renderAux();
+        }
+      }
+    }
+
+    let eventSource = null;
+    function connectEvents() {
+      if (eventSource) eventSource.close();
+      eventSource = new EventSource('/api/events');
+      eventSource.onopen = () => {
+        el('conn-badge').textContent = 'Connected';
+        el('conn-badge').className = 'badge ok';
+      };
+      eventSource.onerror = () => {
+        el('conn-badge').textContent = 'Disconnected';
+        el('conn-badge').className = 'badge err';
+      };
+      eventSource.onmessage = (msg) => {
+        try {
+          handleRemoteEvent(JSON.parse(msg.data));
+        } catch {}
+      };
+    }
+
+    async function refreshAll() {
+      await refreshStatusAndSessions();
+      if (state.sessions.length && !state.sessionId) {
+        await loadSession(state.sessions[0].session_id);
+      }
+      const pending = await api('/api/interactions');
+      for (const p of (pending.pending || [])) {
+        state.pendingQueue.push(p);
+      }
+      showNextInteraction();
+    }
+
+    refreshAll().then(connectEvents).catch(() => {});
+  </script>
+</body>
+</html>

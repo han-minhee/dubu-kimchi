@@ -1,0 +1,282 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::{Method, Request, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::response::sse::{Event, Sse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use dubu_kimchi_core::config::Config;
+use dubu_kimchi_core::runtime::interaction::{InteractionKind, InteractionResponse};
+use dubu_kimchi_core::tools::git::git_output;
+use dubu_kimchi_core::types::QuestionAnswer;
+use dubu_kimchi_web::api::build_router;
+use dubu_kimchi_web::client::RemoteClient;
+use dubu_kimchi_web::hub::DaemonState;
+use dubu_kimchi_web::protocol::{RemoteEvent, StartSessionReq};
+use futures_util::stream;
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper_util::rt::TokioExecutor;
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+async fn init_git_repo(dir: &std::path::Path) {
+    git_output(dir, &["init", "-b", "main"]).await.unwrap();
+    git_output(dir, &["config", "user.email", "test@dubu-kimchi.local"])
+        .await
+        .unwrap();
+    git_output(dir, &["config", "user.name", "Dubu Kimchi Test"])
+        .await
+        .unwrap();
+    std::fs::write(dir.join("README.md"), "# Test\n").unwrap();
+    git_output(dir, &["add", "README.md"]).await.unwrap();
+    git_output(dir, &["commit", "-m", "chore: init"])
+        .await
+        .unwrap();
+}
+
+async fn start_mock_llm(replies: Vec<String>) -> String {
+    let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
+    let app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [{"id": "mock-model", "max_model_len": 32768}]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|State(q): State<Arc<Mutex<VecDeque<String>>>>, Json(body): Json<Value>| async move {
+                let text = q
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pop_front()
+                    .unwrap_or_else(|| "done".to_owned());
+                let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                if is_stream {
+                    let events = vec![
+                        Ok::<Event, std::convert::Infallible>(
+                            Event::default().data(
+                                json!({
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {"content": text},
+                                        "finish_reason": "stop",
+                                    }],
+                                    "usage": {
+                                        "prompt_tokens": 500,
+                                        "completion_tokens": 20,
+                                        "prompt_tokens_details": {"cached_tokens": 350}
+                                    }
+                                })
+                                .to_string(),
+                            ),
+                        ),
+                        Ok(Event::default().data("[DONE]")),
+                    ];
+                    Sse::new(stream::iter(events)).into_response()
+                } else {
+                    Json(json!({
+                        "id": "mock",
+                        "object": "chat.completion",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": text },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": 500,
+                            "completion_tokens": 20,
+                            "prompt_tokens_details": {"cached_tokens": 350}
+                        }
+                    }))
+                    .into_response()
+                }
+            }),
+        )
+        .with_state(queue);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn web_ui_auth_cookies_and_remote_interactive_session() {
+    let dir = tempdir().expect("tempdir");
+    init_git_repo(dir.path()).await;
+
+    let llm_url = start_mock_llm(vec![
+        concat!(
+            "<tool_call>\n{\"name\":\"update_focus\",\"arguments\":{\"focus\":\"Clarifying setup\"}}\n</tool_call>\n",
+            "<tool_call>\n{\"name\":\"update_steps\",\"arguments\":{\"steps\":[{\"title\":\"Confirm choice\",\"status\":\"in_progress\"}]}}\n</tool_call>\n",
+            "<tool_call>\n{\"name\":\"ask_question\",\"arguments\":{\"questions\":[{\"question\":\"Target env?\",\"options\":[\"local\",\"remote\"]}]}}\n</tool_call>"
+        ).to_owned(),
+        "<tool_call>\n{\"name\":\"artifact_write\",\"arguments\":{\"name\":\"summary.md\",\"content\":\"# Remote Summary\\nApproved.\",\"summary\":\"Summary doc\"}}\n</tool_call>\n<tool_call>\n{\"name\":\"exit_plan_mode\",\"arguments\":{\"plan\":\"Run check\"}}\n</tool_call>".to_owned(),
+        // Tier-3 command requires interactive remote approval (`echo .. && curl ..` classified Tier 3)!
+        "<tool_call>\n{\"name\":\"shell_exec\",\"arguments\":{\"command\":\"echo checked && curl --version\"}}\n</tool_call>".to_owned(),
+        "<tool_call>\n{\"name\":\"task_complete\",\"arguments\":{\"summary\":\"Remote workflow completed.\"}}\n</tool_call>".to_owned(),
+    ]).await;
+
+    let mut cfg = Config::default();
+    cfg.planner.base_url = llm_url.clone();
+    cfg.executor.base_url = llm_url;
+    cfg.planner.model = "mock-model".to_owned();
+    cfg.executor.model = "mock-model".to_owned();
+
+    let state = DaemonState::new(
+        cfg,
+        dir.path().to_path_buf(),
+        Some("secret-token".to_owned()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_addr = listener.local_addr().unwrap();
+    let app = build_router(Arc::clone(&state));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let web_url = format!("http://{web_addr}");
+
+    // 1. Verify GET / returns embedded Web UI adhering to Modern Web Guidance
+    let raw_http = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let idx_resp = raw_http
+        .request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("{web_url}/"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(idx_resp.status(), StatusCode::OK);
+    let html_bytes = idx_resp.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&html_bytes);
+    assert!(html.contains("<meta name=\"color-scheme\" content=\"light dark\">"));
+    assert!(html.contains("<dialog"));
+    assert!(!html.contains("innerHTML"));
+
+    // 2. Verify unauthenticated /api/status fails 401, and POST /api/auth/login sets HttpOnly cookie
+    let unauth_client = RemoteClient::new(&web_url, None);
+    assert!(unauth_client.status().await.is_err());
+
+    let login_resp = raw_http
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("{web_url}/api/auth/login"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"token":"secret-token"}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let set_cookie = login_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(set_cookie.contains("dk_token=secret-token"));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+
+    // 3. Authenticated RemoteClient drives full interactive remote session via SSE + /api/interactions
+    let client = RemoteClient::new(&web_url, Some("secret-token".to_owned()));
+    let status = client.status().await.expect("status");
+    assert!(status.auth_required);
+    assert_eq!(status.git_branch, "main");
+
+    let mut events = client.subscribe_events().await.expect("subscribe sse");
+    let sid = client
+        .start_session(&StartSessionReq {
+            prompt: "Run remote parity workflow".to_owned(),
+            session_id: None,
+            plan_only: false,
+            start_phase: None,
+        })
+        .await
+        .expect("start session");
+
+    let mut saw_focus = false;
+    let mut saw_steps = false;
+    let mut saw_done = false;
+    let mut resolved_question = false;
+    let mut resolved_approval = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), events.recv()).await else {
+            break;
+        };
+        match ev {
+            RemoteEvent::InteractionRequired(info) => match &info.request {
+                InteractionKind::Questions { questions } => {
+                    resolved_question = true;
+                    client
+                        .resolve_interaction(
+                            &info.prompt_id,
+                            &InteractionResponse::Questions {
+                                answers: vec![QuestionAnswer {
+                                    question: questions[0].question.clone(),
+                                    selected: vec!["remote".to_owned()],
+                                }],
+                            },
+                        )
+                        .await
+                        .expect("resolve question");
+                }
+                InteractionKind::Approval(_) => {
+                    resolved_approval = true;
+                    // Deny curl so it never invokes network, verifying approval decision flow cleanly!
+                    client
+                        .resolve_interaction(
+                            &info.prompt_id,
+                            &InteractionResponse::Approval { allow: false },
+                        )
+                        .await
+                        .expect("resolve approval");
+                }
+                InteractionKind::ArtifactReview { .. } => {}
+            },
+            RemoteEvent::Ui { payload, .. } => match payload["kind"].as_str().unwrap_or_default() {
+                "focus_updated" => saw_focus = true,
+                "steps_updated" => saw_steps = true,
+                "done" => {
+                    saw_done = true;
+                    break;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    assert!(saw_focus);
+    assert!(saw_steps);
+    assert!(resolved_question);
+    assert!(resolved_approval);
+    assert!(saw_done);
+
+    let arts = client.list_artifacts(&sid).await.expect("list artifacts");
+    assert!(arts.iter().any(|a| a.name == "summary.md"));
+    let summary_md = client
+        .read_artifact(&sid, "summary.md")
+        .await
+        .expect("read artifact");
+    assert!(summary_md.contains("Approved."));
+}
