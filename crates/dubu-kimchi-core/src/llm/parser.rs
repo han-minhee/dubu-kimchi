@@ -35,7 +35,8 @@ pub fn parse_assistant_turn(
         thinking_parts.push(r.trim().to_owned());
     }
 
-    let (without_think, extracted_think) = extract_tag_blocks(raw_content, "<think>", "</think>");
+    let (clean_content, extracted_think, tool_blocks, unclosed_tool_tag) =
+        scan_think_and_tool_blocks(raw_content);
     for t in extracted_think {
         if !t.trim().is_empty() {
             thinking_parts.push(t.trim().to_owned());
@@ -43,7 +44,7 @@ pub fn parse_assistant_turn(
     }
 
     let mut tool_calls = Vec::new();
-    let mut truncated_tool_call = false;
+    let mut truncated_tool_call = unclosed_tool_tag;
 
     for (idx, tc) in native_tool_calls.iter().enumerate() {
         match serde_json::from_str::<Value>(&tc.arguments) {
@@ -61,11 +62,6 @@ pub fn parse_assistant_turn(
                 truncated_tool_call = true;
             }
         }
-    }
-
-    let (clean_content, tool_blocks, unclosed_tool_tag) = extract_tool_call_blocks(&without_think);
-    if unclosed_tool_tag {
-        truncated_tool_call = true;
     }
 
     for (idx, block) in tool_blocks.into_iter().enumerate() {
@@ -122,54 +118,64 @@ pub fn parse_assistant_turn(
     }
 }
 
-fn extract_tag_blocks(input: &str, open: &str, close: &str) -> (String, Vec<String>) {
-    let mut remaining = String::with_capacity(input.len());
-    let mut extracted = Vec::new();
-    let mut cursor = 0;
+/// Single-pass left-to-right scanner separating `<think>...</think>` blocks from
+/// `<tool_call>...</tool_call>` blocks so nested tags inside either block are never
+/// misinterpreted across passes.
+fn scan_think_and_tool_blocks(input: &str) -> (String, Vec<String>, Vec<String>, bool) {
+    const THINK_OPEN: &str = "<think>";
+    const THINK_CLOSE: &str = "</think>";
+    const TOOL_OPEN: &str = "<tool_call>";
+    const TOOL_CLOSE: &str = "</tool_call>";
 
-    while let Some(rel_start) = input[cursor..].find(open) {
+    let mut clean = String::with_capacity(input.len());
+    let mut thinking = Vec::new();
+    let mut tool_blocks = Vec::new();
+    let mut unclosed_tool = false;
+    let mut cursor = 0usize;
+
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let next_think = rest.find(THINK_OPEN);
+        let next_tool = rest.find(TOOL_OPEN);
+
+        let (kind, rel_start) = match (next_think, next_tool) {
+            (Some(a), Some(b)) if a <= b => (0u8, a),
+            (Some(_), Some(b)) => (1u8, b),
+            (Some(a), None) => (0u8, a),
+            (None, Some(b)) => (1u8, b),
+            (None, None) => {
+                clean.push_str(rest);
+                break;
+            }
+        };
+
         let start = cursor + rel_start;
-        remaining.push_str(&input[cursor..start]);
-        let inner_start = start + open.len();
-        if let Some(rel_end) = input[inner_start..].find(close) {
-            let end = inner_start + rel_end;
-            extracted.push(input[inner_start..end].to_owned());
-            cursor = end + close.len();
+        clean.push_str(&input[cursor..start]);
+
+        if kind == 0 {
+            let inner_start = start + THINK_OPEN.len();
+            if let Some(rel_end) = input[inner_start..].find(THINK_CLOSE) {
+                let end = inner_start + rel_end;
+                thinking.push(input[inner_start..end].to_owned());
+                cursor = end + THINK_CLOSE.len();
+            } else {
+                thinking.push(input[inner_start..].to_owned());
+                break;
+            }
         } else {
-            // Unclosed <think> block: treat tail as thinking rather than visible content.
-            extracted.push(input[inner_start..].to_owned());
-            cursor = input.len();
-            break;
+            let inner_start = start + TOOL_OPEN.len();
+            if let Some(rel_end) = input[inner_start..].find(TOOL_CLOSE) {
+                let end = inner_start + rel_end;
+                tool_blocks.push(input[inner_start..end].to_owned());
+                cursor = end + TOOL_CLOSE.len();
+            } else {
+                unclosed_tool = true;
+                break;
+            }
         }
     }
-    remaining.push_str(&input[cursor..]);
-    (remaining, extracted)
-}
 
-fn extract_tool_call_blocks(input: &str) -> (String, Vec<String>, bool) {
-    let open = "<tool_call>";
-    let close = "</tool_call>";
-    let mut remaining = String::with_capacity(input.len());
-    let mut blocks = Vec::new();
-    let mut cursor = 0;
-    let mut unclosed = false;
-
-    while let Some(rel_start) = input[cursor..].find(open) {
-        let start = cursor + rel_start;
-        remaining.push_str(&input[cursor..start]);
-        let inner_start = start + open.len();
-        if let Some(rel_end) = input[inner_start..].find(close) {
-            let end = inner_start + rel_end;
-            blocks.push(input[inner_start..end].to_owned());
-            cursor = end + close.len();
-        } else {
-            unclosed = true;
-            cursor = input.len();
-            break;
-        }
-    }
-    remaining.push_str(&input[cursor..]);
-    (remaining, blocks, unclosed)
+    (clean, thinking, tool_blocks, unclosed_tool)
 }
 
 #[cfg(test)]

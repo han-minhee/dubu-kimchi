@@ -1,5 +1,5 @@
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{Result, bail};
 use regex::Regex;
@@ -174,13 +174,8 @@ pub fn ensure_within_worktree(worktree: &Path, candidate: &Path) -> Result<PathB
     Ok(resolved)
 }
 
-/// Classify shell commands for 3-tier permission gating.
-#[must_use]
-pub fn classify_shell_command(cmd: &str, worktree: &Path) -> CommandRisk {
-    let lower = cmd.to_ascii_lowercase();
-    let mut reasons = Vec::new();
-
-    let destructive_patterns: &[(&str, &str)] = &[
+static DESTRUCTIVE_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+    let specs: &[(&str, &str)] = &[
         (r"\brm\s+-[a-z]*[rf]", "recursive/force rm deletion"),
         (r"\brmdir\s+/[sq]", "Windows rmdir /s or /q wipe"),
         (r"\bdel\s+/[sqf]", "Windows del /s /q /f wipe"),
@@ -195,17 +190,36 @@ pub fn classify_shell_command(cmd: &str, worktree: &Path) -> CommandRisk {
         (r"\bgit\s+clean\s+-[a-z]*f", "destructive git clean -f"),
         (r"\bgit\s+push\s+.*--force", "force git push"),
     ];
+    specs
+        .iter()
+        .map(|(pat, msg)| (Regex::new(pat).expect("valid pattern"), *msg))
+        .collect()
+});
 
-    for (pat, msg) in destructive_patterns {
-        let rx = Regex::new(pat).expect("valid pattern");
+static NETWORK_RX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(curl|wget|invoke-webrequest|iwr|ssh|scp|nc|ncat)\b").expect("valid")
+});
+
+static DRIVE_RX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)([a-z]:[/\\][^\s"']+)"#).expect("valid"));
+
+static UNIX_ABS_RX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|\s)(/(?:etc|usr|var|root|home|opt|bin|sbin)/[^\s"']*)"#).expect("valid")
+});
+
+/// Classify shell commands for 3-tier permission gating.
+#[must_use]
+pub fn classify_shell_command(cmd: &str, worktree: &Path) -> CommandRisk {
+    let lower = cmd.to_ascii_lowercase();
+    let mut reasons = Vec::new();
+
+    for (rx, msg) in DESTRUCTIVE_PATTERNS.iter() {
         if rx.is_match(&lower) {
             reasons.push((*msg).to_owned());
         }
     }
 
-    let network_rx =
-        Regex::new(r"\b(curl|wget|invoke-webrequest|iwr|ssh|scp|nc|ncat)\b").expect("valid");
-    if network_rx.is_match(&lower) {
+    if NETWORK_RX.is_match(&lower) {
         reasons.push("outbound network utility invocation".to_owned());
     }
 
@@ -215,16 +229,13 @@ pub fn classify_shell_command(cmd: &str, worktree: &Path) -> CommandRisk {
 
     // Detect explicit Windows drive paths or Unix system paths outside the worktree.
     let norm_wt_lower = display_path_slash(worktree).to_ascii_lowercase();
-    let drive_rx = Regex::new(r#"(?i)([a-z]:[/\\][^\s"']+)"#).expect("valid");
-    for cap in drive_rx.captures_iter(cmd) {
+    for cap in DRIVE_RX.captures_iter(cmd) {
         let found = cap[1].replace('\\', "/").to_ascii_lowercase();
         if !found.starts_with(&norm_wt_lower) {
             reasons.push(format!("references path outside worktree: {}", &cap[1]));
         }
     }
-    let unix_abs_rx =
-        Regex::new(r#"(?:^|\s)(/(?:etc|usr|var|root|home|opt|bin|sbin)/[^\s"']*)"#).expect("valid");
-    for cap in unix_abs_rx.captures_iter(cmd) {
+    for cap in UNIX_ABS_RX.captures_iter(cmd) {
         let found = &cap[1];
         if !found.to_ascii_lowercase().starts_with(&norm_wt_lower) {
             reasons.push(format!("references system path outside worktree: {found}"));

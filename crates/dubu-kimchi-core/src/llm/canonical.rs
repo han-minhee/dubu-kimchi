@@ -24,11 +24,53 @@ pub fn canonicalize_value(value: &Value) -> Value {
     }
 }
 
-/// Serialize a JSON value with recursively sorted keys and no extra whitespace.
+/// Serialize a JSON value with recursively sorted keys and no extra whitespace
+/// directly into a `String` without deep-cloning the `Value` tree.
 #[must_use]
 pub fn to_canonical_json(value: &Value) -> String {
-    let canonical = canonicalize_value(value);
-    serde_json::to_string(&canonical).unwrap_or_else(|_| "null".to_owned())
+    let mut out = String::with_capacity(256);
+    write_canonical_json(&mut out, value);
+    out
+}
+
+fn write_canonical_json(out: &mut String, value: &Value) {
+    match value {
+        Value::Object(map) => {
+            out.push('{');
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Ok(escaped_key) = serde_json::to_string(k) {
+                    out.push_str(&escaped_key);
+                } else {
+                    out.push_str("\"\"");
+                }
+                out.push(':');
+                write_canonical_json(out, v);
+            }
+            out.push('}');
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(out, item);
+            }
+            out.push(']');
+        }
+        _ => {
+            if let Ok(s) = serde_json::to_string(value) {
+                out.push_str(&s);
+            } else {
+                out.push_str("null");
+            }
+        }
+    }
 }
 
 /// Compute lowercase hexadecimal SHA-256 of UTF-8 text.

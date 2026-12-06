@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,11 @@ pub struct RuntimeStateTail {
 impl RuntimeStateTail {
     #[must_use]
     pub fn render(&self) -> String {
+        self.render_with_options(true)
+    }
+
+    #[must_use]
+    pub fn render_with_options(&self, include_pinned_rules: bool) -> String {
         let mut out = String::new();
         out.push_str("<runtime_state>\n");
         out.push_str(&format!("phase: {}\n", self.phase.as_str()));
@@ -54,7 +60,7 @@ impl RuntimeStateTail {
                 out.push_str(&format!("  - {f}\n"));
             }
         }
-        if !self.pinned_rules.trim().is_empty() {
+        if include_pinned_rules && !self.pinned_rules.trim().is_empty() {
             out.push_str("\n# Pinned Repository Rules\n");
             out.push_str(self.pinned_rules.trim());
             out.push('\n');
@@ -81,6 +87,8 @@ pub struct TurnRecord {
     pub target_hint: Option<String>,
     pub is_error: bool,
     pub masked: bool,
+    #[serde(default)]
+    pub is_state_tail: bool,
     pub spilled_path: Option<PathBuf>,
 }
 
@@ -88,12 +96,18 @@ pub struct TurnRecord {
 pub struct CompactionReport {
     pub epoch: u32,
     pub masked_turns: usize,
+    #[serde(default)]
+    pub stripped_thinking_turns: usize,
+    #[serde(default)]
+    pub collapsed_state_tails: usize,
+    #[serde(default)]
+    pub deduped_observations: usize,
     pub preserved_trailing_window: usize,
     pub estimated_tokens_before: usize,
     pub estimated_tokens_after: usize,
 }
 
-/// Manages KV-cache-first append-only conversation turns and Epoch Observation Masking.
+/// Manages KV-cache-first append-only conversation turns and progressive Epoch Compaction.
 /// Within an epoch, turns are strictly appended without mutating earlier messages so local
 /// prefix caches (vLLM APC / SGLang RadixTree / llama.cpp slot cache) stay warm.
 pub struct ContextManager {
@@ -101,10 +115,13 @@ pub struct ContextManager {
     turns: Vec<TurnRecord>,
     pub epoch: u32,
     pub observation_window_m: usize,
+    pub min_observation_window_m: usize,
+    pub strip_old_thinking_on_compact: bool,
     pub compaction_threshold: usize,
     pub last_reported_prompt_tokens: usize,
     obs_dir: PathBuf,
     last_tail_rendered: Option<String>,
+    pinned_rules_emitted_in_epoch: bool,
 }
 
 impl ContextManager {
@@ -120,11 +137,25 @@ impl ContextManager {
             turns: Vec::new(),
             epoch: 0,
             observation_window_m,
+            min_observation_window_m: observation_window_m,
+            strip_old_thinking_on_compact: true,
             compaction_threshold,
             last_reported_prompt_tokens: 0,
             obs_dir,
             last_tail_rendered: None,
+            pinned_rules_emitted_in_epoch: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_compaction_options(
+        mut self,
+        min_window_m: usize,
+        strip_old_thinking: bool,
+    ) -> Self {
+        self.min_observation_window_m = min_window_m.clamp(1, self.observation_window_m.max(1));
+        self.strip_old_thinking_on_compact = strip_old_thinking;
+        self
     }
 
     pub fn append_user(&mut self, content: impl Into<String>) {
@@ -156,7 +187,26 @@ impl ContextManager {
         target_hint: Option<String>,
         is_error: bool,
     ) {
-        let index = self.turns.len();
+        self.push_record_with_tail(
+            message,
+            is_tool_observation,
+            tool_name,
+            target_hint,
+            is_error,
+            false,
+        );
+    }
+
+    fn push_record_with_tail(
+        &mut self,
+        message: ChatMessage,
+        is_tool_observation: bool,
+        tool_name: Option<String>,
+        target_hint: Option<String>,
+        is_error: bool,
+        is_state_tail: bool,
+    ) {
+        let index = self.turns.iter().map(|t| t.index + 1).max().unwrap_or(0);
         self.turns.push(TurnRecord {
             index,
             message,
@@ -165,6 +215,7 @@ impl ContextManager {
             target_hint,
             is_error,
             masked: false,
+            is_state_tail,
             spilled_path: None,
         });
     }
@@ -187,14 +238,16 @@ impl ContextManager {
     }
 
     /// Append a tail `<runtime_state>` update only if its content changed since the last tail injection,
-    /// keeping intra-epoch prefix completely stable when phase/rules haven't changed.
+    /// keeping intra-epoch prefix completely stable when phase/rules haven't changed, and omitting
+    /// static pinned rules on subsequent intra-epoch tail updates.
     pub fn ensure_state_tail(&mut self, tail: &RuntimeStateTail) {
-        let rendered = tail.render();
+        let rendered = tail.render_with_options(!self.pinned_rules_emitted_in_epoch);
         if self.last_tail_rendered.as_deref() == Some(rendered.as_str()) {
             return;
         }
+        self.pinned_rules_emitted_in_epoch = true;
         self.last_tail_rendered = Some(rendered.clone());
-        self.push_record(ChatMessage::user(rendered), false, None, None, false);
+        self.push_record_with_tail(ChatMessage::user(rendered), false, None, None, false, true);
     }
 
     pub fn maybe_compact(&mut self, tail: &RuntimeStateTail) -> Option<CompactionReport> {
@@ -202,62 +255,177 @@ impl ContextManager {
         if est < self.compaction_threshold {
             return None;
         }
+        if !self.has_reclaimable_turns() {
+            return None;
+        }
         Some(self.compact_now(tail))
     }
 
-    /// Perform Epoch Observation Masking:
-    /// 1. Preserve trailing `observation_window_m` turns verbatim (including errors).
-    /// 2. Persist and mask older `ToolObservation` turns to recoverable file pointers.
-    /// 3. Increment epoch and append refreshed `<runtime_state>` tail after masking.
+    fn has_reclaimable_turns(&self) -> bool {
+        let min_win = self.min_observation_window_m.min(self.observation_window_m);
+        let cutoff = self.turns.len().saturating_sub(min_win);
+
+        let pre_window_reclaimable = self.turns.iter().take(cutoff).any(|t| {
+            t.is_state_tail
+                || (t.is_tool_observation && !t.masked && t.message.content.len() >= 160)
+                || (self.strip_old_thinking_on_compact
+                    && t.message.role == "assistant"
+                    && strip_think_blocks(&t.message.content).is_some())
+        });
+        if pre_window_reclaimable {
+            return true;
+        }
+
+        // Check for duplicate non-error fs_read observations with identical target_hint.
+        let mut latest_reads: HashMap<&str, usize> = HashMap::new();
+        for t in &self.turns {
+            if t.is_tool_observation
+                && !t.is_error
+                && t.tool_name.as_deref() == Some("fs_read")
+                && let Some(ref target) = t.target_hint
+            {
+                latest_reads.insert(target.as_str(), t.index);
+            }
+        }
+        self.turns.iter().any(|t| {
+            t.is_tool_observation
+                && !t.masked
+                && !t.is_error
+                && t.tool_name.as_deref() == Some("fs_read")
+                && t.target_hint.as_deref().is_some_and(|target| {
+                    latest_reads
+                        .get(target)
+                        .is_some_and(|&latest| t.index < latest && t.message.content.len() > 80)
+                })
+        })
+    }
+
+    /// Perform multi-stage Epoch Compaction:
+    /// 1. Deduplicate earlier non-error `fs_read` observations for the same target.
+    /// 2. Collapse superseded `<runtime_state>` tails, mask older `ToolObservation` turns to disk,
+    ///    and strip `<think>` blocks from old assistant messages outside the trailing window.
+    /// 3. If still above `compaction_threshold`, progressively shrink the trailing window down toward
+    ///    `min_observation_window_m` (preserving the newest turns verbatim).
+    /// 4. Increment epoch and append a single refreshed `<runtime_state>` tail.
     pub fn compact_now(&mut self, tail: &RuntimeStateTail) -> CompactionReport {
         let before = self.estimated_tokens();
-        let cutoff = self.turns.len().saturating_sub(self.observation_window_m);
         let mut masked_turns = 0usize;
+        let mut stripped_thinking_turns = 0usize;
+        let mut collapsed_state_tails = 0usize;
+        let mut deduped_observations = 0usize;
 
         let _ = std::fs::create_dir_all(&self.obs_dir);
 
-        for turn in self.turns.iter_mut().take(cutoff) {
-            if !turn.is_tool_observation || turn.masked {
-                continue;
+        // Pass A: Deduplicate older fs_read observations for the same target_hint.
+        let mut latest_reads: HashMap<String, usize> = HashMap::new();
+        for t in &self.turns {
+            if t.is_tool_observation
+                && !t.is_error
+                && t.tool_name.as_deref() == Some("fs_read")
+                && let Some(ref target) = t.target_hint
+            {
+                latest_reads.insert(target.clone(), t.index);
             }
-            // Keep very small observations inline; masking them saves nothing.
-            if turn.message.content.len() < 160 {
-                continue;
+        }
+        for turn in &mut self.turns {
+            if turn.is_tool_observation
+                && !turn.masked
+                && !turn.is_error
+                && turn.tool_name.as_deref() == Some("fs_read")
+                && let Some(ref target) = turn.target_hint
+                && let Some(&latest_idx) = latest_reads.get(target)
+                && turn.index < latest_idx
+            {
+                let placeholder = format!(
+                    "[superseded obs turn={} tool=fs_read target={target}; newer read at turn={latest_idx}]",
+                    turn.index
+                );
+                if turn.message.content.len() > placeholder.len() {
+                    turn.message.content = placeholder;
+                    turn.masked = true;
+                    deduped_observations += 1;
+                }
             }
-            let spill_path = self.obs_dir.join(format!("turn-{:04}.txt", turn.index));
-            let _ = std::fs::write(&spill_path, &turn.message.content);
+        }
 
-            let tool = turn.tool_name.as_deref().unwrap_or("tool");
-            let target = turn.target_hint.as_deref().unwrap_or("-");
-            let err_tag = if turn.is_error { " error=true" } else { "" };
-            let pointer = format!(
-                "[masked obs turn={} tool={} target={}{} chars={}; full output: {}]",
-                turn.index,
-                tool,
-                target,
-                err_tag,
-                turn.message.content.len(),
-                display_path_slash(&spill_path)
-            );
-            turn.message.content = pointer;
-            turn.masked = true;
-            turn.spilled_path = Some(spill_path);
-            masked_turns += 1;
+        // Pass B & C: Compact outside trailing `window`, halving toward `min_observation_window_m` if still over threshold.
+        let min_win = self.min_observation_window_m.min(self.observation_window_m);
+        let mut window = self.observation_window_m;
+
+        loop {
+            let cutoff = self.turns.len().saturating_sub(window);
+            let mut remove_flags = vec![false; self.turns.len()];
+
+            for (pos, turn) in self.turns.iter_mut().take(cutoff).enumerate() {
+                if turn.is_state_tail {
+                    remove_flags[pos] = true;
+                    collapsed_state_tails += 1;
+                    continue;
+                }
+                if turn.is_tool_observation && !turn.masked && turn.message.content.len() >= 160 {
+                    let spill_path = self.obs_dir.join(format!("turn-{:04}.txt", turn.index));
+                    if std::fs::write(&spill_path, &turn.message.content).is_err() {
+                        continue;
+                    }
+
+                    let tool = turn.tool_name.as_deref().unwrap_or("tool");
+                    let target = turn.target_hint.as_deref().unwrap_or("-");
+                    let err_tag = if turn.is_error { " error=true" } else { "" };
+                    let pointer = format!(
+                        "[masked obs turn={} tool={} target={}{} chars={}; full output: {}]",
+                        turn.index,
+                        tool,
+                        target,
+                        err_tag,
+                        turn.message.content.len(),
+                        display_path_slash(&spill_path)
+                    );
+                    turn.message.content = pointer;
+                    turn.masked = true;
+                    turn.spilled_path = Some(spill_path);
+                    masked_turns += 1;
+                } else if self.strip_old_thinking_on_compact
+                    && turn.message.role == "assistant"
+                    && let Some(stripped) = strip_think_blocks(&turn.message.content)
+                {
+                    turn.message.content = stripped;
+                    stripped_thinking_turns += 1;
+                }
+            }
+
+            if remove_flags.iter().any(|&r| r) {
+                let mut iter = remove_flags.into_iter();
+                self.turns.retain(|_| !iter.next().unwrap_or(false));
+            }
+
+            if self.estimated_tokens() >= self.compaction_threshold && window > min_win {
+                window = (window / 2).max(min_win);
+            } else {
+                break;
+            }
         }
 
         self.epoch += 1;
         self.last_reported_prompt_tokens = 0;
 
-        // Always append refreshed constraints/worktree/todo tail AFTER compaction.
-        let rendered = tail.render();
-        self.last_tail_rendered = Some(rendered.clone());
-        self.push_record(ChatMessage::user(rendered), false, None, None, false);
+        // Always append refreshed constraints/worktree/todo tail AFTER compaction when anything was compacted or state changed.
+        let rendered = tail.render_with_options(true);
+        let total_reclaimed =
+            masked_turns + stripped_thinking_turns + collapsed_state_tails + deduped_observations;
+        if total_reclaimed > 0 || self.last_tail_rendered.as_deref() != Some(rendered.as_str()) {
+            self.last_tail_rendered = Some(rendered.clone());
+            self.pinned_rules_emitted_in_epoch = true;
+            self.push_record_with_tail(ChatMessage::user(rendered), false, None, None, false, true);
+        }
 
         let after = self.estimated_tokens();
         CompactionReport {
             epoch: self.epoch,
             masked_turns,
-            preserved_trailing_window: self.observation_window_m,
+            stripped_thinking_turns,
+            collapsed_state_tails,
+            deduped_observations,
+            preserved_trailing_window: window,
             estimated_tokens_before: before,
             estimated_tokens_after: after,
         }
@@ -282,11 +450,71 @@ impl ContextManager {
         self.epoch = epoch;
         self.turns = turns;
         self.last_tail_rendered = None;
+        self.pinned_rules_emitted_in_epoch = false;
     }
 
     #[must_use]
     pub fn obs_dir(&self) -> &Path {
         &self.obs_dir
+    }
+}
+
+/// Remove top-level `<think>...</think>` reasoning blocks (and unclosed `<think>` tails)
+/// without modifying any literal `<think>` text inside `<tool_call>...</tool_call>` payloads.
+fn strip_think_blocks(input: &str) -> Option<String> {
+    const THINK_OPEN: &str = "<think>";
+    const THINK_CLOSE: &str = "</think>";
+    const TOOL_OPEN: &str = "<tool_call>";
+    const TOOL_CLOSE: &str = "</tool_call>";
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut removed = false;
+
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let next_think = rest.find(THINK_OPEN);
+        let next_tool = rest.find(TOOL_OPEN);
+
+        match (next_think, next_tool) {
+            (Some(a), Some(b)) if b < a => {
+                let start = cursor + b;
+                let inner_start = start + TOOL_OPEN.len();
+                if let Some(rel_end) = input[inner_start..].find(TOOL_CLOSE) {
+                    let end = inner_start + rel_end + TOOL_CLOSE.len();
+                    out.push_str(&input[cursor..end]);
+                    cursor = end;
+                } else {
+                    out.push_str(rest);
+                    break;
+                }
+            }
+            (None, Some(_)) | (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+            (Some(a), _) => {
+                let start = cursor + a;
+                out.push_str(&input[cursor..start]);
+                removed = true;
+                let inner_start = start + THINK_OPEN.len();
+                if let Some(rel_end) = input[inner_start..].find(THINK_CLOSE) {
+                    cursor = inner_start + rel_end + THINK_CLOSE.len();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    if !removed {
+        return None;
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        Some("[reasoning omitted]".to_owned())
+    } else {
+        Some(trimmed.to_owned())
     }
 }
 

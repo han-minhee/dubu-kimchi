@@ -351,7 +351,7 @@ impl LlmClient {
         on_delta: Option<mpsc::UnboundedSender<StreamDelta>>,
     ) -> Result<ChatResponse> {
         let mut body_stream = resp.into_body();
-        let mut buf = String::new();
+        let mut raw_buf: Vec<u8> = Vec::new();
         let mut full_content = String::new();
         let mut full_reasoning = String::new();
         let mut finish_reason: Option<String> = None;
@@ -360,6 +360,82 @@ impl LlmClient {
         let mut native_calls: Vec<RawNativeToolCall> = Vec::new();
 
         let deadline = tokio::time::Instant::from_std(started + timeout);
+
+        let mut process_sse_line = |line_bytes: &[u8]| {
+            let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+            let line = String::from_utf8_lossy(trimmed);
+            let Some(data) = line.strip_prefix("data:") else {
+                return;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                return;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(data) else {
+                return;
+            };
+            extract_usage_into(&val, &mut usage);
+
+            if let Some(choice) = val
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+            {
+                if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                    finish_reason = Some(fr.to_owned());
+                }
+                if let Some(delta) = choice.get("delta") {
+                    if let Some(r) = delta
+                        .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
+                        .and_then(Value::as_str)
+                        && !r.is_empty()
+                    {
+                        if ttft_ms.is_none() {
+                            ttft_ms = Some(started.elapsed().as_millis() as u64);
+                        }
+                        full_reasoning.push_str(r);
+                        if let Some(ref tx) = on_delta {
+                            let _ = tx.send(StreamDelta::Thinking(r.to_owned()));
+                        }
+                    }
+                    if let Some(c) = delta.get("content").and_then(Value::as_str)
+                        && !c.is_empty()
+                    {
+                        if ttft_ms.is_none() {
+                            ttft_ms = Some(started.elapsed().as_millis() as u64);
+                        }
+                        full_content.push_str(c);
+                        if let Some(ref tx) = on_delta {
+                            let _ = tx.send(StreamDelta::Content(c.to_owned()));
+                        }
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            while native_calls.len() <= idx {
+                                native_calls.push(RawNativeToolCall {
+                                    id: None,
+                                    name: String::new(),
+                                    arguments: String::new(),
+                                });
+                            }
+                            if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                                native_calls[idx].id = Some(id.to_owned());
+                            }
+                            if let Some(func) = tc.get("function") {
+                                if let Some(name) = func.get("name").and_then(Value::as_str) {
+                                    native_calls[idx].name.push_str(name);
+                                }
+                                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                                    native_calls[idx].arguments.push_str(args);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
 
         loop {
             let frame_opt = tokio::time::timeout_at(deadline, body_stream.frame())
@@ -372,87 +448,20 @@ impl LlmClient {
             let Some(chunk) = frame.data_ref() else {
                 continue;
             };
-            buf.push_str(&String::from_utf8_lossy(chunk));
+            raw_buf.extend_from_slice(chunk);
 
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim_end_matches('\r').to_owned();
-                buf.drain(..=pos);
-
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
-                    continue;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-                extract_usage_into(&val, &mut usage);
-
-                if let Some(choice) = val
-                    .get("choices")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                {
-                    if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
-                        finish_reason = Some(fr.to_owned());
-                    }
-                    if let Some(delta) = choice.get("delta") {
-                        if let Some(r) = delta
-                            .get("reasoning_content")
-                            .or_else(|| delta.get("reasoning"))
-                            .and_then(Value::as_str)
-                            && !r.is_empty()
-                        {
-                            if ttft_ms.is_none() {
-                                ttft_ms = Some(started.elapsed().as_millis() as u64);
-                            }
-                            full_reasoning.push_str(r);
-                            if let Some(ref tx) = on_delta {
-                                let _ = tx.send(StreamDelta::Thinking(r.to_owned()));
-                            }
-                        }
-                        if let Some(c) = delta.get("content").and_then(Value::as_str)
-                            && !c.is_empty()
-                        {
-                            if ttft_ms.is_none() {
-                                ttft_ms = Some(started.elapsed().as_millis() as u64);
-                            }
-                            full_content.push_str(c);
-                            if let Some(ref tx) = on_delta {
-                                let _ = tx.send(StreamDelta::Content(c.to_owned()));
-                            }
-                        }
-                        if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                            for tc in tcs {
-                                let idx =
-                                    tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                                while native_calls.len() <= idx {
-                                    native_calls.push(RawNativeToolCall {
-                                        id: None,
-                                        name: String::new(),
-                                        arguments: String::new(),
-                                    });
-                                }
-                                if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                                    native_calls[idx].id = Some(id.to_owned());
-                                }
-                                if let Some(func) = tc.get("function") {
-                                    if let Some(name) = func.get("name").and_then(Value::as_str) {
-                                        native_calls[idx].name.push_str(name);
-                                    }
-                                    if let Some(args) =
-                                        func.get("arguments").and_then(Value::as_str)
-                                    {
-                                        native_calls[idx].arguments.push_str(args);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            let mut read_offset = 0usize;
+            while let Some(rel_pos) = raw_buf[read_offset..].iter().position(|&b| b == b'\n') {
+                let end = read_offset + rel_pos;
+                process_sse_line(&raw_buf[read_offset..end]);
+                read_offset = end + 1;
             }
+            if read_offset > 0 {
+                raw_buf.drain(..read_offset);
+            }
+        }
+        if !raw_buf.is_empty() {
+            process_sse_line(&raw_buf);
         }
 
         let reasoning_opt = if full_reasoning.is_empty() {
@@ -536,6 +545,18 @@ fn build_chat_payload(req: &ChatRequest<'_>, max_tokens: usize) -> Value {
                     Value::String(build_llamacpp_gbnf(req.allowed_tools)),
                 );
             }
+            let enable_thinking = effort != ThinkingEffort::Off;
+            root.insert(
+                "chat_template_kwargs".to_owned(),
+                json!({
+                    "enable_thinking": enable_thinking,
+                    "reasoning_effort": effort.as_str(),
+                }),
+            );
+            root.insert(
+                "reasoning_effort".to_owned(),
+                Value::String(effort.as_str().to_owned()),
+            );
         }
         BackendKind::Ollama => {
             root.insert(
@@ -553,6 +574,18 @@ fn build_chat_payload(req: &ChatRequest<'_>, max_tokens: usize) -> Value {
         BackendKind::Dubu => {
             root.insert("top_k".to_owned(), json!(40));
             root.insert("top_p".to_owned(), json!(0.95));
+            let enable_thinking = effort != ThinkingEffort::Off;
+            root.insert(
+                "chat_template_kwargs".to_owned(),
+                json!({
+                    "enable_thinking": enable_thinking,
+                    "reasoning_effort": effort.as_str(),
+                }),
+            );
+            root.insert(
+                "reasoning_effort".to_owned(),
+                Value::String(effort.as_str().to_owned()),
+            );
         }
         BackendKind::OpenAiCompat => {}
     }

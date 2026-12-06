@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -628,12 +628,25 @@ async fn pump_stream<R: tokio::io::AsyncRead + Unpin>(
     log_path: PathBuf,
     prefix: &str,
 ) {
+    let mut writer: Option<BufWriter<File>> = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok()
+        .map(BufWriter::new);
+    let mut lines_since_flush = 0usize;
     let mut lines = BufReader::new(reader).lines();
+
     while let Ok(Some(line)) = lines.next_line().await {
         let clean = sanitize_untrusted_text(&line).clean;
         let formatted = format!("{prefix}{clean}\n");
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
-            let _ = file.write_all(formatted.as_bytes());
+        if let Some(ref mut w) = writer {
+            let _ = w.write_all(formatted.as_bytes());
+            lines_since_flush += 1;
+            if lines_since_flush >= 32 {
+                let _ = w.flush();
+                lines_since_flush = 0;
+            }
         }
         let mut guard = buf
             .lock()
@@ -647,6 +660,9 @@ async fn pump_stream<R: tokio::io::AsyncRead + Unpin>(
             }
             guard.drain(..safe);
         }
+    }
+    if let Some(ref mut w) = writer {
+        let _ = w.flush();
     }
 }
 

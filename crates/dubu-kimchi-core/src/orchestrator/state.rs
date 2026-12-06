@@ -149,6 +149,9 @@ pub struct Orchestrator {
     pub egress_proxy: EgressProxy,
     pub options: OrchestratorOptions,
     pub user_interrupt_rx: Option<mpsc::UnboundedReceiver<String>>,
+    cached_git_branch: String,
+    cached_dirty_files: Vec<String>,
+    git_state_dirty: bool,
 }
 
 impl Orchestrator {
@@ -244,6 +247,10 @@ impl Orchestrator {
             config.context_budget.observation_window_m,
             config.context_budget.epoch_compaction_threshold,
             obs_dir,
+        )
+        .with_compaction_options(
+            config.context_budget.min_observation_window_m,
+            config.context_budget.strip_old_thinking_on_compact,
         );
 
         let egress_proxy = EgressProxy::start(config.egress.clone()).await?;
@@ -267,7 +274,7 @@ impl Orchestrator {
             runner: SandboxedRunner::new(),
             proxy_url: Some(proxy_url),
             lsp_command: config.lsp_command.clone(),
-            max_output_chars: 16_000,
+            max_output_chars: config.context_budget.max_tool_output_chars.max(1024),
             is_swarm_worker: options.is_swarm_worker,
             read_only_only: options.read_only_only,
             hub: hub.clone(),
@@ -306,6 +313,9 @@ impl Orchestrator {
             egress_proxy,
             options,
             user_interrupt_rx: None,
+            cached_git_branch: String::new(),
+            cached_dirty_files: Vec::new(),
+            git_state_dirty: true,
         })
     }
 
@@ -625,7 +635,12 @@ impl Orchestrator {
                 &resp.raw_content,
             );
 
-            self.ctx.append_assistant(resp.raw_content.clone());
+            let assistant_msg = if resp.parsed.is_empty && resp.raw_content.trim().is_empty() {
+                "[empty response]".to_owned()
+            } else {
+                resp.raw_content.clone()
+            };
+            self.ctx.append_assistant(assistant_msg);
 
             // Stall taxonomy mitigation 1: severed/truncated tool calls
             if resp.parsed.truncated_tool_call {
@@ -751,6 +766,12 @@ impl Orchestrator {
                     self.exec_invocations_since_review += 1;
                 }
 
+                if matches!(
+                    call.name.as_str(),
+                    "fs_edit" | "shell_exec" | "swarm_dispatch" | "subagent_invoke"
+                ) {
+                    self.git_state_dirty = true;
+                }
                 if call.name == "fs_edit" {
                     self.trace.stats.edit_attempts += 1;
                     if exec_res.is_edit_rejection {
@@ -996,7 +1017,7 @@ impl Orchestrator {
                     is_err,
                 );
 
-                if matches!(self.phase, Phase::Done | Phase::Failed) {
+                if matches!(self.phase, Phase::Done | Phase::Failed) || phase_changed {
                     break;
                 }
             }
@@ -1137,6 +1158,7 @@ impl Orchestrator {
             0
         };
         self.phase = next;
+        self.git_state_dirty = true;
         self.trace.log_phase_transition(
             prev,
             next,
@@ -1167,9 +1189,14 @@ impl Orchestrator {
         }
     }
 
-    async fn build_runtime_tail(&self) -> RuntimeStateTail {
-        let branch = git_branch(&self.worktree).await;
-        let dirty_files = git_status_lines(&self.worktree).await.unwrap_or_default();
+    async fn build_runtime_tail(&mut self) -> RuntimeStateTail {
+        if self.git_state_dirty {
+            self.cached_git_branch = git_branch(&self.worktree).await;
+            self.cached_dirty_files = git_status_lines(&self.worktree).await.unwrap_or_default();
+            self.git_state_dirty = false;
+        }
+        let branch = self.cached_git_branch.clone();
+        let dirty_files = self.cached_dirty_files.clone();
         let todo_markdown = self
             .plan
             .as_ref()

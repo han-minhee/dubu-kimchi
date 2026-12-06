@@ -747,7 +747,7 @@ impl ToolExecutor {
         match fs_read(&self.worktree, path, start, end) {
             Ok(res) => {
                 let hint = Some(format!("{}:{}-{}", res.path, res.start_line, res.end_line));
-                let json_out = serde_json::to_string_pretty(&res).unwrap_or_default();
+                let json_out = serde_json::to_string(&res).unwrap_or_default();
                 ok_res(self.bound_output(json_out), hint)
             }
             Err(e) => err_res(format!("fs_read error: {e}"), Some(path.to_owned())),
@@ -764,7 +764,7 @@ impl ToolExecutor {
             .unwrap_or(200) as usize;
         match fs_glob(&self.worktree, pattern, max) {
             Ok(files) => ok_res(
-                self.bound_output(serde_json::to_string_pretty(&files).unwrap_or_default()),
+                self.bound_output(serde_json::to_string(&files).unwrap_or_default()),
                 Some(pattern.to_owned()),
             ),
             Err(e) => err_res(format!("fs_glob error: {e}"), Some(pattern.to_owned())),
@@ -782,7 +782,7 @@ impl ToolExecutor {
             .unwrap_or(100) as usize;
         match fs_grep(&self.worktree, pattern, glob, max).await {
             Ok(matches) => ok_res(
-                self.bound_output(serde_json::to_string_pretty(&matches).unwrap_or_default()),
+                self.bound_output(serde_json::to_string(&matches).unwrap_or_default()),
                 Some(pattern.to_owned()),
             ),
             Err(e) => err_res(format!("fs_grep error: {e}"), Some(pattern.to_owned())),
@@ -804,7 +804,7 @@ impl ToolExecutor {
                 let clean = sanitize_untrusted_text(&raw).clean;
                 let syms = extract_outline(&target, &clean);
                 ok_res(
-                    self.bound_output(serde_json::to_string_pretty(&syms).unwrap_or_default()),
+                    self.bound_output(serde_json::to_string(&syms).unwrap_or_default()),
                     Some(rel_path.to_owned()),
                 )
             }
@@ -819,7 +819,7 @@ impl ToolExecutor {
         let path = args.get("path").and_then(Value::as_str);
         match code_diagnostics(&self.worktree, path, self.lsp_command.as_deref()).await {
             Ok(rep) => ok_res(
-                self.bound_output(serde_json::to_string_pretty(&rep).unwrap_or_default()),
+                self.bound_output(serde_json::to_string(&rep).unwrap_or_default()),
                 path.map(str::to_owned),
             ),
             Err(e) => err_res(
@@ -1005,7 +1005,7 @@ impl ToolExecutor {
 
         match outcome {
             Ok(out) => ok_res(
-                self.bound_output(serde_json::to_string_pretty(&out).unwrap_or_default()),
+                self.bound_output(serde_json::to_string(&out).unwrap_or_default()),
                 Some(rel_path.to_owned()),
             ),
             Err(e) => ToolExecutionResult {
@@ -1528,14 +1528,29 @@ impl ToolExecutor {
         if s.len() <= self.max_output_chars {
             return s;
         }
-        let mut end = self.max_output_chars;
-        while !s.is_char_boundary(end) && end > 0 {
-            end -= 1;
+        let budget = self.max_output_chars;
+        let head_target = (budget * 2) / 5;
+        let tail_target = budget.saturating_sub(head_target);
+
+        let mut head_end = head_target.min(s.len());
+        while !s.is_char_boundary(head_end) && head_end > 0 {
+            head_end -= 1;
         }
+
+        let mut tail_start = s.len().saturating_sub(tail_target);
+        while !s.is_char_boundary(tail_start) && tail_start < s.len() {
+            tail_start += 1;
+        }
+
+        if tail_start <= head_end {
+            return s;
+        }
+
+        let omitted = tail_start.saturating_sub(head_end);
         format!(
-            "{}\n...[truncated {} chars]",
-            &s[..end],
-            s.len().saturating_sub(end)
+            "{}\n...[omitted {omitted} chars]...\n{}",
+            &s[..head_end],
+            &s[tail_start..]
         )
     }
 }

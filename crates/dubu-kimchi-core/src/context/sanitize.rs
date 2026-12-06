@@ -10,27 +10,53 @@ pub struct SanitizedText {
 /// (`U+200B..=U+200F`, `U+FEFF` after byte 0) to mitigate hidden prompt-injection vectors.
 #[must_use]
 pub fn sanitize_untrusted_text(input: &str) -> SanitizedText {
-    let mut clean = String::with_capacity(input.len());
+    if input.is_ascii() {
+        return SanitizedText {
+            clean: input.to_owned(),
+            stripped_count: 0,
+            findings: Vec::new(),
+        };
+    }
+
+    let mut clean_opt: Option<String> = None;
+    let mut last_copy = 0usize;
     let mut tag_chars = 0usize;
     let mut bidi_chars = 0usize;
     let mut zero_width_chars = 0usize;
 
     for (idx, ch) in input.char_indices() {
         let code = ch as u32;
-        if (0xE0000..=0xE007F).contains(&code) {
+        let forbidden = if (0xE0000..=0xE007F).contains(&code) {
             tag_chars += 1;
-            continue;
-        }
-        if (0x202A..=0x202E).contains(&code) || (0x2066..=0x2069).contains(&code) {
+            true
+        } else if (0x202A..=0x202E).contains(&code) || (0x2066..=0x2069).contains(&code) {
             bidi_chars += 1;
-            continue;
-        }
-        if (0x200B..=0x200F).contains(&code) || (code == 0xFEFF && idx > 0) {
+            true
+        } else if (0x200B..=0x200F).contains(&code) || (code == 0xFEFF && idx > 0) {
             zero_width_chars += 1;
-            continue;
+            true
+        } else {
+            false
+        };
+
+        if forbidden {
+            let out = clean_opt.get_or_insert_with(|| String::with_capacity(input.len()));
+            if idx > last_copy {
+                out.push_str(&input[last_copy..idx]);
+            }
+            last_copy = idx + ch.len_utf8();
         }
-        clean.push(ch);
     }
+
+    let clean = match clean_opt {
+        Some(mut out) => {
+            if last_copy < input.len() {
+                out.push_str(&input[last_copy..]);
+            }
+            out
+        }
+        None => input.to_owned(),
+    };
 
     let mut findings = Vec::new();
     if tag_chars > 0 {

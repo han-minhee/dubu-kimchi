@@ -129,6 +129,9 @@ pub struct ContextBudget {
     pub min_output_headroom: usize,
     pub epoch_compaction_threshold: usize,
     pub observation_window_m: usize,
+    pub min_observation_window_m: usize,
+    pub max_tool_output_chars: usize,
+    pub strip_old_thinking_on_compact: bool,
     pub max_turns: usize,
     pub turn_timeout_secs: u64,
     pub session_timeout_secs: u64,
@@ -141,6 +144,9 @@ impl Default for ContextBudget {
             min_output_headroom: 4_096,
             epoch_compaction_threshold: 24_576,
             observation_window_m: 10,
+            min_observation_window_m: 2,
+            max_tool_output_chars: 8_000,
+            strip_old_thinking_on_compact: true,
             max_turns: 48,
             turn_timeout_secs: 120,
             session_timeout_secs: 1800,
@@ -208,6 +214,7 @@ impl Default for EgressPolicy {
 pub struct SwarmConfig {
     pub max_concurrency: usize,
     pub cleanup_worktrees: bool,
+    pub endpoint: Option<EndpointSpec>,
 }
 
 impl Default for SwarmConfig {
@@ -215,6 +222,7 @@ impl Default for SwarmConfig {
         Self {
             max_concurrency: 4,
             cleanup_worktrees: true,
+            endpoint: None,
         }
     }
 }
@@ -334,7 +342,33 @@ impl Config {
         }
         if let Ok(val) = std::env::var("DUBU_KIMCHI_API_KEY") {
             self.planner.api_key = Some(val.clone());
-            self.executor.api_key = Some(val);
+            self.executor.api_key = Some(val.clone());
+            if let Some(ref mut swarm_ep) = self.swarm.endpoint {
+                swarm_ep.api_key = Some(val);
+            }
+        }
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_SWARM_URL") {
+            let ep = self
+                .swarm
+                .endpoint
+                .get_or_insert_with(|| self.executor.clone());
+            ep.base_url = val;
+        }
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_SWARM_MODEL") {
+            let ep = self
+                .swarm
+                .endpoint
+                .get_or_insert_with(|| self.executor.clone());
+            ep.model = val;
+        }
+        if let Ok(val) = std::env::var("DUBU_KIMCHI_SWARM_BACKEND")
+            && let Some(kind) = BackendKind::from_env_str(&val)
+        {
+            let ep = self
+                .swarm
+                .endpoint
+                .get_or_insert_with(|| self.executor.clone());
+            ep.backend = kind;
         }
         if let Ok(val) = std::env::var("DUBU_KIMCHI_PERMISSION_MODE")
             && let Some(mode) = PermissionMode::parse(&val)

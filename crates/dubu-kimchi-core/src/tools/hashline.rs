@@ -1,7 +1,9 @@
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
@@ -61,18 +63,35 @@ pub enum EditError {
     Io(#[from] std::io::Error),
 }
 
+/// Deterministic 4-hex-char ASCII bytes of a line without intermediate hex-string allocation.
+#[inline]
+#[must_use]
+pub fn line_hash4_bytes(line: &str) -> [u8; 4] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let trimmed = line.strip_suffix('\r').unwrap_or(line);
+    let mut hasher = Sha256::new();
+    hasher.update(trimmed.as_bytes());
+    let digest = hasher.finalize();
+    [
+        HEX[(digest[0] >> 4) as usize],
+        HEX[(digest[0] & 0x0f) as usize],
+        HEX[(digest[1] >> 4) as usize],
+        HEX[(digest[1] & 0x0f) as usize],
+    ]
+}
+
 /// Deterministic 4-hex-char line content hash (ignoring trailing `\r`).
 #[must_use]
 pub fn line_hash4(line: &str) -> String {
-    let trimmed = line.strip_suffix('\r').unwrap_or(line);
-    sha256_hex(trimmed)[..4].to_owned()
+    let bytes = line_hash4_bytes(line);
+    String::from_utf8(bytes.to_vec()).expect("valid ASCII hex")
 }
 
 /// Deterministic 4-hex-char hash ignoring leading whitespace for indentation recovery.
 #[must_use]
 pub fn normalized_line_hash4(line: &str) -> String {
     let trimmed = line.strip_suffix('\r').unwrap_or(line).trim_start();
-    sha256_hex(trimmed)[..4].to_owned()
+    line_hash4(trimmed)
 }
 
 /// Format a 1-based inclusive line range with Hashline `line:hash4| text` prefixes.
@@ -84,10 +103,16 @@ pub fn format_hashline_slice(content: &str, start_line: usize, end_line: usize) 
     }
     let start = start_line.max(1).min(lines.len());
     let end = end_line.max(start).min(lines.len());
-    let mut out = String::new();
+    let approx_chars = lines[start - 1..end]
+        .iter()
+        .map(|l| l.len() + 12)
+        .sum::<usize>();
+    let mut out = String::with_capacity(approx_chars);
     for line_no in start..=end {
         let line = lines[line_no - 1];
-        out.push_str(&format!("{line_no}:{}| {line}\n", line_hash4(line)));
+        let hash_bytes = line_hash4_bytes(line);
+        let hash_str = std::str::from_utf8(&hash_bytes).expect("valid ASCII hex");
+        let _ = writeln!(out, "{line_no}:{hash_str}| {line}");
     }
     out
 }
@@ -265,18 +290,21 @@ pub fn apply_block_edit(
     let line_ending = detect_line_ending(&raw);
     let had_trailing_nl = raw.ends_with('\n');
     let symbols = extract_outline(path, &raw);
-    let sym = symbols
-        .into_iter()
-        .find(|s| s.name == symbol_name)
+    let mut matched = symbols.into_iter().filter(|s| s.name == symbol_name);
+    let first_match = matched
+        .next()
         .ok_or_else(|| EditError::SymbolNotFound(symbol_name.to_owned()))?;
-
-    if sym.block_hash != expected_block_hash {
+    let sym = if first_match.block_hash == expected_block_hash {
+        first_match
+    } else if let Some(exact) = matched.find(|s| s.block_hash == expected_block_hash) {
+        exact
+    } else {
         return Err(EditError::StaleBlockHash {
             symbol: symbol_name.to_owned(),
             expected: expected_block_hash.to_owned(),
-            actual: sym.block_hash,
+            actual: first_match.block_hash,
         });
-    }
+    };
 
     let mut lines: Vec<String> = split_lines_preserving(&raw)
         .into_iter()
@@ -416,10 +444,12 @@ fn context_snippet(lines: &[String], center_line: usize) -> String {
     let center = center_line.max(1).min(lines.len());
     let start = center.saturating_sub(3).max(1);
     let end = (center + 3).min(lines.len());
-    let mut out = String::new();
+    let mut out = String::with_capacity((end - start + 1) * 48);
     for line_no in start..=end {
         let l = &lines[line_no - 1];
-        out.push_str(&format!("{line_no}:{}| {l}\n", line_hash4(l)));
+        let h = line_hash4_bytes(l);
+        let hs = std::str::from_utf8(&h).expect("valid ASCII hex");
+        let _ = writeln!(out, "{line_no}:{hs}| {l}");
     }
     out
 }

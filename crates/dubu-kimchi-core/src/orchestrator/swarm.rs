@@ -8,7 +8,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::config::Config;
+use crate::config::{Config, ServingTopology, SleepModeConfig};
 use crate::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
 use crate::orchestrator::trace::TraceStats;
 use crate::sandbox::policy::SharedApprover;
@@ -89,7 +89,16 @@ impl SwarmCoordinator {
 
         for task in tasks {
             let permit = Arc::clone(&sem).acquire_owned().await?;
-            let cfg = self.config.clone();
+            let mut cfg = self.config.clone();
+            if let Some(ref swarm_ep) = cfg.swarm.endpoint {
+                cfg.executor = swarm_ep.clone();
+                cfg.planner = swarm_ep.clone();
+                cfg.topology = ServingTopology::SingleModelAdaptive;
+                cfg.sleep_mode = SleepModeConfig::None;
+            } else if concurrency > 1 && cfg.topology == ServingTopology::SleepSwappedDual {
+                // Prevent a recovering worker from putting a shared GPU to sleep while siblings run.
+                cfg.sleep_mode = SleepModeConfig::None;
+            }
             let repo_root = self.repo_root.clone();
             let approver = Arc::clone(&self.approver);
             let tx = event_tx.clone();

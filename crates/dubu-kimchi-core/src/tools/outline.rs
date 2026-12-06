@@ -1,9 +1,52 @@
 use std::path::Path;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::llm::canonical::sha256_hex;
+static RE_RUST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(fn|struct|enum|trait|impl|mod)\s+([A-Za-z_][A-Za-z0-9_:<>]*)",
+    )
+    .expect("valid regex")
+});
+static RE_TS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(function\*?|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+    )
+    .expect("valid regex")
+});
+static RE_GO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(func|type)\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)").expect("valid regex")
+});
+static RE_C: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(?:typedef\s+)?(struct|enum|class|namespace)\s+([A-Za-z_][A-Za-z0-9_]*)|^[A-Za-z_][A-Za-z0-9_:*&\s]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*$",
+    )
+    .expect("valid regex")
+});
+static RE_PYTHON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(\s*)(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)").expect("valid regex")
+});
+
+fn sha256_lines_prefix8(slice: &[&str]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hasher = Sha256::new();
+    for (i, line) in slice.iter().enumerate() {
+        if i > 0 {
+            hasher.update(b"\n");
+        }
+        hasher.update(line.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(8);
+    for &b in &digest[..4] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodeSymbol {
@@ -48,36 +91,21 @@ enum LangKind {
 }
 
 fn extract_brace_lang(lines: &[&str], lang: LangKind) -> Vec<CodeSymbol> {
-    let re_rust = Regex::new(
-        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(fn|struct|enum|trait|impl|mod)\s+([A-Za-z_][A-Za-z0-9_:<>]*)",
-    )
-    .expect("valid regex");
-    let re_ts = Regex::new(
-        r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(function\*?|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
-    )
-    .expect("valid regex");
-    let re_go = Regex::new(r"^\s*(func|type)\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)")
-        .expect("valid regex");
-    let re_c = Regex::new(
-        r"^\s*(?:typedef\s+)?(struct|enum|class|namespace)\s+([A-Za-z_][A-Za-z0-9_]*)|^[A-Za-z_][A-Za-z0-9_:*&\s]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*$",
-    )
-    .expect("valid regex");
-
     let mut symbols = Vec::new();
     let mut idx = 0usize;
     while idx < lines.len() {
         let line = lines[idx];
         let matched = match lang {
-            LangKind::Rust => re_rust
+            LangKind::Rust => RE_RUST
                 .captures(line)
                 .map(|c| (c[1].to_owned(), c[2].to_owned())),
-            LangKind::TsJs => re_ts
+            LangKind::TsJs => RE_TS
                 .captures(line)
                 .map(|c| (c[1].trim_end_matches('*').to_owned(), c[2].to_owned())),
-            LangKind::Go => re_go
+            LangKind::Go => RE_GO
                 .captures(line)
                 .map(|c| (c[1].to_owned(), c[2].to_owned())),
-            LangKind::CStyle => re_c.captures(line).map(|c| {
+            LangKind::CStyle => RE_C.captures(line).map(|c| {
                 if let (Some(k), Some(n)) = (c.get(1), c.get(2)) {
                     (k.as_str().to_owned(), n.as_str().to_owned())
                 } else {
@@ -92,8 +120,8 @@ fn extract_brace_lang(lines: &[&str], lang: LangKind) -> Vec<CodeSymbol> {
         if let Some((kind, name)) = matched {
             let start_line = idx + 1;
             let end_line = find_brace_block_end(lines, idx) + 1;
-            let block = lines[idx..end_line].join("\n");
-            let block_hash = sha256_hex(&block)[..8].to_owned();
+            let block_hash = sha256_lines_prefix8(&lines[idx..end_line]);
+            let is_fn = matches!(kind.as_str(), "fn" | "function" | "func");
             symbols.push(CodeSymbol {
                 kind,
                 name,
@@ -103,10 +131,7 @@ fn extract_brace_lang(lines: &[&str], lang: LangKind) -> Vec<CodeSymbol> {
                 block_hash,
             });
             // Skip into body only if it's a single function; for `impl`/`mod`/`class`, allow nested symbols too
-            if matches!(
-                symbols.last().map(|s| s.kind.as_str()),
-                Some("fn" | "function" | "func")
-            ) {
+            if is_fn {
                 idx = end_line;
                 continue;
             }
@@ -122,15 +147,15 @@ fn find_brace_block_end(lines: &[&str], start_idx: usize) -> usize {
     let mut in_block_comment = false;
 
     for (offset, line) in lines[start_idx..].iter().enumerate() {
-        let chars: Vec<char> = line.chars().collect();
+        let bytes = line.as_bytes();
         let mut i = 0usize;
-        let mut in_string: Option<char> = None;
+        let mut in_string: Option<u8> = None;
         let mut escaped = false;
 
-        while i < chars.len() {
-            let ch = chars[i];
+        while i < bytes.len() {
+            let ch = bytes[i];
             if in_block_comment {
-                if ch == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                if ch == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
                     in_block_comment = false;
                     i += 2;
                     continue;
@@ -141,7 +166,7 @@ fn find_brace_block_end(lines: &[&str], start_idx: usize) -> usize {
             if let Some(q) = in_string {
                 if escaped {
                     escaped = false;
-                } else if ch == '\\' {
+                } else if ch == b'\\' {
                     escaped = true;
                 } else if ch == q {
                     in_string = None;
@@ -149,25 +174,25 @@ fn find_brace_block_end(lines: &[&str], start_idx: usize) -> usize {
                 i += 1;
                 continue;
             }
-            if ch == '/' && i + 1 < chars.len() {
-                if chars[i + 1] == '/' {
+            if ch == b'/' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'/' {
                     break;
                 }
-                if chars[i + 1] == '*' {
+                if bytes[i + 1] == b'*' {
                     in_block_comment = true;
                     i += 2;
                     continue;
                 }
             }
-            if ch == '"' || ch == '\'' {
+            if ch == b'"' || ch == b'\'' {
                 in_string = Some(ch);
                 i += 1;
                 continue;
             }
-            if ch == '{' {
+            if ch == b'{' {
                 depth += 1;
                 saw_open = true;
-            } else if ch == '}' {
+            } else if ch == b'}' {
                 depth -= 1;
                 if saw_open && depth <= 0 {
                     return start_idx + offset;
@@ -183,11 +208,9 @@ fn find_brace_block_end(lines: &[&str], start_idx: usize) -> usize {
 }
 
 fn extract_python(lines: &[&str]) -> Vec<CodeSymbol> {
-    let re = Regex::new(r"^(\s*)(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
-        .expect("valid regex");
     let mut symbols = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
-        if let Some(caps) = re.captures(line) {
+        if let Some(caps) = RE_PYTHON.captures(line) {
             let base_indent = caps[1].len();
             let kind = caps[2].to_owned();
             let name = caps[3].to_owned();
@@ -203,8 +226,7 @@ fn extract_python(lines: &[&str]) -> Vec<CodeSymbol> {
                 }
                 end_idx = j;
             }
-            let block = lines[idx..=end_idx].join("\n");
-            let block_hash = sha256_hex(&block)[..8].to_owned();
+            let block_hash = sha256_lines_prefix8(&lines[idx..=end_idx]);
             symbols.push(CodeSymbol {
                 kind,
                 name,
@@ -223,7 +245,7 @@ fn extract_markdown(lines: &[&str]) -> Vec<CodeSymbol> {
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         if trimmed.starts_with('#') {
-            let level = trimmed.chars().take_while(|&c| c == '#').count();
+            let level = trimmed.bytes().take_while(|&b| b == b'#').count();
             let title = trimmed[level..].trim().to_owned();
             if !title.is_empty() {
                 headings.push((idx, level, title));
@@ -239,14 +261,13 @@ fn extract_markdown(lines: &[&str]) -> Vec<CodeSymbol> {
             .map_or(lines.len().saturating_sub(1), |(next_idx, _, _)| {
                 next_idx.saturating_sub(1)
             });
-        let block = lines[*start_idx..=end_idx].join("\n");
         symbols.push(CodeSymbol {
             kind: format!("h{level}"),
             name: title.clone(),
             signature: lines[*start_idx].trim().to_owned(),
             start_line: start_idx + 1,
             end_line: end_idx + 1,
-            block_hash: sha256_hex(&block)[..8].to_owned(),
+            block_hash: sha256_lines_prefix8(&lines[*start_idx..=end_idx]),
         });
     }
     symbols
@@ -267,14 +288,13 @@ fn extract_toml(lines: &[&str]) -> Vec<CodeSymbol> {
             .map_or(lines.len().saturating_sub(1), |(next_idx, _)| {
                 next_idx.saturating_sub(1)
             });
-        let block = lines[*start_idx..=end_idx].join("\n");
         symbols.push(CodeSymbol {
             kind: "section".to_owned(),
             name: name.clone(),
             signature: name.clone(),
             start_line: start_idx + 1,
             end_line: end_idx + 1,
-            block_hash: sha256_hex(&block)[..8].to_owned(),
+            block_hash: sha256_lines_prefix8(&lines[*start_idx..=end_idx]),
         });
     }
     symbols

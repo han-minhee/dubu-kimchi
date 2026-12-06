@@ -54,15 +54,19 @@ pub fn fs_read(
 }
 
 pub fn fs_glob(worktree: &Path, pattern: &str, max_results: usize) -> Result<Vec<String>> {
+    if max_results == 0 {
+        return Ok(Vec::new());
+    }
     let regex = glob_to_regex(pattern)?;
     let mut out = Vec::new();
-    walk_files(worktree, worktree, &mut |rel| {
-        if out.len() >= max_results {
-            return;
-        }
+    let _ = walk_files(worktree, worktree, &mut |rel| {
         if regex.is_match(rel) {
             out.push(rel.to_owned());
+            if out.len() >= max_results {
+                return false;
+            }
         }
+        true
     })?;
     out.sort();
     Ok(out)
@@ -91,10 +95,11 @@ pub async fn fs_grep(
     let mut matches = Vec::new();
 
     let mut files = Vec::new();
-    walk_files(worktree, worktree, &mut |rel| {
+    let _ = walk_files(worktree, worktree, &mut |rel| {
         if glob_re.as_ref().is_none_or(|g| g.is_match(rel)) {
             files.push(rel.to_owned());
         }
+        true
     })?;
     files.sort();
 
@@ -106,13 +111,13 @@ pub async fn fs_grep(
         let Ok(raw) = std::fs::read_to_string(&abs) else {
             continue;
         };
-        let sanitized = sanitize_untrusted_text(&raw);
-        for (idx, line) in sanitized.clean.lines().enumerate() {
+        for (idx, line) in raw.lines().enumerate() {
             if re.is_match(line) {
+                let clean = sanitize_untrusted_text(line).clean;
                 matches.push(GrepMatch {
                     path: rel.clone(),
                     line_number: idx + 1,
-                    line_text: line.chars().take(240).collect(),
+                    line_text: clean.chars().take(240).collect(),
                 });
                 if matches.len() >= max_matches {
                     break;
@@ -176,14 +181,19 @@ async fn run_ripgrep(
     Ok(matches)
 }
 
-fn walk_files(root: &Path, dir: &Path, on_file: &mut impl FnMut(&str)) -> Result<()> {
+fn walk_files(root: &Path, dir: &Path, on_file: &mut impl FnMut(&str) -> bool) -> Result<bool> {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
+        return Ok(true);
     };
-    let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
-    paths.sort();
+    let mut items: Vec<(PathBuf, std::fs::FileType)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        if let Ok(ft) = entry.file_type() {
+            items.push((entry.path(), ft));
+        }
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for p in paths {
+    for (p, ft) in items {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         if matches!(
             name,
@@ -191,15 +201,18 @@ fn walk_files(root: &Path, dir: &Path, on_file: &mut impl FnMut(&str)) -> Result
         ) {
             continue;
         }
-        if p.is_dir() {
-            walk_files(root, &p, on_file)?;
-        } else if p.is_file()
+        if ft.is_dir() {
+            if !walk_files(root, &p, on_file)? {
+                return Ok(false);
+            }
+        } else if ft.is_file()
             && let Ok(rel) = p.strip_prefix(root)
+            && !on_file(&display_path_slash(rel))
         {
-            on_file(&display_path_slash(rel));
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn glob_to_regex(pattern: &str) -> Result<Regex> {

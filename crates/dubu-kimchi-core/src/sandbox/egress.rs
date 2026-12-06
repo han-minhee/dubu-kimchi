@@ -116,7 +116,7 @@ async fn handle_proxy_conn(
         headers.push(line);
     }
 
-    let (host, port) = parse_host_port(method, target);
+    let (host, port) = parse_host_port(method, target, &headers);
     let allowed = is_host_allowed(&host, &policy);
     events
         .lock()
@@ -127,6 +127,7 @@ async fn handle_proxy_conn(
             allowed,
         });
 
+    let leftover = reader.buffer().to_vec();
     let mut client = reader.into_inner();
     if !allowed {
         let body = b"Blocked by dubu-kimchi egress policy\n";
@@ -145,6 +146,9 @@ async fn handle_proxy_conn(
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
+        if !leftover.is_empty() {
+            upstream.write_all(&leftover).await?;
+        }
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     } else {
         let path_part = extract_http_path(target);
@@ -158,6 +162,9 @@ async fn handle_proxy_conn(
             }
         }
         upstream.write_all(b"\r\n").await?;
+        if !leftover.is_empty() {
+            upstream.write_all(&leftover).await?;
+        }
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     }
     let _ = upstream.shutdown().await;
@@ -165,9 +172,18 @@ async fn handle_proxy_conn(
     Ok(())
 }
 
-fn parse_host_port(method: &str, target: &str) -> (String, u16) {
+fn parse_host_port(method: &str, target: &str, headers: &[String]) -> (String, u16) {
     if method.eq_ignore_ascii_case("CONNECT") {
         return split_host_port(target, 443);
+    }
+    if target.starts_with('/') {
+        for h in headers {
+            if let Some((name, val)) = h.split_once(':')
+                && name.trim().eq_ignore_ascii_case("host")
+            {
+                return split_host_port(val.trim(), 80);
+            }
+        }
     }
     let stripped = target
         .strip_prefix("http://")

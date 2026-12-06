@@ -30,6 +30,9 @@ target_context_tokens = 32768
 min_output_headroom = 4096
 epoch_compaction_threshold = 24576
 observation_window_m = 10
+min_observation_window_m = 2
+max_tool_output_chars = 8000
+strip_old_thinking_on_compact = true
 max_turns = 48
 turn_timeout_secs = 120
 session_timeout_secs = 1800
@@ -52,3 +55,12 @@ allowlist_hosts = []
 [swarm]
 max_concurrency = 4
 cleanup_worktrees = true
+
+# Optional dedicated endpoint for parallel `/swarm` workers (isolated from planner/executor):
+# [swarm.endpoint]
+# backend = "dubu"
+# base_url = "http://127.0.0.1:8002"
+# model = "Qwen/Qwen4-35B-A3B"
+# thinking_effort = "off"
+# use_structural_tags = true
+# temperature = 0.0
