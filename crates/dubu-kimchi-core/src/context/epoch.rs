@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -220,15 +219,21 @@ impl ContextManager {
         });
     }
 
-    /// Rough conservative token estimate (~3.5 chars/token + overhead) used between API usage reports.
+    /// Rough conservative token estimate (~3 chars/token + overhead) purely from current turns.
     #[must_use]
-    pub fn estimated_tokens(&self) -> usize {
+    pub fn char_estimated_tokens(&self) -> usize {
         let mut chars = self.prefix.system_prompt.len();
         for t in &self.turns {
             chars += t.message.content.len() + 32;
         }
-        let char_est = chars.div_ceil(3);
-        char_est.max(self.last_reported_prompt_tokens)
+        chars.div_ceil(3)
+    }
+
+    /// Rough conservative token estimate (~3.5 chars/token + overhead) used between API usage reports.
+    #[must_use]
+    pub fn estimated_tokens(&self) -> usize {
+        self.char_estimated_tokens()
+            .max(self.last_reported_prompt_tokens)
     }
 
     pub fn record_reported_prompt_tokens(&mut self, prompt_tokens: usize) {
@@ -265,38 +270,42 @@ impl ContextManager {
         let min_win = self.min_observation_window_m.min(self.observation_window_m);
         let cutoff = self.turns.len().saturating_sub(min_win);
 
-        let pre_window_reclaimable = self.turns.iter().take(cutoff).any(|t| {
-            t.is_state_tail
-                || (t.is_tool_observation && !t.masked && t.message.content.len() >= 160)
-                || (self.strip_old_thinking_on_compact
-                    && t.message.role == "assistant"
-                    && strip_think_blocks(&t.message.content).is_some())
-        });
-        if pre_window_reclaimable {
+        // A lone `<runtime_state>` tail cannot shrink context because compact_now appends
+        // a refreshed tail (with pinned rules), which would grow tokens while busting KV cache.
+        let pre_window_tails = self
+            .turns
+            .iter()
+            .take(cutoff)
+            .filter(|t| t.is_state_tail)
+            .count();
+        let pre_window_reclaimable = pre_window_tails >= 2
+            || self.turns.iter().take(cutoff).any(|t| {
+                (t.is_tool_observation && !t.masked && t.message.content.len() >= 160)
+                    || (self.strip_old_thinking_on_compact
+                        && t.message.role == "assistant"
+                        && strip_think_blocks(&t.message.content).is_some())
+            });
+        let prior_think_reclaimable = self.strip_old_thinking_on_compact
+            && self
+                .turns
+                .iter()
+                .take(self.turns.len().saturating_sub(1))
+                .any(|t| {
+                    t.message.role == "assistant"
+                        && strip_think_blocks(&t.message.content).is_some()
+                });
+        if pre_window_reclaimable || prior_think_reclaimable {
             return true;
         }
 
-        // Check for duplicate non-error fs_read observations with identical target_hint.
-        let mut latest_reads: HashMap<&str, usize> = HashMap::new();
-        for t in &self.turns {
-            if t.is_tool_observation
-                && !t.is_error
-                && t.tool_name.as_deref() == Some("fs_read")
-                && let Some(ref target) = t.target_hint
-            {
-                latest_reads.insert(target.as_str(), t.index);
-            }
-        }
+        // Check for duplicate or covered non-error fs_read observations.
         self.turns.iter().any(|t| {
             t.is_tool_observation
                 && !t.masked
                 && !t.is_error
                 && t.tool_name.as_deref() == Some("fs_read")
-                && t.target_hint.as_deref().is_some_and(|target| {
-                    latest_reads
-                        .get(target)
-                        .is_some_and(|&latest| t.index < latest && t.message.content.len() > 80)
-                })
+                && t.message.content.len() > 80
+                && superseding_fs_read_turn(&self.turns, t).is_some()
         })
     }
 
@@ -316,25 +325,25 @@ impl ContextManager {
 
         let _ = std::fs::create_dir_all(&self.obs_dir);
 
-        // Pass A: Deduplicate older fs_read observations for the same target_hint.
-        let mut latest_reads: HashMap<String, usize> = HashMap::new();
-        for t in &self.turns {
-            if t.is_tool_observation
-                && !t.is_error
-                && t.tool_name.as_deref() == Some("fs_read")
-                && let Some(ref target) = t.target_hint
-            {
-                latest_reads.insert(target.clone(), t.index);
-            }
-        }
-        for turn in &mut self.turns {
-            if turn.is_tool_observation
-                && !turn.masked
-                && !turn.is_error
-                && turn.tool_name.as_deref() == Some("fs_read")
+        // Pass A: Deduplicate older fs_read observations with identical or subsumed line ranges.
+        let superseding: Vec<Option<usize>> = self
+            .turns
+            .iter()
+            .map(|t| {
+                if t.is_tool_observation
+                    && !t.masked
+                    && !t.is_error
+                    && t.tool_name.as_deref() == Some("fs_read")
+                {
+                    superseding_fs_read_turn(&self.turns, t)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (turn, sup_idx) in self.turns.iter_mut().zip(superseding) {
+            if let Some(latest_idx) = sup_idx
                 && let Some(ref target) = turn.target_hint
-                && let Some(&latest_idx) = latest_reads.get(target)
-                && turn.index < latest_idx
             {
                 let placeholder = format!(
                     "[superseded obs turn={} tool=fs_read target={target}; newer read at turn={latest_idx}]",
@@ -351,6 +360,8 @@ impl ContextManager {
         // Pass B & C: Compact outside trailing `window`, halving toward `min_observation_window_m` if still over threshold.
         let min_win = self.min_observation_window_m.min(self.observation_window_m);
         let mut window = self.observation_window_m;
+        let refreshed_tail = tail.render_with_options(true);
+        let refreshed_tail_tokens = (refreshed_tail.len() + 32).div_ceil(3);
 
         loop {
             let cutoff = self.turns.len().saturating_sub(window);
@@ -398,7 +409,21 @@ impl ContextManager {
                 self.turns.retain(|_| !iter.next().unwrap_or(false));
             }
 
-            if self.estimated_tokens() >= self.compaction_threshold && window > min_win {
+            if self.strip_old_thinking_on_compact {
+                let keep_last = self.turns.len().saturating_sub(1);
+                for turn in self.turns.iter_mut().take(keep_last) {
+                    if turn.message.role == "assistant"
+                        && let Some(stripped) = strip_think_blocks(&turn.message.content)
+                    {
+                        turn.message.content = stripped;
+                        stripped_thinking_turns += 1;
+                    }
+                }
+            }
+
+            if (self.char_estimated_tokens() + refreshed_tail_tokens) >= self.compaction_threshold
+                && window > min_win
+            {
                 window = (window / 2).max(min_win);
             } else {
                 break;
@@ -409,13 +434,21 @@ impl ContextManager {
         self.last_reported_prompt_tokens = 0;
 
         // Always append refreshed constraints/worktree/todo tail AFTER compaction when anything was compacted or state changed.
-        let rendered = tail.render_with_options(true);
         let total_reclaimed =
             masked_turns + stripped_thinking_turns + collapsed_state_tails + deduped_observations;
-        if total_reclaimed > 0 || self.last_tail_rendered.as_deref() != Some(rendered.as_str()) {
-            self.last_tail_rendered = Some(rendered.clone());
+        if total_reclaimed > 0
+            || self.last_tail_rendered.as_deref() != Some(refreshed_tail.as_str())
+        {
+            self.last_tail_rendered = Some(refreshed_tail.clone());
             self.pinned_rules_emitted_in_epoch = true;
-            self.push_record_with_tail(ChatMessage::user(rendered), false, None, None, false, true);
+            self.push_record_with_tail(
+                ChatMessage::user(refreshed_tail),
+                false,
+                None,
+                None,
+                false,
+                true,
+            );
         }
 
         let after = self.estimated_tokens();
@@ -459,6 +492,43 @@ impl ContextManager {
     }
 }
 
+fn parse_fs_read_hint(hint: &str) -> Option<(&str, usize, usize)> {
+    let (path, range) = hint.rsplit_once(':')?;
+    let (start_s, end_s) = range.split_once('-')?;
+    let start = start_s.parse::<usize>().ok()?;
+    let end = end_s.parse::<usize>().ok()?;
+    Some((path, start, end))
+}
+
+fn superseding_fs_read_turn(turns: &[TurnRecord], old: &TurnRecord) -> Option<usize> {
+    let old_hint = old.target_hint.as_deref()?;
+    let old_range = parse_fs_read_hint(old_hint);
+    turns
+        .iter()
+        .filter(|t| {
+            t.index > old.index
+                && t.is_tool_observation
+                && !t.is_error
+                && t.tool_name.as_deref() == Some("fs_read")
+        })
+        .filter_map(|t| {
+            let new_hint = t.target_hint.as_deref()?;
+            if new_hint == old_hint {
+                return Some(t.index);
+            }
+            if let (Some((p_old, s_old, e_old)), Some((p_new, s_new, e_new))) =
+                (old_range, parse_fs_read_hint(new_hint))
+                && p_old == p_new
+                && s_new <= s_old
+                && e_old <= e_new
+            {
+                return Some(t.index);
+            }
+            None
+        })
+        .max()
+}
+
 /// Remove top-level `<think>...</think>` reasoning blocks (and unclosed `<think>` tails)
 /// without modifying any literal `<think>` text inside `<tool_call>...</tool_call>` payloads.
 fn strip_think_blocks(input: &str) -> Option<String> {
@@ -470,6 +540,15 @@ fn strip_think_blocks(input: &str) -> Option<String> {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
     let mut removed = false;
+
+    // Handle implicit leading reasoning ending with `</think>` before any `<think>` or `<tool_call>`.
+    if let Some(rel_close) = input.find(THINK_CLOSE) {
+        let before_close = &input[..rel_close];
+        if !before_close.contains(THINK_OPEN) && !before_close.contains(TOOL_OPEN) {
+            cursor = rel_close + THINK_CLOSE.len();
+            removed = true;
+        }
+    }
 
     while cursor < input.len() {
         let rest = &input[cursor..];
@@ -586,5 +665,113 @@ mod tests {
         assert!(last.content.contains("<runtime_state>"));
         assert!(last.content.contains("Always keep pure Rust."));
         assert!(last.content.contains("feat/test"));
+    }
+
+    #[test]
+    fn compaction_accounts_for_refreshed_tail_and_skips_lone_tail_noop() {
+        let dir = tempdir().expect("tempdir");
+        let prefix = FrozenPrefix::build(&[], &[]);
+        // Threshold where initial turns + a lone tail shouldn't thrash, and once oversized
+        // with large observations, Pass C must shrink window from 10 down to 2 even with tail cost.
+        let mut ctx = ContextManager::new(prefix, 10, 600, dir.path().join("obs"))
+            .with_compaction_options(2, true);
+        let tail = RuntimeStateTail {
+            phase: Phase::Plan,
+            repo_root: dir.path().to_path_buf(),
+            worktree_path: dir.path().to_path_buf(),
+            git_branch: "feat/test".to_owned(),
+            dirty_files: Vec::new(),
+            pinned_rules: "Pinned rules stay constant.".repeat(10),
+            todo_markdown: String::new(),
+            allowed_tool_names: vec!["fs_read".to_owned()],
+            focus: None,
+            steps: Vec::new(),
+            active_background_tasks: 0,
+            active_subagents: 0,
+        };
+
+        ctx.append_user("Goal");
+        ctx.ensure_state_tail(&tail);
+        ctx.append_assistant("Too brief");
+        // Push estimated tokens over threshold using a small message below 160 chars + short tail.
+        ctx.last_reported_prompt_tokens = 700;
+        // A lone state tail with no maskable observations or think blocks must NOT trigger no-op compaction.
+        assert!(ctx.maybe_compact(&tail).is_none());
+
+        // Now add oversized tool observations so total fits within 10 turns (< observation_window_m=10)
+        // and crosses threshold; Pass C must shrink trailing window toward min_win=2 accounting for tail.
+        ctx.append_tool_observation(
+            "t1",
+            "fs_read",
+            Some("a.rs".to_owned()),
+            "A".repeat(1200),
+            false,
+        );
+        ctx.append_assistant("Next");
+        ctx.append_tool_observation(
+            "t2",
+            "fs_read",
+            Some("b.rs".to_owned()),
+            "B".repeat(1200),
+            false,
+        );
+        ctx.append_assistant("More");
+        ctx.append_tool_observation(
+            "t3",
+            "fs_read",
+            Some("c.rs".to_owned()),
+            "C".repeat(400),
+            false,
+        );
+
+        let report = ctx
+            .maybe_compact(&tail)
+            .expect("should compact by shrinking window");
+        assert!(report.preserved_trailing_window < 10);
+        assert!(report.masked_turns >= 1);
+        assert!(report.estimated_tokens_after < report.estimated_tokens_before);
+    }
+
+    #[test]
+    fn dedups_subsumed_fs_read_ranges_within_same_file() {
+        let dir = tempdir().expect("tempdir");
+        let prefix = FrozenPrefix::build(&[], &[]);
+        let mut ctx = ContextManager::new(prefix, 10, 100, dir.path().join("obs"));
+        let tail = RuntimeStateTail {
+            phase: Phase::Exec,
+            repo_root: dir.path().to_path_buf(),
+            worktree_path: dir.path().to_path_buf(),
+            git_branch: "feat/test".to_owned(),
+            dirty_files: Vec::new(),
+            pinned_rules: String::new(),
+            todo_markdown: String::new(),
+            allowed_tool_names: vec!["fs_read".to_owned()],
+            focus: None,
+            steps: Vec::new(),
+            active_background_tasks: 0,
+            active_subagents: 0,
+        };
+
+        ctx.append_user("Inspect quantize.rs");
+        ctx.append_tool_observation(
+            "c1",
+            "fs_read",
+            Some("crates/dubu-cli/src/quantize.rs:1-60".to_owned()),
+            "L".repeat(400),
+            false,
+        );
+        ctx.append_tool_observation(
+            "c2",
+            "fs_read",
+            Some("crates/dubu-cli/src/quantize.rs:1-90".to_owned()),
+            "W".repeat(500),
+            false,
+        );
+
+        let report = ctx.maybe_compact(&tail).expect("subsumed range dedup");
+        assert_eq!(report.deduped_observations, 1);
+        let msgs = ctx.build_messages();
+        assert!(msgs[2].content.contains("[superseded obs"));
+        assert!(msgs[3].content.contains("WWWW"));
     }
 }

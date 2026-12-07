@@ -188,10 +188,16 @@ impl Orchestrator {
         worktree: &Path,
         approver: SharedApprover,
         interaction: SharedInteraction,
-        options: OrchestratorOptions,
+        mut options: OrchestratorOptions,
         hub_opt: Option<MessageHub>,
         start_step_index: usize,
     ) -> Result<Self> {
+        if !options.plan_only
+            && options.start_phase == Phase::Plan
+            && config.orchestrator.skip_initial_plan
+        {
+            options.start_phase = Phase::Exec;
+        }
         let worktree = normalize_path(
             &std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf()),
         );
@@ -415,6 +421,12 @@ impl Orchestrator {
 
         if self.goal.is_empty() {
             self.goal = goal.to_owned();
+        }
+        // Emit the initial runtime state before the task prompt so models never mistake
+        // a trailing `<runtime_state>` block for a promptless system message.
+        if self.ctx.turns().is_empty() {
+            let initial_tail = self.build_runtime_tail().await;
+            self.ctx.ensure_state_tail(&initial_tail);
         }
         self.ctx.append_user(goal.to_owned());
         self.transcript
@@ -642,11 +654,19 @@ impl Orchestrator {
             };
             self.ctx.append_assistant(assistant_msg);
 
-            // Stall taxonomy mitigation 1: severed/truncated tool calls
+            // Stall taxonomy mitigation 1: severed/truncated tool calls or repetitive loops
             if resp.parsed.truncated_tool_call {
                 self.trace.stats.truncated_tool_calls += 1;
                 consecutive_empty_turns += 1;
                 let msg = "Warning: your previous `<tool_call>` was truncated or malformed JSON. Emit smaller, valid `<tool_call>` JSON payloads within output headroom.";
+                self.ctx.append_user(msg);
+                if let Some(ref tx) = event_tx {
+                    let _ = tx.send(UiEvent::Warning(msg.to_owned()));
+                }
+            } else if resp.parsed.is_repetitive_loop {
+                self.trace.stats.empty_turns += 1;
+                consecutive_empty_turns += 1;
+                let msg = "Warning: repetitive output loop detected with no tool call. Stop repeating prose and immediately invoke one concrete tool (`fs_read`, `fs_grep`, `fs_edit`, `shell_exec`, or `exit_plan_mode`).";
                 self.ctx.append_user(msg);
                 if let Some(ref tx) = event_tx {
                     let _ = tx.send(UiEvent::Warning(msg.to_owned()));
@@ -702,6 +722,8 @@ impl Orchestrator {
                     && !self.options.plan_only
                     && !resp.parsed.is_empty
                     && !resp.parsed.truncated_tool_call
+                    && !resp.parsed.is_repetitive_loop
+                    && resp.finish_reason.as_deref() != Some("length")
                 {
                     self.phase = Phase::Done;
                     final_summary = resp.parsed.content.clone();
@@ -709,7 +731,10 @@ impl Orchestrator {
                     break;
                 }
 
-                if !resp.parsed.is_empty && !resp.parsed.truncated_tool_call {
+                if !resp.parsed.is_empty
+                    && !resp.parsed.truncated_tool_call
+                    && !resp.parsed.is_repetitive_loop
+                {
                     if self.phase == Phase::Exec && !self.options.is_swarm_worker {
                         if plan_review_due {
                             self.ctx.append_user(

@@ -232,6 +232,7 @@ impl Default for SwarmConfig {
 pub struct OrchestratorPolicy {
     pub plan_review_cadence: usize,
     pub allow_direct_plan_answer: bool,
+    pub skip_initial_plan: bool,
     pub max_plan_reviews: usize,
     pub default_wait_ms_before_async: Option<u64>,
 }
@@ -241,6 +242,7 @@ impl Default for OrchestratorPolicy {
         Self {
             plan_review_cadence: 30,
             allow_direct_plan_answer: true,
+            skip_initial_plan: false,
             max_plan_reviews: 10,
             default_wait_ms_before_async: None,
         }

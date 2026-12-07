@@ -9,6 +9,7 @@ pub struct ParsedTurn {
     pub tool_calls: Vec<ToolInvocation>,
     pub truncated_tool_call: bool,
     pub is_empty: bool,
+    pub is_repetitive_loop: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -65,7 +66,17 @@ pub fn parse_assistant_turn(
     }
 
     for (idx, block) in tool_blocks.into_iter().enumerate() {
-        match serde_json::from_str::<Value>(block.trim()) {
+        let trimmed = block.trim();
+        if trimmed.contains("<function=") {
+            let xml_calls = parse_xml_function_calls(trimmed, idx);
+            if xml_calls.is_empty() {
+                truncated_tool_call = true;
+            } else {
+                tool_calls.extend(xml_calls);
+            }
+            continue;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
             Ok(val) => {
                 let name = val.get("name").and_then(Value::as_str).map(str::to_owned);
                 let args = val.get("arguments").cloned().unwrap_or_else(|| {
@@ -95,7 +106,7 @@ pub fn parse_assistant_turn(
 
     if finish_reason == Some("length")
         && tool_calls.is_empty()
-        && raw_content.contains("<tool_call>")
+        && (raw_content.contains("<tool_call>") || raw_content.contains("<function="))
     {
         truncated_tool_call = true;
     }
@@ -108,6 +119,7 @@ pub fn parse_assistant_turn(
 
     let trimmed_content = clean_content.trim().to_owned();
     let is_empty = trimmed_content.is_empty() && tool_calls.is_empty() && !truncated_tool_call;
+    let is_repetitive_loop = tool_calls.is_empty() && has_repetitive_loop(&trimmed_content);
 
     ParsedTurn {
         thinking,
@@ -115,17 +127,50 @@ pub fn parse_assistant_turn(
         tool_calls,
         truncated_tool_call,
         is_empty,
+        is_repetitive_loop,
     }
 }
 
-/// Single-pass left-to-right scanner separating `<think>...</think>` blocks from
-/// `<tool_call>...</tool_call>` blocks so nested tags inside either block are never
-/// misinterpreted across passes.
+fn has_repetitive_loop(text: &str) -> bool {
+    if text.len() < 160 {
+        return false;
+    }
+    let mut line_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.len() >= 16 {
+            let c = line_counts.entry(t).or_insert(0);
+            *c += 1;
+            if *c >= 5 {
+                return true;
+            }
+        }
+    }
+    // Catch single-line repetition loops without newlines (same 32+ char chunk repeated 5+ times).
+    let bytes = text.as_bytes();
+    if bytes.len() >= 256 {
+        let step = 32usize;
+        let mut counts: std::collections::HashMap<&[u8], usize> = std::collections::HashMap::new();
+        for chunk in bytes.chunks_exact(step) {
+            let c = counts.entry(chunk).or_insert(0);
+            *c += 1;
+            if *c >= 5 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Single-pass left-to-right scanner separating `<think>...</think>` blocks,
+/// `<tool_call>...</tool_call>` blocks, and standalone Qwen XML `<function=...>...</function>` blocks.
 fn scan_think_and_tool_blocks(input: &str) -> (String, Vec<String>, Vec<String>, bool) {
     const THINK_OPEN: &str = "<think>";
     const THINK_CLOSE: &str = "</think>";
     const TOOL_OPEN: &str = "<tool_call>";
     const TOOL_CLOSE: &str = "</tool_call>";
+    const FN_OPEN: &str = "<function=";
+    const FN_CLOSE: &str = "</function>";
 
     let mut clean = String::with_capacity(input.len());
     let mut thinking = Vec::new();
@@ -133,20 +178,28 @@ fn scan_think_and_tool_blocks(input: &str) -> (String, Vec<String>, Vec<String>,
     let mut unclosed_tool = false;
     let mut cursor = 0usize;
 
+    // Handle models whose chat template implicitly opens `<think>`, leaving only `</think>` in output.
+    if let Some(rel_close) = input.find(THINK_CLOSE) {
+        let before = &input[..rel_close];
+        if !before.contains(THINK_OPEN) && !before.contains(TOOL_OPEN) && !before.contains(FN_OPEN)
+        {
+            thinking.push(before.to_owned());
+            cursor = rel_close + THINK_CLOSE.len();
+        }
+    }
+
     while cursor < input.len() {
         let rest = &input[cursor..];
-        let next_think = rest.find(THINK_OPEN);
-        let next_tool = rest.find(TOOL_OPEN);
+        let candidates = [
+            rest.find(THINK_OPEN).map(|pos| (0u8, pos)),
+            rest.find(TOOL_OPEN).map(|pos| (1u8, pos)),
+            rest.find(FN_OPEN).map(|pos| (2u8, pos)),
+        ];
+        let next = candidates.into_iter().flatten().min_by_key(|&(_, pos)| pos);
 
-        let (kind, rel_start) = match (next_think, next_tool) {
-            (Some(a), Some(b)) if a <= b => (0u8, a),
-            (Some(_), Some(b)) => (1u8, b),
-            (Some(a), None) => (0u8, a),
-            (None, Some(b)) => (1u8, b),
-            (None, None) => {
-                clean.push_str(rest);
-                break;
-            }
+        let Some((kind, rel_start)) = next else {
+            clean.push_str(rest);
+            break;
         };
 
         let start = cursor + rel_start;
@@ -162,12 +215,22 @@ fn scan_think_and_tool_blocks(input: &str) -> (String, Vec<String>, Vec<String>,
                 thinking.push(input[inner_start..].to_owned());
                 break;
             }
-        } else {
+        } else if kind == 1 {
             let inner_start = start + TOOL_OPEN.len();
             if let Some(rel_end) = input[inner_start..].find(TOOL_CLOSE) {
                 let end = inner_start + rel_end;
                 tool_blocks.push(input[inner_start..end].to_owned());
                 cursor = end + TOOL_CLOSE.len();
+            } else {
+                unclosed_tool = true;
+                break;
+            }
+        } else {
+            // Preserve the `<function=name>...</function>` wrapper so the block parser handles one or many calls uniformly.
+            if let Some(rel_end) = input[start..].find(FN_CLOSE) {
+                let end = start + rel_end + FN_CLOSE.len();
+                tool_blocks.push(input[start..end].to_owned());
+                cursor = end;
             } else {
                 unclosed_tool = true;
                 break;
@@ -178,9 +241,93 @@ fn scan_think_and_tool_blocks(input: &str) -> (String, Vec<String>, Vec<String>,
     (clean, thinking, tool_blocks, unclosed_tool)
 }
 
+fn parse_xml_function_calls(input: &str, base_idx: usize) -> Vec<ToolInvocation> {
+    const FN_OPEN: &str = "<function=";
+    const FN_CLOSE: &str = "</function>";
+    const PARAM_OPEN: &str = "<parameter=";
+    const PARAM_CLOSE: &str = "</parameter>";
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_fn) = input[cursor..].find(FN_OPEN) {
+        let name_start = cursor + rel_fn + FN_OPEN.len();
+        let Some(rel_gt) = input[name_start..].find('>') else {
+            break;
+        };
+        let fn_name = input[name_start..name_start + rel_gt].trim().to_owned();
+        let body_start = name_start + rel_gt + 1;
+        let Some(rel_end) = input[body_start..].find(FN_CLOSE) else {
+            break;
+        };
+        let body = &input[body_start..body_start + rel_end];
+
+        let mut args = serde_json::Map::new();
+        let mut p_cursor = 0usize;
+        while let Some(rel_p) = body[p_cursor..].find(PARAM_OPEN) {
+            let pname_start = p_cursor + rel_p + PARAM_OPEN.len();
+            let Some(rel_pgt) = body[pname_start..].find('>') else {
+                break;
+            };
+            let param_name = body[pname_start..pname_start + rel_pgt].trim().to_owned();
+            let val_start = pname_start + rel_pgt + 1;
+            let Some(rel_pend) = body[val_start..].find(PARAM_CLOSE) else {
+                break;
+            };
+            let raw_val = &body[val_start..val_start + rel_pend];
+            args.insert(param_name, parse_xml_param_value(raw_val));
+            p_cursor = val_start + rel_pend + PARAM_CLOSE.len();
+        }
+
+        if !fn_name.is_empty() {
+            out.push(ToolInvocation {
+                id: format!("call_xml_{base_idx}_{}", out.len()),
+                name: fn_name,
+                arguments: Value::Object(args),
+            });
+        }
+        cursor = body_start + rel_end + FN_CLOSE.len();
+    }
+    out
+}
+
+fn parse_xml_param_value(raw: &str) -> Value {
+    let mut s = raw
+        .strip_prefix("\r\n")
+        .or_else(|| raw.strip_prefix('\n'))
+        .unwrap_or(raw);
+    s = s
+        .strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s);
+    let trimmed = s.trim();
+    if trimmed == "true" {
+        return Value::Bool(true);
+    }
+    if trimmed == "false" {
+        return Value::Bool(false);
+    }
+    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+    {
+        return parsed;
+    }
+    if !trimmed.is_empty()
+        && let Ok(n) = trimmed.parse::<i64>()
+    {
+        return Value::Number(n.into());
+    }
+    if !s.contains('\n') {
+        Value::String(trimmed.to_owned())
+    } else {
+        Value::String(s.to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn parses_think_and_tool_call_tags() {
@@ -195,11 +342,62 @@ mod tests {
     }
 
     #[test]
+    fn parses_qwen_xml_function_calls_standalone_and_wrapped() {
+        let bare = "Let me inspect the file first.\n<function=fs_read>\n<parameter=path>\ncrates/dubu-cli/src/quantize.rs\n</parameter>\n<parameter=start_line>10</parameter>\n</function>\n\n<function=update_focus>\n<parameter=focus>\nInspecting quantize.rs\n</parameter>\n</function>";
+        let parsed = parse_assistant_turn(bare, None, &[], Some("stop"));
+        assert_eq!(parsed.tool_calls.len(), 2);
+        assert_eq!(parsed.tool_calls[0].name, "fs_read");
+        assert_eq!(
+            parsed.tool_calls[0].arguments,
+            json!({"path": "crates/dubu-cli/src/quantize.rs", "start_line": 10})
+        );
+        assert_eq!(parsed.tool_calls[1].name, "update_focus");
+        assert_eq!(
+            parsed.tool_calls[1].arguments,
+            json!({"focus": "Inspecting quantize.rs"})
+        );
+        assert!(!parsed.truncated_tool_call);
+
+        let wrapped = "<think>editing</think><tool_call>\n<function=fs_edit>\n<parameter=path>src/lib.rs</parameter>\n<parameter=overwrite>true</parameter>\n<parameter=edits>[{\"target\":\"a\",\"replacement\":\"b\"}]</parameter>\n</function>\n</tool_call>";
+        let parsed_w = parse_assistant_turn(wrapped, None, &[], Some("stop"));
+        assert_eq!(parsed_w.thinking.as_deref(), Some("editing"));
+        assert_eq!(parsed_w.tool_calls.len(), 1);
+        assert_eq!(parsed_w.tool_calls[0].name, "fs_edit");
+        assert_eq!(
+            parsed_w.tool_calls[0].arguments["edits"],
+            json!([{"target": "a", "replacement": "b"}])
+        );
+        assert_eq!(parsed_w.tool_calls[0].arguments["overwrite"], json!(true));
+
+        let implicit_think = "pondering steps\n</think>\n<function=fs_read>\n<parameter=path>Cargo.toml</parameter>\n</function>";
+        let parsed_it = parse_assistant_turn(implicit_think, None, &[], Some("stop"));
+        assert_eq!(parsed_it.thinking.as_deref(), Some("pondering steps"));
+        assert_eq!(parsed_it.tool_calls.len(), 1);
+        assert_eq!(parsed_it.tool_calls[0].name, "fs_read");
+    }
+
+    #[test]
     fn detects_severed_tool_call_on_length() {
         let raw = "<think>writing edit</think><tool_call>\n{\"name\":\"fs_edit\",\"arguments\":{\"path\":";
         let parsed = parse_assistant_turn(raw, None, &[], Some("length"));
         assert!(parsed.truncated_tool_call);
         assert!(parsed.tool_calls.is_empty());
+
+        let xml_raw = "<function=fs_edit><parameter=path>src/lib.rs";
+        let parsed_xml = parse_assistant_turn(xml_raw, None, &[], Some("length"));
+        assert!(parsed_xml.truncated_tool_call);
+        assert!(parsed_xml.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn detects_repetitive_output_loop() {
+        let repeated = "Let me find the `est_matrix_bytes` function.\n\n\n".repeat(12);
+        let parsed = parse_assistant_turn(&repeated, None, &[], Some("length"));
+        assert!(parsed.is_repetitive_loop);
+
+        let prose = "Here is a summary of the changes.\nVerified unit tests in quantize.rs and dtype.rs passed cleanly.";
+        let normal = parse_assistant_turn(prose, None, &[], Some("stop"));
+        assert!(!normal.is_repetitive_loop);
     }
 
     #[test]

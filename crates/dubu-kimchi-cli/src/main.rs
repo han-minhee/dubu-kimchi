@@ -77,6 +77,8 @@ enum Commands {
         #[arg(long)]
         plan_only: bool,
         #[arg(long)]
+        exec: bool,
+        #[arg(long)]
         thinking: Option<String>,
         #[arg(long)]
         mode: Option<String>,
@@ -226,6 +228,7 @@ async fn main() -> Result<()> {
             prompt,
             format,
             plan_only,
+            exec,
             thinking,
             mode,
         }) => {
@@ -249,6 +252,7 @@ async fn main() -> Result<()> {
             let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
             let ui_handle = spawn_ui_renderer(out_fmt, rx);
 
+            let skip_initial_plan = config.orchestrator.skip_initial_plan;
             let mut orch = Orchestrator::create_with_runtime(
                 config,
                 &workdir,
@@ -258,6 +262,11 @@ async fn main() -> Result<()> {
                     plan_only,
                     stream: out_fmt == OutputFormat::Text,
                     thinking_override,
+                    start_phase: if (exec || skip_initial_plan) && !plan_only {
+                        dubu_kimchi_core::types::Phase::Exec
+                    } else {
+                        dubu_kimchi_core::types::Phase::Plan
+                    },
                     ..OrchestratorOptions::default()
                 },
                 None,
