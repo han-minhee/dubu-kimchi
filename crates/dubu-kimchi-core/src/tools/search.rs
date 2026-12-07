@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -35,7 +37,7 @@ pub fn fs_read(
     let file_sha256 = sha256_hex(&sanitized.clean);
     let total_lines = sanitized.clean.lines().count().max(1);
     let start = start_line.unwrap_or(1).max(1);
-    let end = end_line.unwrap_or(start + 199).min(total_lines);
+    let end = end_line.unwrap_or(start + 89).min(total_lines);
     let content_hashline = format_hashline_slice(&sanitized.clean, start, end);
 
     let rel_display = target
@@ -136,15 +138,39 @@ async fn run_ripgrep(
     max_matches: usize,
 ) -> Result<Vec<GrepMatch>> {
     let mut cmd = Command::new("rg");
-    cmd.arg("--json")
+    cmd.stdin(Stdio::null())
+        .kill_on_drop(true)
+        .arg("--json")
         .arg("--max-count")
         .arg("50")
-        .arg(pattern)
         .current_dir(worktree);
-    if let Some(g) = glob_filter {
-        cmd.arg("--glob").arg(g);
+
+    // If `glob_filter` names an existing relative file/dir (no wildcards), pass it directly
+    // as the target path; otherwise search `.` with explicit exclusions + `--glob` so `rg`
+    // never attempts to read from piped stdin.
+    let explicit_target = glob_filter.filter(|&g| {
+        !g.contains('*')
+            && !g.contains('?')
+            && ensure_within_worktree(worktree, Path::new(g)).is_ok()
+    });
+    if explicit_target.is_none() {
+        for excl in ["!.git/**", "!target/**", "!.dubu-kimchi/**", "!.bare/**"] {
+            cmd.arg("--glob").arg(excl);
+        }
+        if let Some(g) = glob_filter {
+            cmd.arg("--glob").arg(g);
+        }
     }
-    let output = cmd.output().await?;
+    cmd.arg("--").arg(pattern);
+    if let Some(target) = explicit_target {
+        cmd.arg(target);
+    } else {
+        cmd.arg(".");
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .context("rg timed out after 15s")??;
     if !output.status.success() && output.status.code() != Some(1) {
         anyhow::bail!("rg failed with status {}", output.status);
     }
@@ -161,9 +187,11 @@ async fn run_ripgrep(
             continue;
         }
         let data = &val["data"];
-        let path = data["path"]["text"]
-            .as_str()
-            .unwrap_or_default()
+        let raw_path = data["path"]["text"].as_str().unwrap_or_default();
+        let path = raw_path
+            .strip_prefix("./")
+            .or_else(|| raw_path.strip_prefix(".\\"))
+            .unwrap_or(raw_path)
             .replace('\\', "/");
         let line_number = data["line_number"].as_u64().unwrap_or(0) as usize;
         let line_text = data["lines"]["text"]
@@ -242,4 +270,31 @@ fn glob_to_regex(pattern: &str) -> Result<Regex> {
     }
     rx.push('$');
     Ok(Regex::new(&rx)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fs_grep_with_explicit_relative_file_glob_completes_quickly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn est_matrix_bytes() {}\n#[cfg(test)]\nmod tests {}\n",
+        )
+        .unwrap();
+
+        let hits = fs_grep(
+            dir.path(),
+            r"fn est_matrix_bytes|mod tests",
+            Some("src/lib.rs"),
+            20,
+        )
+        .await
+        .expect("fs_grep");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, "src/lib.rs");
+    }
 }

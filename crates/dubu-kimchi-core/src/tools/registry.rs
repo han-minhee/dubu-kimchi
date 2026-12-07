@@ -747,8 +747,18 @@ impl ToolExecutor {
         match fs_read(&self.worktree, path, start, end) {
             Ok(res) => {
                 let hint = Some(format!("{}:{}-{}", res.path, res.start_line, res.end_line));
-                let json_out = serde_json::to_string(&res).unwrap_or_default();
-                ok_res(self.bound_output(json_out), hint)
+                let mut out = format!(
+                    "path={} lines={}-{} total={} sha256={}\n",
+                    res.path, res.start_line, res.end_line, res.total_lines, res.file_sha256
+                );
+                if !res.sanitized_findings.is_empty() {
+                    out.push_str(&format!("warnings={}\n", res.sanitized_findings.join("; ")));
+                }
+                out.push_str(&res.content_hashline);
+                if !res.content_hashline.ends_with('\n') {
+                    out.push('\n');
+                }
+                ok_res(self.bound_output(out), hint)
             }
             Err(e) => err_res(format!("fs_read error: {e}"), Some(path.to_owned())),
         }
@@ -803,10 +813,24 @@ impl ToolExecutor {
             Ok(raw) => {
                 let clean = sanitize_untrusted_text(&raw).clean;
                 let syms = extract_outline(&target, &clean);
-                ok_res(
-                    self.bound_output(serde_json::to_string(&syms).unwrap_or_default()),
-                    Some(rel_path.to_owned()),
-                )
+                let json_out = serde_json::to_string(&syms).unwrap_or_default();
+                let outline_cap = self.max_output_chars.min(4000);
+                let bounded = if json_out.len() > outline_cap {
+                    let preview: String = syms
+                        .iter()
+                        .take(80)
+                        .map(|s| format!("{}:{} ({}-{})", s.kind, s.name, s.start_line, s.end_line))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!(
+                        "[outline compact: {} symbols total; lines follow]\n{}",
+                        syms.len(),
+                        preview
+                    )
+                } else {
+                    json_out
+                };
+                ok_res(bounded, Some(rel_path.to_owned()))
             }
             Err(e) => err_res(
                 format!("code_outline error: {e}"),
