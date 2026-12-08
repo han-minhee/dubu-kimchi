@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 
 #[derive(Debug, Clone)]
 pub enum MockReply {
+    Json(Value),
     Error(StatusCode, &'static str),
     Text {
         content: String,
@@ -282,6 +283,7 @@ async fn chat_completions_handler(
     };
 
     match reply {
+        MockReply::Json(body) => Json(body).into_response(),
         MockReply::Error(status, message) => {
             (status, Json(json!({"error": message}))).into_response()
         }

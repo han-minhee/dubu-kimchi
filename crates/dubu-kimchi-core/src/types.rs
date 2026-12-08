@@ -56,6 +56,9 @@ pub struct ChatMessage {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Parameters of the executed invocation, stored with its observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_arguments: Option<String>,
 }
 
 impl ChatMessage {
@@ -66,6 +69,7 @@ impl ChatMessage {
             content: content.into(),
             name: None,
             tool_call_id: None,
+            tool_arguments: None,
         }
     }
 
@@ -76,6 +80,7 @@ impl ChatMessage {
             content: content.into(),
             name: None,
             tool_call_id: None,
+            tool_arguments: None,
         }
     }
 
@@ -86,6 +91,7 @@ impl ChatMessage {
             content: content.into(),
             name: None,
             tool_call_id: None,
+            tool_arguments: None,
         }
     }
 
@@ -100,6 +106,7 @@ impl ChatMessage {
             content: content.into(),
             name: Some(name.into()),
             tool_call_id: Some(tool_call_id.into()),
+            tool_arguments: None,
         }
     }
 }

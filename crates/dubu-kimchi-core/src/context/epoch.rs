@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::prefix::FrozenPrefix;
 use crate::path_util::display_path_slash;
-use crate::types::{ChatMessage, Phase, PlanStep, render_steps_markdown};
+use crate::types::{ChatMessage, Phase, PlanStep, ToolInvocation, render_steps_markdown};
 
 #[derive(Debug, Clone)]
 pub struct RuntimeStateTail {
@@ -178,6 +178,18 @@ impl ContextManager {
         self.push_record(msg, true, Some(name), target_hint, is_error);
     }
 
+    pub(crate) fn append_tool_result(
+        &mut self,
+        call: &ToolInvocation,
+        target_hint: Option<String>,
+        content: String,
+        is_error: bool,
+    ) {
+        let mut msg = ChatMessage::tool(&call.id, &call.name, content);
+        msg.tool_arguments = Some(call.arguments.to_string());
+        self.push_record(msg, true, Some(call.name.clone()), target_hint, is_error);
+    }
+
     fn push_record(
         &mut self,
         message: ChatMessage,
@@ -225,6 +237,9 @@ impl ContextManager {
         let mut chars = self.prefix.system_prompt.len();
         for t in &self.turns {
             chars += t.message.content.len() + 32;
+            if let Some(arguments) = &t.message.tool_arguments {
+                chars += arguments.len() + 80;
+            }
         }
         chars.div_ceil(3)
     }

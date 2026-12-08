@@ -61,6 +61,13 @@ to give small local models a narrower frozen tool catalog. Workers also
 receive `enter_plan_mode`, `exit_plan_mode`, and `submit_results`.
 Omit `worker_tools` to use the default worker catalog.
 
+### OpenAI-compatible tool history
+
+With the `open_ai_compat` backend, Kimchi replays executed native and tagged
+calls in an assistant message followed by their matching tool results.
+Compaction keeps each replayed call with its result. Results saved by older
+versions without call arguments replay as labeled text.
+
 ### TUI Keybindings
 
 - `Tab`: Cycle focus (`Prompt` -> `Sessions` -> `Chat` -> `Auxiliary`)

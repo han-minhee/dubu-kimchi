@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::config::{Config, EndpointSpec, ThinkingEffort};
+use crate::config::{BackendKind, Config, EndpointSpec, ThinkingEffort};
 use crate::context::epoch::{CompactionReport, ContextManager, RuntimeStateTail};
 use crate::context::prefix::FrozenPrefix;
 use crate::llm::client::{ChatRequest, LlmClient, PreflightReport, StreamDelta};
@@ -668,7 +668,10 @@ impl Orchestrator {
                 &resp.raw_content,
             );
 
-            let assistant_msg = if resp.parsed.is_empty && resp.raw_content.trim().is_empty() {
+            let replay_tools = endpoint.backend == BackendKind::OpenAiCompat;
+            let assistant_msg = if replay_tools && !resp.parsed.tool_calls.is_empty() {
+                resp.parsed.content.clone()
+            } else if resp.parsed.is_empty && resp.raw_content.trim().is_empty() {
                 "[empty response]".to_owned()
             } else {
                 resp.raw_content.clone()
@@ -1056,13 +1059,22 @@ impl Orchestrator {
                     });
                 }
 
-                self.ctx.append_tool_observation(
-                    call.id.clone(),
-                    call.name.clone(),
-                    exec_res.target_hint,
-                    observation_text,
-                    is_err,
-                );
+                if replay_tools {
+                    self.ctx.append_tool_result(
+                        call,
+                        exec_res.target_hint,
+                        observation_text,
+                        is_err,
+                    );
+                } else {
+                    self.ctx.append_tool_observation(
+                        &call.id,
+                        &call.name,
+                        exec_res.target_hint,
+                        observation_text,
+                        is_err,
+                    );
+                }
 
                 if matches!(self.phase, Phase::Done | Phase::Failed) || phase_changed {
                     break;

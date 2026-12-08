@@ -56,6 +56,97 @@ async fn preflight_rejects_under_budget_context_window() {
 }
 
 #[tokio::test]
+async fn openai_compat_replays_executed_native_and_tagged_calls_with_results() {
+    let dir = tempdir().unwrap();
+    init_temp_git_repo(dir.path()).await;
+    let state = MockLlmState::new(32768);
+    let tagged_read =
+        r#"<tool_call>{"name":"fs_read","arguments":{"path":"AGENTS.md"}}</tool_call>"#;
+    state.push_reply(MockReply::Json(json!({
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": format!("Inspecting files.\n{tagged_read}"),
+                "tool_calls": [{
+                    "id": "call_provider_123",
+                    "type": "function",
+                    "function": {"name": "fs_read", "arguments": r#"{"path":"lib.rs"}"#},
+                }],
+            },
+        }],
+    })));
+    state.push_reply(MockReply::Json(json!({
+        "choices": [{"finish_reason": "stop", "message": {"content": tagged_read}}],
+    })));
+    state.push_reply(MockReply::Json(json!({
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {
+                "content": r#"<tool_call>{"name":"task_complete","arguments":{"summary":"Read files."}}</tool_call>"#,
+            },
+        }],
+    })));
+
+    let server = start_mock_server(Arc::clone(&state)).await;
+    let mut config = Config::default();
+    for endpoint in [&mut config.planner, &mut config.executor] {
+        endpoint.backend = BackendKind::OpenAiCompat;
+        endpoint.base_url.clone_from(&server.base_url);
+    }
+    let options = OrchestratorOptions {
+        start_phase: Phase::Exec,
+        stream: false,
+        ..OrchestratorOptions::default()
+    };
+    let approver = Arc::new(StaticTestApprover { allow_tier3: false });
+    let mut orch = Orchestrator::create(config, dir.path(), approver, options)
+        .await
+        .unwrap();
+    let outcome = orch.run_task("Read both files.", None).await.unwrap();
+    assert_eq!(outcome.final_phase, Phase::Done);
+    assert_eq!(outcome.stats.prefix_invariance_violations, 0);
+
+    let requests = state.chat_requests();
+    assert_eq!(requests.len(), 3);
+    let second = requests[1]["messages"].as_array().unwrap();
+    let first_batch_index = second
+        .iter()
+        .position(|message| message.get("tool_calls").is_some())
+        .unwrap();
+    let first_batch = &second[first_batch_index];
+    assert_eq!(first_batch["role"], "assistant");
+    assert_eq!(first_batch["content"], "Inspecting files.");
+    let calls = first_batch["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["id"], "call_provider_123");
+    for (offset, (call, path)) in calls.iter().zip(["lib.rs", "AGENTS.md"]).enumerate() {
+        assert_eq!(call["type"], "function");
+        assert_eq!(call["function"]["name"], "fs_read");
+        let arguments: serde_json::Value =
+            serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(arguments["path"], path);
+        let result = &second[first_batch_index + 1 + offset];
+        assert_eq!(result["role"], "tool");
+        assert_eq!(result["tool_call_id"], call["id"]);
+        assert!(result["content"].as_str().unwrap().contains(path));
+    }
+
+    let third = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(third[first_batch_index], *first_batch);
+    let second_batch_index = third
+        .iter()
+        .enumerate()
+        .skip(first_batch_index + 3)
+        .find(|(_, message)| message.get("tool_calls").is_some())
+        .map(|(index, _)| index)
+        .unwrap();
+    let repeated_id = &third[second_batch_index]["tool_calls"][0]["id"];
+    assert_ne!(repeated_id, &calls[1]["id"]);
+    assert_eq!(third[second_batch_index + 1]["tool_call_id"], *repeated_id);
+}
+
+#[tokio::test]
 async fn orchestrator_plan_exec_done_with_sse_and_prefix_invariance() {
     let dir = tempdir().expect("tempdir");
     init_temp_git_repo(dir.path()).await;

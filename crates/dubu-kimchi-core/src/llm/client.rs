@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -486,27 +487,103 @@ impl LlmClient {
     }
 }
 
+fn chat_message_json(message: &ChatMessage) -> Value {
+    let mut value = json!({"role": message.role, "content": message.content});
+    if let Some(name) = &message.name {
+        value["name"] = json!(name);
+    }
+    if let Some(id) = &message.tool_call_id {
+        value["tool_call_id"] = json!(id);
+    }
+    value
+}
+
+/// Replays only calls with an executed result. Compaction can remove either
+/// an entire observation or its text, and control tools can cut a turn short.
+fn openai_messages(history: &[ChatMessage]) -> Vec<Value> {
+    let mut messages = Vec::with_capacity(history.len());
+    let mut used_ids = HashSet::new();
+    let mut remaining = history.iter().enumerate().peekable();
+    while let Some((index, message)) = remaining.next() {
+        if message.role != "tool" {
+            messages.push(chat_message_json(message));
+            continue;
+        }
+
+        if message.tool_arguments.is_none() {
+            // Snapshots written before structured replay only stored the result.
+            let name = message.name.as_deref().unwrap_or("tool");
+            messages.push(json!({
+                "role": "user",
+                "content": format!("[Previous result from {name}]\n{}", message.content),
+            }));
+            continue;
+        }
+
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        let following_results = std::iter::from_fn(|| {
+            remaining
+                .next_if(|(_, message)| message.role == "tool" && message.tool_arguments.is_some())
+        });
+        for (index, result) in std::iter::once((index, message)).chain(following_results) {
+            let arguments = result
+                .tool_arguments
+                .as_ref()
+                .expect("executed tool arguments");
+            let original = result.tool_call_id.as_deref().filter(|id| !id.is_empty());
+            let id = match original {
+                Some(id) if used_ids.insert(id.to_owned()) => id.to_owned(),
+                _ => {
+                    let mut id = format!("call_kimchi_{index}");
+                    while !used_ids.insert(id.clone()) {
+                        id.push('_');
+                    }
+                    id
+                }
+            };
+            calls.push(json!({
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": result.name.as_deref().unwrap_or("tool"),
+                    "arguments": arguments,
+                },
+            }));
+            results.push(json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "content": result.content,
+            }));
+        }
+
+        if let Some(assistant) = messages.last_mut().filter(|m| m["role"] == "assistant") {
+            assistant["tool_calls"] = Value::Array(calls);
+        } else {
+            messages.push(json!({"role": "assistant", "content": null, "tool_calls": calls}));
+        }
+        messages.extend(results);
+    }
+    messages.retain(|message| {
+        message["role"] != "assistant"
+            || message.get("tool_calls").is_some()
+            || message["content"]
+                .as_str()
+                .is_some_and(|content| !content.is_empty())
+    });
+    messages
+}
+
 fn build_chat_payload(req: &ChatRequest<'_>, max_tokens: usize) -> Value {
     let effort = req
         .thinking_override
         .unwrap_or(req.endpoint.thinking_effort);
 
-    let messages: Vec<Value> = req
-        .messages
-        .iter()
-        .map(|m| {
-            let mut obj = Map::new();
-            obj.insert("role".to_owned(), Value::String(m.role.clone()));
-            obj.insert("content".to_owned(), Value::String(m.content.clone()));
-            if let Some(ref name) = m.name {
-                obj.insert("name".to_owned(), Value::String(name.clone()));
-            }
-            if let Some(ref id) = m.tool_call_id {
-                obj.insert("tool_call_id".to_owned(), Value::String(id.clone()));
-            }
-            Value::Object(obj)
-        })
-        .collect();
+    let messages = if req.endpoint.backend == BackendKind::OpenAiCompat {
+        openai_messages(req.messages)
+    } else {
+        req.messages.iter().map(chat_message_json).collect()
+    };
 
     let mut root = Map::new();
     root.insert(
