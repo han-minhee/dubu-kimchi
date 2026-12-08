@@ -126,7 +126,11 @@ pub fn parse_anchor(anchor: &str) -> Result<(usize, String), String> {
         .trim()
         .parse::<usize>()
         .map_err(|_| format!("invalid line number `{line_part}`"))?;
-    let hash = hash_part.trim().to_ascii_lowercase();
+    // An anchor may be copied directly from the line shown by fs_read.
+    let hash = hash_part
+        .split_once('|')
+        .map_or(hash_part, |(hash, _)| hash);
+    let hash = hash.trim().to_ascii_lowercase();
     if hash.len() != 4 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("hash `{hash}` must be 4 hex chars"));
     }

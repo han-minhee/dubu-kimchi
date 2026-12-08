@@ -10,6 +10,7 @@ use dubu_kimchi_core::config::{
 use dubu_kimchi_core::llm::client::LlmClient;
 use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions};
 use dubu_kimchi_core::orchestrator::swarm::{SwarmCoordinator, SwarmSpec};
+use dubu_kimchi_core::orchestrator::trace::TraceEntry;
 use dubu_kimchi_core::sandbox::policy::StaticTestApprover;
 use dubu_kimchi_core::tools::git::git_output;
 use dubu_kimchi_core::tools::hashline::line_hash4;
@@ -383,6 +384,124 @@ async fn swarm_runs_parallel_git_worktrees_and_validates_schema() {
         report.workers[0].stats.prefix_sha256,
         report.workers[1].stats.prefix_sha256
     );
+}
+
+#[tokio::test]
+async fn swarm_keeps_edited_worktrees_and_complete_results_after_provider_error() {
+    let dir = tempdir().expect("tempdir");
+    init_temp_git_repo(dir.path()).await;
+    std::fs::write(dir.path().join(".gitignore"), "/.dubu-kimchi/\n").unwrap();
+    git_output(dir.path(), &["add", ".gitignore"])
+        .await
+        .unwrap();
+    git_output(dir.path(), &["commit", "-m", "chore: ignore session files"])
+        .await
+        .unwrap();
+
+    let state = MockLlmState::new(32768);
+    let tool = |name, arguments| MockReply::Text {
+        content: format!(
+            "<tool_call>{}</tool_call>",
+            json!({"name": name, "arguments": arguments})
+        ),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 200,
+        cached_tokens: 0,
+        completion_tokens: 20,
+    };
+    state.push_reply(tool(
+        "fs_edit",
+        json!({"path":"done.txt","strategy":"full_rewrite","content":"Completed work"}),
+    ));
+    state.push_reply(tool("submit_results", json!({"results":{"passed":true}})));
+    state.push_reply(tool("fs_glob", json!({"pattern":"*"})));
+    state.push_reply(tool(
+        "fs_edit",
+        json!({"path":"partial.txt","strategy":"full_rewrite","content":"Keep this partial work"}),
+    ));
+    state.push_reply(MockReply::Error(
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        "Daily quota",
+    ));
+    state.push_reply(tool("submit_results", json!({"results":{"passed":true}})));
+
+    let server = start_mock_server(Arc::clone(&state)).await;
+    let mut cfg = Config::default();
+    cfg.planner.base_url = server.base_url.clone();
+    cfg.executor.base_url = server.base_url.clone();
+    cfg.swarm.max_concurrency = 1;
+    cfg.swarm.worker_tools = Some(vec!["fs_edit".to_owned()]);
+    let tasks = ["completed", "interrupted", "last"]
+        .into_iter()
+        .map(|id| SwarmTaskInput {
+            id: id.to_owned(),
+            prompt: "Run the synthetic worker task.".to_owned(),
+            output_schema: json!({
+                "type": "object",
+                "required": ["passed"],
+                "properties": {"passed": {"type": "boolean"}}
+            }),
+        })
+        .collect();
+
+    let approver = Arc::new(StaticTestApprover { allow_tier3: false });
+    let swarm = SwarmCoordinator::new(cfg, dir.path().to_path_buf(), approver);
+    let report = swarm.run_tasks(tasks, None).await.expect("partial report");
+    assert!(report.has_failures());
+    assert_eq!(report.workers.len(), 3);
+    let [completed, interrupted, last] = &report.workers[..] else {
+        panic!("expected three ordered results");
+    };
+    assert_eq!(completed.final_phase, Phase::Done);
+    assert_eq!(completed.submitted_results, Some(json!({"passed": true})));
+    assert_eq!(
+        std::fs::read_to_string(completed.worktree_path.join("done.txt")).unwrap(),
+        "Completed work"
+    );
+    assert!(completed.diff_stat.contains("done.txt"));
+
+    assert_eq!(interrupted.final_phase, Phase::Failed);
+    assert!(interrupted.summary.contains("429"));
+    assert!(interrupted.submitted_results.is_none());
+    assert_eq!(
+        std::fs::read_to_string(interrupted.worktree_path.join("partial.txt")).unwrap(),
+        "Keep this partial work"
+    );
+    let trace_path = interrupted
+        .worktree_path
+        .join(".dubu-kimchi")
+        .join("sessions")
+        .join(format!("swarm-{}-interrupted", report.swarm_id))
+        .join("trace.jsonl");
+    let trace: Vec<TraceEntry> = std::fs::read_to_string(trace_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(trace.iter().any(|event| {
+        event.event_type == "tool_result"
+            && event.detail["tool"] == "fs_glob"
+            && event.detail["is_error"] == true
+    }));
+    let end = trace.last().expect("failed worker completion");
+    assert_eq!(end.event_type, "session_end");
+    assert_eq!(end.phase, Phase::Failed);
+
+    assert_eq!(last.final_phase, Phase::Done);
+    assert!(
+        !last.worktree_path.exists(),
+        "clean worktree was not removed"
+    );
+    assert!(report.workers.iter().all(|worker| {
+        !worker.stats.prefix_sha256.is_empty() && worker.stats.prefix_sha256 == report.prefix_sha256
+    }));
+    let requests = state.chat_requests();
+    let prefix = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(prefix.contains(r#""name":"fs_edit""#));
+    assert!(prefix.contains(r#""name":"submit_results""#));
+    assert!(!prefix.contains("fs_glob"));
+    assert!(!prefix.contains("shell_exec"));
 }
 
 #[tokio::test]

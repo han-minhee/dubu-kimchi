@@ -1,0 +1,8 @@
+# Dubu Kimchi
+
+Dubu Kimchi is a Rust coding-agent harness for local and OpenAI-compatible models.
+
+- [Project guide](README.md)
+- [Swarm configuration and result handling](README.md#parallel-workers)
+- [Example configuration](dubu-kimchi.example.toml)
+- [Repository agent rules](AGENTS.md)

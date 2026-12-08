@@ -16,7 +16,7 @@ fn hashline_replace_insert_and_delete_preserve_code() {
     std::fs::write(&file, original).expect("write");
 
     let lines: Vec<&str> = original.lines().collect();
-    let a2 = format!("2:{}", line_hash4(lines[1]));
+    let a2 = format_hashline_slice(original, 2, 2);
     let a3 = format!("3:{}", line_hash4(lines[2]));
 
     let out = apply_hashline_patch(

@@ -392,6 +392,7 @@ async fn main() -> Result<()> {
             });
             let coord = SwarmCoordinator::new(config, repo_root, approver);
             let report = coord.run_spec(parsed, None).await?;
+            let failed = report.has_failures();
             match format {
                 CliFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
                 CliFormat::Text => {
@@ -407,8 +408,14 @@ async fn main() -> Result<()> {
                             w.branch,
                             w.summary
                         );
+                        if w.worktree_path.is_dir() {
+                            println!("    worktree={}", w.worktree_path.display());
+                        }
                     }
                 }
+            }
+            if failed {
+                std::process::exit(1);
             }
         }
         Some(Commands::Bench { suite, out }) => {

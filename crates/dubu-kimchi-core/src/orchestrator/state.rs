@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -218,8 +218,29 @@ impl Orchestrator {
         let obs_dir = session_dir.join("obs");
 
         let skills = SkillCatalog::discover(&worktree);
-        let specs = builtin_tool_specs();
-        let prefix = FrozenPrefix::build(&skills.index_entries(), &specs);
+        let mut specs = builtin_tool_specs();
+        let worker_tools = config
+            .swarm
+            .worker_tools
+            .as_ref()
+            .filter(|_| options.is_swarm_worker);
+        let prefix = if let Some(allowed) = worker_tools {
+            specs.retain(|tool| tool.name != "task_complete" && tool.name != "swarm_dispatch");
+            for name in allowed {
+                if !specs.iter().any(|tool| tool.name == *name) {
+                    bail!("Unknown or unavailable swarm worker tool: {name}");
+                }
+            }
+            specs.retain(|tool| {
+                matches!(
+                    tool.name.as_str(),
+                    "submit_results" | "enter_plan_mode" | "exit_plan_mode"
+                ) || allowed.contains(&tool.name)
+            });
+            FrozenPrefix::build_for_swarm(&skills.index_entries(), &specs)
+        } else {
+            FrozenPrefix::build(&skills.index_entries(), &specs)
+        };
         let prefix_sha = prefix.sha256.clone();
 
         let mut trace = TraceLogger::create(&session_dir, prefix_sha)?;
@@ -991,6 +1012,7 @@ impl Orchestrator {
                         );
                         match Box::pin(coord.run_tasks(tasks, event_tx.clone())).await {
                             Ok(report) => {
+                                is_err = report.has_failures();
                                 observation_text =
                                     serde_json::to_string_pretty(&report).unwrap_or_default();
                             }
@@ -1097,6 +1119,24 @@ impl Orchestrator {
             );
         }
 
+        Ok(self.finish_run(final_summary, swarm_submitted_results, event_tx.as_ref()))
+    }
+
+    pub(crate) fn fail_run(
+        &mut self,
+        summary: String,
+        event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
+    ) -> SessionOutcome {
+        self.phase = Phase::Failed;
+        self.finish_run(summary, None, event_tx)
+    }
+
+    fn finish_run(
+        &mut self,
+        final_summary: String,
+        swarm_submitted_results: Option<Value>,
+        event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
+    ) -> SessionOutcome {
         self.save_snapshot();
         self.trace.stats.egress_blocked = self.egress_proxy.blocked_count();
         self.trace.log(
@@ -1116,10 +1156,10 @@ impl Orchestrator {
             trace_path: self.trace.path().to_path_buf(),
             stats: self.trace.stats.clone(),
         };
-        if let Some(ref tx) = event_tx {
+        if let Some(tx) = event_tx {
             let _ = tx.send(UiEvent::Done(Box::new(outcome.clone())));
         }
-        Ok(outcome)
+        outcome
     }
 
     fn save_snapshot(&self) {

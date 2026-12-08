@@ -81,12 +81,14 @@ pub async fn remove_worktree(repo_root: &Path, worktree_path: &Path) -> Result<(
     Ok(())
 }
 
+pub(crate) async fn remove_clean_worktree(repo_root: &Path, worktree_path: &Path) -> Result<()> {
+    let path = worktree_path.to_string_lossy();
+    git_output(repo_root, &["worktree", "remove", "--", &path]).await?;
+    Ok(())
+}
+
 pub async fn worktree_diff_stat(worktree: &Path) -> Result<String> {
-    let diff_stat = git_output(worktree, &["diff", "--stat"])
-        .await
-        .unwrap_or_default();
-    let status = git_output(worktree, &["status", "--short"])
-        .await
-        .unwrap_or_default();
+    let diff_stat = git_output(worktree, &["diff", "--stat", "HEAD"]).await?;
+    let status = git_output(worktree, &["status", "--short"]).await?;
     Ok(format!("{diff_stat}\n{status}").trim().to_owned())
 }

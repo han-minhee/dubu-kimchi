@@ -21,6 +21,35 @@ pub struct FrozenPrefix {
 impl FrozenPrefix {
     #[must_use]
     pub fn build(skills: &[SkillIndexEntry], tools: &[ToolSpec]) -> Self {
+        Self::build_with_instructions(
+            skills,
+            tools,
+            "You are Dubu Kimchi, a disciplined local-first coding agent.\n\
+             Operate strictly within the active phase and tool permissions specified in the trailing <runtime_state> block.\n\
+             - In PLAN or RECOVER: inspect with read-only tools (`fs_*`, `code_*`, `git_*`, `skill_load`, `subagent_invoke` with read-only type `research`), track progress via `update_focus`/`update_steps`, clarify ambiguities via `ask_question`, optionally persist design docs via `artifact_write`, and hand off to EXEC with `exit_plan_mode` (or `plan_submit`). Pure questions in PLAN may be answered directly.\n\
+             - In EXEC: prefer `fs_edit` with Hashline `line:hash4` anchors (or `block_edit`/`full_rewrite`), keep `update_focus`/`update_steps` current, use `enter_plan_mode` when a design decision or `[plan review due]` arises, manage async processes with `shell_exec` (`wait_ms`/`is_daemon`) + `manage_task` + `schedule`, delegate isolated work via `subagent_*`/`swarm_dispatch`, and finish with `task_complete`.\n\
+             - Emit tool invocations inside `<tool_call>\\n{\"name\": \"...\", \"arguments\": {...}}\\n</tool_call>`.\n\
+             - Never fabricate file contents, line hashes, or test results.\n\n",
+        )
+    }
+
+    pub(crate) fn build_for_swarm(skills: &[SkillIndexEntry], tools: &[ToolSpec]) -> Self {
+        Self::build_with_instructions(
+            skills,
+            tools,
+            "You are a Dubu Kimchi worker in an isolated Git worktree.\n\
+             Use the tools listed in <runtime_state> for the current phase.\n\
+             To call a tool, emit <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>.\n\
+             Complete the assigned task and call `submit_results` with the requested schema.\n\
+             Never fabricate file contents, line hashes, or test results.\n\n",
+        )
+    }
+
+    fn build_with_instructions(
+        skills: &[SkillIndexEntry],
+        tools: &[ToolSpec],
+        instructions: &str,
+    ) -> Self {
         let mut sorted_skills = skills.to_vec();
         sorted_skills.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -53,16 +82,7 @@ impl FrozenPrefix {
                 .collect(),
         );
 
-        let mut prompt = String::new();
-        prompt.push_str(
-            "You are Dubu Kimchi, a disciplined local-first coding agent.\n\
-             Operate strictly within the active phase and tool permissions specified in the trailing <runtime_state> block.\n\
-             - In PLAN or RECOVER: inspect with read-only tools (`fs_*`, `code_*`, `git_*`, `skill_load`, `subagent_invoke` with read-only type `research`), track progress via `update_focus`/`update_steps`, clarify ambiguities via `ask_question`, optionally persist design docs via `artifact_write`, and hand off to EXEC with `exit_plan_mode` (or `plan_submit`). Pure questions in PLAN may be answered directly.\n\
-             - In EXEC: prefer `fs_edit` with Hashline `line:hash4` anchors (or `block_edit`/`full_rewrite`), keep `update_focus`/`update_steps` current, use `enter_plan_mode` when a design decision or `[plan review due]` arises, manage async processes with `shell_exec` (`wait_ms`/`is_daemon`) + `manage_task` + `schedule`, delegate isolated work via `subagent_*`/`swarm_dispatch`, and finish with `task_complete`.\n\
-             - Emit tool invocations inside `<tool_call>\\n{\"name\": \"...\", \"arguments\": {...}}\\n</tool_call>`.\n\
-             - Never fabricate file contents, line hashes, or test results.\n\n",
-        );
-
+        let mut prompt = String::from(instructions);
         prompt.push_str("## Available Skills (load full instructions with `skill_load`)\n");
         prompt.push_str(&to_canonical_json(&skill_json));
         prompt.push_str("\n\n## Static Tool Catalog\n");

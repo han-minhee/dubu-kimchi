@@ -36,6 +36,31 @@ cargo run -p dubu-kimchi-cli -- repl --config dubu-kimchi.toml
 cargo run -p dubu-kimchi-cli -- run "Add unit tests for parser" --format json
 ```
 
+### Parallel workers
+
+Use a TOML spec to assign independent tasks to separate Git worktrees.
+
+```toml
+[[tasks]]
+id = "notes"
+prompt = "Create release-notes.txt with a one-line summary and submit its path as file."
+output_schema = {type = "object", required = ["file"], properties = {file = {type = "string"}}}
+```
+
+```sh
+cargo run -p dubu-kimchi-cli -- swarm --spec swarm.toml --format json
+```
+
+Kimchi prints every worker outcome and exits with status 1 if any worker
+fails. Use each reported `worktree_path` to review or recover its edits.
+With `cleanup_worktrees = true`, Kimchi removes clean successful worktrees.
+Failed worktrees and worktrees with Git changes stay on disk.
+
+Set `[swarm] worker_tools = ["fs_read", "fs_edit"]` in your Kimchi config
+to give small local models a narrower frozen tool catalog. Workers also
+receive `enter_plan_mode`, `exit_plan_mode`, and `submit_results`.
+Omit `worker_tools` to use the default worker catalog.
+
 ### TUI Keybindings
 
 - `Tab`: Cycle focus (`Prompt` -> `Sessions` -> `Chat` -> `Auxiliary`)

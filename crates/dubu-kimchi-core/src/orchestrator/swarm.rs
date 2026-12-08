@@ -1,7 +1,8 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
@@ -12,7 +13,7 @@ use crate::config::{Config, ServingTopology, SleepModeConfig};
 use crate::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
 use crate::orchestrator::trace::TraceStats;
 use crate::sandbox::policy::SharedApprover;
-use crate::tools::git::{create_worktree, remove_worktree, worktree_diff_stat};
+use crate::tools::git::{create_worktree, remove_clean_worktree, worktree_diff_stat};
 use crate::tools::registry::SwarmTaskInput;
 use crate::types::Phase;
 
@@ -40,6 +41,15 @@ pub struct SwarmReport {
     pub swarm_id: String,
     pub prefix_sha256: String,
     pub workers: Vec<SwarmWorkerOutcome>,
+}
+
+impl SwarmReport {
+    #[must_use]
+    pub fn has_failures(&self) -> bool {
+        self.workers
+            .iter()
+            .any(|worker| worker.final_phase != Phase::Done)
+    }
 }
 
 pub struct SwarmCoordinator {
@@ -86,94 +96,148 @@ impl SwarmCoordinator {
         let concurrency = self.config.swarm.max_concurrency.max(1);
         let sem = Arc::new(Semaphore::new(concurrency));
         let mut join_set = JoinSet::new();
+        let mut pending = HashMap::new();
+        let mut identifiers = HashSet::new();
+        let mut jobs = Vec::with_capacity(tasks.len());
 
         for task in tasks {
-            let permit = Arc::clone(&sem).acquire_owned().await?;
-            let mut cfg = self.config.clone();
-            if let Some(ref swarm_ep) = cfg.swarm.endpoint {
-                cfg.executor = swarm_ep.clone();
-                cfg.planner = swarm_ep.clone();
-                cfg.topology = ServingTopology::SingleModelAdaptive;
-                cfg.sleep_mode = SleepModeConfig::None;
-            } else if concurrency > 1 && cfg.topology == ServingTopology::SleepSwappedDual {
-                // Prevent a recovering worker from putting a shared GPU to sleep while siblings run.
-                cfg.sleep_mode = SleepModeConfig::None;
+            let safe_id: String = task
+                .id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            if safe_id.is_empty() || !identifiers.insert(safe_id.clone()) {
+                bail!(
+                    "Swarm task ID must produce a unique, nonempty worktree name: {:?}",
+                    task.id
+                );
             }
+            jobs.push((task, safe_id));
+        }
+
+        let mut worker_config = self.config.clone();
+        if let Some(ref swarm_ep) = worker_config.swarm.endpoint {
+            worker_config.executor = swarm_ep.clone();
+            worker_config.planner = swarm_ep.clone();
+            worker_config.topology = ServingTopology::SingleModelAdaptive;
+            worker_config.sleep_mode = SleepModeConfig::None;
+        } else if concurrency > 1 && worker_config.topology == ServingTopology::SleepSwappedDual {
+            // A worker in recovery cannot put another worker's model to sleep.
+            worker_config.sleep_mode = SleepModeConfig::None;
+        }
+
+        for (task, safe_id) in jobs {
+            let permit = Arc::clone(&sem).acquire_owned().await?;
+            let cfg = worker_config.clone();
             let repo_root = self.repo_root.clone();
             let approver = Arc::clone(&self.approver);
             let tx = event_tx.clone();
-            let swarm_id_cl = swarm_id.clone();
-            let base_cl = base.clone();
-
-            join_set.spawn(async move {
-                let _permit = permit;
-                let safe_id: String = task
-                    .id
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-                    .collect();
-                let branch = format!("swarm/{swarm_id_cl}/{safe_id}");
-                let wt_path = repo_root
+            let base = base.clone();
+            let session_id = format!("swarm-{swarm_id}-{safe_id}");
+            let initial = SwarmWorkerOutcome {
+                task_id: task.id.clone(),
+                branch: format!("swarm/{swarm_id}/{safe_id}"),
+                worktree_path: repo_root
                     .join(".dubu-kimchi")
                     .join("worktrees")
-                    .join(&swarm_id_cl)
-                    .join(&safe_id);
+                    .join(&swarm_id)
+                    .join(&safe_id),
+                final_phase: Phase::Failed,
+                submitted_results: None,
+                diff_stat: String::new(),
+                summary: String::new(),
+                stats: TraceStats::default(),
+            };
+            let mut worker = initial.clone();
 
-                create_worktree(&repo_root, &wt_path, &branch, &base_cl).await?;
+            let handle = join_set.spawn(async move {
+                let _permit = permit;
+                let cleanup_worktrees = cfg.swarm.cleanup_worktrees;
+                let result = async {
+                    create_worktree(&repo_root, &worker.worktree_path, &worker.branch, &base)
+                        .await
+                        .context("Create swarm worktree")?;
+                    let worker_prompt = format!(
+                        "SWARM SUBTASK `{}` (isolated worktree).\n\nTask:\n{}\n\nYou MUST finish by calling `submit_results` with JSON matching this schema:\n{}",
+                        task.id,
+                        task.prompt,
+                        serde_json::to_string_pretty(&task.output_schema)?
+                    );
+                    let mut orch = Orchestrator::create(
+                        cfg,
+                        &worker.worktree_path,
+                        approver,
+                        OrchestratorOptions {
+                            stream: false,
+                            start_phase: Phase::Exec,
+                            is_swarm_worker: true,
+                            worker_output_schema: Some(task.output_schema),
+                            session_id: Some(session_id),
+                            ..OrchestratorOptions::default()
+                        },
+                    )
+                    .await
+                    .context("Initialize swarm worker")?;
 
-                let worker_prompt = format!(
-                    "SWARM SUBTASK `{}` (isolated worktree).\n\nTask:\n{}\n\nYou MUST finish by calling `submit_results` with JSON matching this schema:\n{}",
-                    task.id,
-                    task.prompt,
-                    serde_json::to_string_pretty(&task.output_schema).unwrap_or_default()
-                );
-
-                let mut orch = Orchestrator::create(
-                    cfg.clone(),
-                    &wt_path,
-                    approver,
-                    OrchestratorOptions {
-                        plan_only: false,
-                        stream: false,
-                        thinking_override: None,
-                        start_phase: Phase::Exec,
-                        is_swarm_worker: true,
-                        worker_output_schema: Some(task.output_schema.clone()),
-                        session_id: Some(format!("swarm-{swarm_id_cl}-{safe_id}")),
-                        ..OrchestratorOptions::default()
-                    },
-                )
-                .await?;
-
-                let outcome = Box::pin(orch.run_task(&worker_prompt, tx)).await?;
-                let diff_stat = worktree_diff_stat(&wt_path).await.unwrap_or_default();
-
-                if cfg.swarm.cleanup_worktrees {
-                    let _ = remove_worktree(&repo_root, &wt_path).await;
+                    let outcome = match Box::pin(orch.run_task(&worker_prompt, tx.clone())).await {
+                        Ok(outcome) => outcome,
+                        Err(err) => orch.fail_run(format!("{err:#}"), tx.as_ref()),
+                    };
+                    worker.final_phase = outcome.final_phase;
+                    worker.submitted_results = outcome.swarm_submitted_results;
+                    worker.summary = outcome.summary;
+                    worker.stats = outcome.stats;
+                    Ok::<_, anyhow::Error>(())
                 }
+                .await;
 
-                Ok::<SwarmWorkerOutcome, anyhow::Error>(SwarmWorkerOutcome {
-                    task_id: task.id,
-                    branch,
-                    worktree_path: wt_path,
-                    final_phase: outcome.final_phase,
-                    submitted_results: outcome.swarm_submitted_results,
-                    diff_stat,
-                    summary: outcome.summary,
-                    stats: outcome.stats,
-                })
+                if let Err(err) = result {
+                    worker.summary = format!("{err:#}");
+                } else {
+                    match worktree_diff_stat(&worker.worktree_path).await {
+                        Ok(stat) => {
+                            if cleanup_worktrees && worker.final_phase == Phase::Done && stat.is_empty() {
+                                let _ = remove_clean_worktree(&repo_root, &worker.worktree_path).await;
+                            }
+                            worker.diff_stat = stat;
+                        }
+                        Err(err) => worker.diff_stat = format!("Unable to inspect worktree: {err:#}"),
+                    }
+                }
+                worker
             });
+            pending.insert(handle.id(), initial);
         }
 
-        let mut workers = Vec::new();
-        while let Some(res) = join_set.join_next().await {
-            workers.push(res??);
+        let mut workers = Vec::with_capacity(pending.len());
+        while let Some(res) = join_set.join_next_with_id().await {
+            match res {
+                Ok((id, outcome)) => {
+                    pending.remove(&id);
+                    workers.push(outcome);
+                }
+                Err(err) => {
+                    let mut outcome = pending.remove(&err.id()).expect("worker is registered");
+                    outcome.summary = format!("Swarm worker stopped: {err}");
+                    if let Ok(stat) = worktree_diff_stat(&outcome.worktree_path).await {
+                        outcome.diff_stat = stat;
+                    }
+                    workers.push(outcome);
+                }
+            }
         }
         workers.sort_by(|a, b| a.task_id.cmp(&b.task_id));
 
         let prefix_sha256 = workers
-            .first()
-            .map(|w| w.stats.prefix_sha256.clone())
+            .iter()
+            .find(|worker| !worker.stats.prefix_sha256.is_empty())
+            .map(|worker| worker.stats.prefix_sha256.clone())
             .unwrap_or_default();
 
         Ok(SwarmReport {

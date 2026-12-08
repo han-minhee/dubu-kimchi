@@ -214,6 +214,7 @@ impl Default for EgressPolicy {
 pub struct SwarmConfig {
     pub max_concurrency: usize,
     pub cleanup_worktrees: bool,
+    pub worker_tools: Option<Vec<String>>,
     pub endpoint: Option<EndpointSpec>,
 }
 
@@ -222,6 +223,7 @@ impl Default for SwarmConfig {
         Self {
             max_concurrency: 4,
             cleanup_worktrees: true,
+            worker_tools: None,
             endpoint: None,
         }
     }

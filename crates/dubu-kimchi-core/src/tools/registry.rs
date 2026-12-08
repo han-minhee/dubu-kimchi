@@ -219,7 +219,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "fs_edit".to_owned(),
-            description: "Edit or create a file using Hashline `edits`, AdaEdit `block_edit`, or `full_rewrite`."
+            description: "Edit or create a file using Hashline `edits`, AdaEdit `block_edit`, or `full_rewrite`. For Hashline anchors, copy only `line:hash4` from `fs_read`."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -227,7 +227,41 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                 "properties": {
                     "path": {"type": "string"},
                     "strategy": {"type": "string", "enum": ["hashline", "block_edit", "full_rewrite"]},
-                    "edits": {"type": "array"},
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "oneOf": [
+                                {
+                                    "type": "object",
+                                    "required": ["op", "start_anchor", "end_anchor", "new_lines"],
+                                    "properties": {
+                                        "op": {"const": "replace_range"},
+                                        "start_anchor": {"type": "string"},
+                                        "end_anchor": {"type": "string"},
+                                        "new_lines": {"type": "array", "items": {"type": "string"}}
+                                    }
+                                },
+                                {
+                                    "type": "object",
+                                    "required": ["op", "anchor", "new_lines"],
+                                    "properties": {
+                                        "op": {"const": "insert_after"},
+                                        "anchor": {"type": "string"},
+                                        "new_lines": {"type": "array", "items": {"type": "string"}}
+                                    }
+                                },
+                                {
+                                    "type": "object",
+                                    "required": ["op", "start_anchor", "end_anchor"],
+                                    "properties": {
+                                        "op": {"const": "delete_range"},
+                                        "start_anchor": {"type": "string"},
+                                        "end_anchor": {"type": "string"}
+                                    }
+                                }
+                            ]
+                        }
+                    },
                     "symbol": {"type": "string"},
                     "expected_block_hash": {"type": "string"},
                     "new_block": {"type": "string"},

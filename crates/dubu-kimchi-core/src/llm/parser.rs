@@ -37,7 +37,7 @@ pub fn parse_assistant_turn(
     }
 
     let (clean_content, extracted_think, tool_blocks, unclosed_tool_tag) =
-        scan_think_and_tool_blocks(raw_content);
+        scan_think_and_tool_blocks(raw_content, finish_reason == Some("stop"));
     for t in extracted_think {
         if !t.trim().is_empty() {
             thinking_parts.push(t.trim().to_owned());
@@ -67,7 +67,7 @@ pub fn parse_assistant_turn(
 
     for (idx, block) in tool_blocks.into_iter().enumerate() {
         let trimmed = block.trim();
-        if trimmed.contains("<function=") {
+        if !trimmed.starts_with('{') && trimmed.contains("<function=") {
             let xml_calls = parse_xml_function_calls(trimmed, idx);
             if xml_calls.is_empty() {
                 truncated_tool_call = true;
@@ -164,7 +164,10 @@ fn has_repetitive_loop(text: &str) -> bool {
 
 /// Single-pass left-to-right scanner separating `<think>...</think>` blocks,
 /// `<tool_call>...</tool_call>` blocks, and standalone Qwen XML `<function=...>...</function>` blocks.
-fn scan_think_and_tool_blocks(input: &str) -> (String, Vec<String>, Vec<String>, bool) {
+fn scan_think_and_tool_blocks(
+    input: &str,
+    normal_stop: bool,
+) -> (String, Vec<String>, Vec<String>, bool) {
     const THINK_OPEN: &str = "<think>";
     const THINK_CLOSE: &str = "</think>";
     const TOOL_OPEN: &str = "<tool_call>";
@@ -222,7 +225,21 @@ fn scan_think_and_tool_blocks(input: &str) -> (String, Vec<String>, Vec<String>,
                 tool_blocks.push(input[inner_start..end].to_owned());
                 cursor = end + TOOL_CLOSE.len();
             } else {
-                unclosed_tool = true;
+                let tail = input[inner_start..].trim();
+                // Some backends consume the closing tag as their stop token.
+                if normal_stop
+                    && serde_json::from_str::<Value>(tail).is_ok_and(|value| {
+                        value
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| !name.is_empty())
+                            && value.get("arguments").is_some_and(Value::is_object)
+                    })
+                {
+                    tool_blocks.push(tail.to_owned());
+                } else {
+                    unclosed_tool = true;
+                }
                 break;
             }
         } else {
@@ -374,6 +391,26 @@ mod tests {
         assert_eq!(parsed_it.thinking.as_deref(), Some("pondering steps"));
         assert_eq!(parsed_it.tool_calls.len(), 1);
         assert_eq!(parsed_it.tool_calls[0].name, "fs_read");
+    }
+
+    #[test]
+    fn accepts_complete_final_json_when_the_backend_stops_at_the_closing_tag() {
+        let raw = r#"<tool_call>{"name":"fs_read","arguments":{"path":"marker.txt"}}</tool_call>
+<tool_call>{"name":"submit_results","arguments":{"results":{"file":"marker.txt"}}}"#;
+
+        let stopped = parse_assistant_turn(raw, None, &[], Some("stop"));
+        assert_eq!(stopped.tool_calls.len(), 2);
+        assert_eq!(stopped.tool_calls[1].name, "submit_results");
+        assert!(!stopped.truncated_tool_call);
+
+        let cut_off = parse_assistant_turn(raw, None, &[], Some("length"));
+        assert_eq!(cut_off.tool_calls.len(), 1);
+        assert!(cut_off.truncated_tool_call);
+
+        let invalid = r#"<tool_call>{"name":"submit_results","arguments":{"results":"#;
+        let stopped_early = parse_assistant_turn(invalid, None, &[], Some("stop"));
+        assert!(stopped_early.tool_calls.is_empty());
+        assert!(stopped_early.truncated_tool_call);
     }
 
     #[test]

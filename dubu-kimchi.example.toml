@@ -54,7 +54,10 @@ allowlist_hosts = []
 
 [swarm]
 max_concurrency = 4
+# Keep failed worktrees and worktrees with changes.
 cleanup_worktrees = true
+# Optional compact worker catalog. Kimchi includes review, recovery and result tools.
+# worker_tools = ["fs_read", "fs_edit"]
 
 # Optional dedicated endpoint for parallel `/swarm` workers (isolated from planner/executor):
 # [swarm.endpoint]
