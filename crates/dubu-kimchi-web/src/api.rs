@@ -18,7 +18,8 @@ use tokio::sync::broadcast;
 
 use crate::hub::DaemonState;
 use crate::protocol::{
-    LoginReq, PromptReq, RemoteEvent, SessionsListResp, SettingsReq, StartSessionReq, SwarmReq,
+    CompactSessionReq, CompactSessionResp, LoginReq, PromptReq, RemoteEvent, SessionsListResp,
+    SettingsReq, StartSessionReq, SwarmReq,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -41,6 +42,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/sessions/{id}", get(session_detail_handler))
         .route("/api/sessions/{id}/prompt", post(prompt_handler))
+        .route("/api/sessions/{id}/compact", post(compact_session_handler))
         .route("/api/sessions/{id}/artifacts", get(list_artifacts_handler))
         .route(
             "/api/sessions/{id}/artifacts/{name}",
@@ -240,6 +242,32 @@ async fn prompt_handler(
         Ok(session_id) => (
             StatusCode::ACCEPTED,
             Json(json!({"session_id": session_id})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn compact_session_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CompactSessionReq>,
+) -> Response {
+    if let Err(e) = check_auth(&state, &headers, None) {
+        return e;
+    }
+    match state.compact_session(&id, req).await {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(CompactSessionResp {
+                session_id: id,
+                report,
+            }),
         )
             .into_response(),
         Err(e) => (

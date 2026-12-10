@@ -128,6 +128,35 @@ fn default_sleep_level() -> u8 {
     1
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionMode {
+    #[default]
+    Hybrid,
+    Deterministic,
+    Semantic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DubuKvCompactionConfig {
+    pub mode: String,
+    pub sink_tokens: usize,
+    pub recent_tokens: usize,
+    pub target_tokens: usize,
+}
+
+impl Default for DubuKvCompactionConfig {
+    fn default() -> Self {
+        Self {
+            mode: "off".to_owned(),
+            sink_tokens: 64,
+            recent_tokens: 256,
+            target_tokens: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContextBudget {
@@ -138,6 +167,13 @@ pub struct ContextBudget {
     pub min_observation_window_m: usize,
     pub max_tool_output_chars: usize,
     pub strip_old_thinking_on_compact: bool,
+    pub compaction_mode: CompactionMode,
+    pub compaction_target_tokens: usize,
+    pub semantic_compaction_threshold: usize,
+    pub max_summary_tokens: usize,
+    pub use_server_compaction: bool,
+    pub max_overflow_retries: usize,
+    pub dubu_kv_compaction: DubuKvCompactionConfig,
     pub max_turns: usize,
     pub turn_timeout_secs: u64,
     pub session_timeout_secs: u64,
@@ -153,9 +189,38 @@ impl Default for ContextBudget {
             min_observation_window_m: 2,
             max_tool_output_chars: 8_000,
             strip_old_thinking_on_compact: true,
+            compaction_mode: CompactionMode::Hybrid,
+            compaction_target_tokens: 0,
+            semantic_compaction_threshold: 0,
+            max_summary_tokens: 1_024,
+            use_server_compaction: true,
+            max_overflow_retries: 2,
+            dubu_kv_compaction: DubuKvCompactionConfig::default(),
             max_turns: 48,
             turn_timeout_secs: 120,
             session_timeout_secs: 1800,
+        }
+    }
+}
+
+impl ContextBudget {
+    #[must_use]
+    pub fn effective_compaction_target(&self) -> usize {
+        if self.compaction_target_tokens > 0 {
+            self.compaction_target_tokens
+        } else {
+            ((self.epoch_compaction_threshold * 3) / 5).max(1)
+        }
+    }
+
+    #[must_use]
+    pub fn effective_semantic_threshold(&self) -> usize {
+        if self.semantic_compaction_threshold > 0 {
+            self.semantic_compaction_threshold
+        } else {
+            self.target_context_tokens
+                .saturating_sub(self.min_output_headroom)
+                .max(self.epoch_compaction_threshold)
         }
     }
 }

@@ -16,7 +16,7 @@ use dubu_kimchi_core::types::QuestionAnswer;
 use dubu_kimchi_web::api::build_router;
 use dubu_kimchi_web::client::RemoteClient;
 use dubu_kimchi_web::hub::DaemonState;
-use dubu_kimchi_web::protocol::{RemoteEvent, StartSessionReq};
+use dubu_kimchi_web::protocol::{CompactSessionReq, RemoteEvent, StartSessionReq};
 use futures_util::stream;
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
@@ -165,6 +165,8 @@ async fn web_ui_auth_cookies_and_remote_interactive_session() {
     let html = String::from_utf8_lossy(&html_bytes);
     assert!(html.contains("<meta name=\"color-scheme\" content=\"light dark\">"));
     assert!(html.contains("<dialog"));
+    assert!(html.contains("btn-compact"));
+    assert!(html.contains("/compact"));
     assert!(!html.contains("innerHTML"));
 
     // 2. Verify unauthenticated /api/status fails 401, and POST /api/auth/login sets HttpOnly cookie
@@ -279,4 +281,29 @@ async fn web_ui_auth_cookies_and_remote_interactive_session() {
         .await
         .expect("read artifact");
     assert!(summary_md.contains("Approved."));
+
+    let compact_resp = client
+        .compact_session(
+            &sid,
+            &CompactSessionReq {
+                instructions: Some("keep summary".to_owned()),
+                deterministic: true,
+            },
+        )
+        .await
+        .expect("compact session");
+    assert_eq!(compact_resp.session_id, sid);
+    let rep = compact_resp.report.expect("compaction report");
+    assert!(rep.manual);
+    assert_eq!(rep.strategy, "deterministic_fold");
+    assert_eq!(rep.focus_note.as_deref(), Some("keep summary"));
+
+    let detail = client.get_session(&sid).await.expect("session detail");
+    assert!(
+        detail
+            .snapshot
+            .turns
+            .iter()
+            .any(|t| t.is_compaction_checkpoint && t.message.content.contains("keep summary"))
+    );
 }

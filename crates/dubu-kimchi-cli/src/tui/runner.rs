@@ -12,7 +12,7 @@ use crossterm::terminal::{
 use dubu_kimchi_core::config::{Config, PermissionMode, ThinkingEffort};
 use dubu_kimchi_web::client::RemoteClient;
 use dubu_kimchi_web::hub::DaemonState;
-use dubu_kimchi_web::protocol::{RemoteEvent, SettingsReq, StartSessionReq};
+use dubu_kimchi_web::protocol::{CompactSessionReq, RemoteEvent, SettingsReq, StartSessionReq};
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -162,6 +162,43 @@ pub async fn run_tui(
                             if let Ok(sid) = res {
                                 app.active_session_id = Some(sid);
                                 refresh_sessions(&driver, &mut app).await;
+                            }
+                        }
+                        TuiAction::CompactSession {
+                            session_id,
+                            instructions,
+                            deterministic,
+                        } => {
+                            let req = CompactSessionReq {
+                                instructions,
+                                deterministic,
+                            };
+                            let compact_res = match &driver {
+                                BackendDriver::Local(d) => d.compact_session(&session_id, req).await,
+                                BackendDriver::Remote(c) => {
+                                    c.compact_session(&session_id, &req).await.map(|r| r.report)
+                                }
+                            };
+                            match compact_res {
+                                Ok(Some(_)) => {
+                                    if let Ok(detail) = load_session_detail(&driver, &session_id).await {
+                                        app.apply_session_detail(detail);
+                                    }
+                                }
+                                Ok(None) => {
+                                    app.chat.push(crate::tui::app::ChatItem {
+                                        kind: crate::tui::app::ChatItemKind::System,
+                                        header: "Compact".to_owned(),
+                                        body: "Context already compact (no foldable history).".to_owned(),
+                                    });
+                                }
+                                Err(err) => {
+                                    app.chat.push(crate::tui::app::ChatItem {
+                                        kind: crate::tui::app::ChatItemKind::System,
+                                        header: "Compact Error".to_owned(),
+                                        body: err.to_string(),
+                                    });
+                                }
                             }
                         }
                         TuiAction::ResolveInteraction { prompt_id, response } => {

@@ -507,6 +507,7 @@
             <label style="display:flex;align-items:center;gap:5px;font-size:12.5px;">
               <input type="checkbox" id="chk-plan-only"> Plan only
             </label>
+            <button type="button" id="btn-compact">Compact</button>
             <button type="button" id="btn-open-swarm">/swarm</button>
           </div>
           <button type="submit" class="primary">Send</button>
@@ -967,12 +968,39 @@
       }
     });
 
+    async function triggerCompaction(instructions, deterministic) {
+      if (!state.sessionId) {
+        appendCard('system', 'No active session to compact yet.');
+        return;
+      }
+      const res = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/compact`, {
+        method: 'POST',
+        body: JSON.stringify({ instructions: instructions || null, deterministic: !!deterministic }),
+      });
+      if (!res.report) {
+        appendCard('system', 'Context already compact (no foldable history).');
+      } else {
+        await loadSession(state.sessionId);
+      }
+    }
+
+    el('btn-compact').addEventListener('click', () => {
+      triggerCompaction(null, false).catch((err) => appendCard('system', `Compaction failed: ${err.message}`));
+    });
+
     el('composer-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const input = el('prompt-input');
       const prompt = input.value.trim();
       if (!prompt) return;
       input.value = '';
+      if (prompt === '/compact' || prompt.startsWith('/compact ')) {
+        const rest = prompt.slice('/compact'.length).trim();
+        const det = rest === '--deterministic' || rest.startsWith('--deterministic ') || rest === '--fast' || rest.startsWith('--fast ');
+        const note = rest.replace(/^--(deterministic|fast)\s*/, '').trim() || null;
+        await triggerCompaction(note, det);
+        return;
+      }
       appendCard('user', prompt);
       if (state.sessionId) {
         await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/prompt`, {
@@ -1146,6 +1174,9 @@
           appendCard('system', `[${p.sender}] ${p.title}`);
         } else if (p.kind === 'plan_review_due') {
           appendCard('system', `Plan review due after ${p.invocations} execution tool calls.`);
+        } else if (p.kind === 'compaction') {
+          const r = p.data || {};
+          appendCard('system', `Context compacted (epoch ${r.epoch}, ${r.strategy}): ${r.estimated_tokens_before} -> ${r.estimated_tokens_after} tokens (masked=${r.masked_turns || 0}, folded=${r.folded_turns || 0})`);
         } else if (p.kind === 'done') {
           const out = p.outcome;
           state.stats = out.stats;

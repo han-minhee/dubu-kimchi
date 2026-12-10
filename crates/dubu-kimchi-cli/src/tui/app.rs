@@ -100,6 +100,11 @@ pub enum TuiAction {
         prompt: String,
         plan_only: bool,
     },
+    CompactSession {
+        session_id: String,
+        instructions: Option<String>,
+        deterministic: bool,
+    },
     ResolveInteraction {
         prompt_id: String,
         response: InteractionResponse,
@@ -372,6 +377,23 @@ impl TuiApp {
                             ),
                         });
                     }
+                    "compaction" => {
+                        self.stats.compactions += 1;
+                        let data = &payload["data"];
+                        let epoch = data["epoch"].as_u64().unwrap_or(0);
+                        let strategy = data["strategy"].as_str().unwrap_or("epoch_masking");
+                        let before = data["estimated_tokens_before"].as_u64().unwrap_or(0);
+                        let after = data["estimated_tokens_after"].as_u64().unwrap_or(0);
+                        let masked = data["masked_turns"].as_u64().unwrap_or(0);
+                        let folded = data["folded_turns"].as_u64().unwrap_or(0);
+                        self.chat.push(ChatItem {
+                            kind: ChatItemKind::System,
+                            header: format!("Context Compacted (epoch {epoch}, {strategy})"),
+                            body: format!(
+                                "tokens: {before} -> {after} | masked={masked} folded={folded}"
+                            ),
+                        });
+                    }
                     "done" => {
                         if let Some(out) = payload.get("outcome") {
                             if let Ok(st) =
@@ -623,6 +645,33 @@ impl TuiApp {
                         return None;
                     }
                     self.composer.clear();
+                    if prompt == "/compact" || prompt.starts_with("/compact ") {
+                        let Some(ref sid) = self.active_session_id else {
+                            self.chat.push(ChatItem {
+                                kind: ChatItemKind::System,
+                                header: "Compact".to_owned(),
+                                body: "No active session to compact yet.".to_owned(),
+                            });
+                            self.auto_scroll = true;
+                            return None;
+                        };
+                        let rest = prompt.strip_prefix("/compact").unwrap_or("").trim();
+                        let mut deterministic = false;
+                        let mut note_parts = Vec::new();
+                        for tok in rest.split_whitespace() {
+                            if tok == "--deterministic" || tok == "--fast" {
+                                deterministic = true;
+                            } else {
+                                note_parts.push(tok);
+                            }
+                        }
+                        let note = note_parts.join(" ");
+                        return Some(TuiAction::CompactSession {
+                            session_id: sid.clone(),
+                            instructions: (!note.is_empty()).then_some(note),
+                            deterministic,
+                        });
+                    }
                     self.chat.push(ChatItem {
                         kind: ChatItemKind::User,
                         header: "User".to_owned(),
@@ -792,5 +841,43 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn tui_slash_compact_and_compaction_event_render_cleanly() {
+        let mut app = TuiApp::new("LOCAL");
+        app.active_session_id = Some("sess-cmp".to_owned());
+        app.composer = "/compact --deterministic focus tests".to_owned();
+        let act = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            act,
+            Some(TuiAction::CompactSession {
+                session_id,
+                instructions: Some(inst),
+                deterministic: true,
+            }) if session_id == "sess-cmp" && inst == "focus tests"
+        ));
+
+        app.apply_remote_event(RemoteEvent::Ui {
+            session_id: "sess-cmp".to_owned(),
+            payload: json!({
+                "kind": "compaction",
+                "data": {
+                    "epoch": 2,
+                    "strategy": "llm_checkpoint",
+                    "estimated_tokens_before": 9000,
+                    "estimated_tokens_after": 1800,
+                    "masked_turns": 3,
+                    "folded_turns": 6
+                }
+            }),
+        });
+        assert_eq!(app.stats.compactions, 1);
+        let backend = TestBackend::new(120, 30);
+        let mut term = Terminal::new(backend).expect("term");
+        term.draw(|f| draw(f, &app)).expect("draw");
+        let buf_text = format!("{:?}", term.backend().buffer());
+        assert!(buf_text.contains("Context Compacted"));
+        assert!(buf_text.contains("9000 -> 1800"));
     }
 }

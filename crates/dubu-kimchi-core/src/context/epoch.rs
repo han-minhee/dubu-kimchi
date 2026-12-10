@@ -88,6 +88,8 @@ pub struct TurnRecord {
     pub masked: bool,
     #[serde(default)]
     pub is_state_tail: bool,
+    #[serde(default)]
+    pub is_compaction_checkpoint: bool,
     pub spilled_path: Option<PathBuf>,
 }
 
@@ -104,6 +106,29 @@ pub struct CompactionReport {
     pub preserved_trailing_window: usize,
     pub estimated_tokens_before: usize,
     pub estimated_tokens_after: usize,
+    #[serde(default = "default_strategy")]
+    pub strategy: String,
+    #[serde(default)]
+    pub folded_turns: usize,
+    #[serde(default)]
+    pub checkpoint_chars: usize,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub focus_note: Option<String>,
+}
+
+fn default_strategy() -> String {
+    "epoch_masking".to_owned()
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckpointCandidate {
+    pub split_idx: usize,
+    pub folded_turns: usize,
+    pub prior_checkpoint: Option<String>,
+    pub formatted_transcript: String,
+    pub foldable_messages: Vec<ChatMessage>,
 }
 
 /// Manages KV-cache-first append-only conversation turns and progressive Epoch Compaction.
@@ -118,6 +143,7 @@ pub struct ContextManager {
     pub strip_old_thinking_on_compact: bool,
     pub compaction_threshold: usize,
     pub last_reported_prompt_tokens: usize,
+    chars_per_token_x100: usize,
     obs_dir: PathBuf,
     last_tail_rendered: Option<String>,
     pinned_rules_emitted_in_epoch: bool,
@@ -140,6 +166,7 @@ impl ContextManager {
             strip_old_thinking_on_compact: true,
             compaction_threshold,
             last_reported_prompt_tokens: 0,
+            chars_per_token_x100: 300,
             obs_dir,
             last_tail_rendered: None,
             pinned_rules_emitted_in_epoch: false,
@@ -227,13 +254,12 @@ impl ContextManager {
             is_error,
             masked: false,
             is_state_tail,
+            is_compaction_checkpoint: false,
             spilled_path: None,
         });
     }
 
-    /// Rough conservative token estimate (~3 chars/token + overhead) purely from current turns.
-    #[must_use]
-    pub fn char_estimated_tokens(&self) -> usize {
+    fn raw_char_count(&self) -> usize {
         let mut chars = self.prefix.system_prompt.len();
         for t in &self.turns {
             chars += t.message.content.len() + 32;
@@ -241,10 +267,19 @@ impl ContextManager {
                 chars += arguments.len() + 80;
             }
         }
-        chars.div_ceil(3)
+        chars
     }
 
-    /// Rough conservative token estimate (~3.5 chars/token + overhead) used between API usage reports.
+    /// Rough conservative token estimate (~3 chars/token initially, EMA-calibrated from usage).
+    #[must_use]
+    pub fn char_estimated_tokens(&self) -> usize {
+        let chars = self.raw_char_count();
+        chars
+            .saturating_mul(100)
+            .div_ceil(self.chars_per_token_x100.max(100))
+    }
+
+    /// Conservative token estimate taking the max of char estimate and reported server usage.
     #[must_use]
     pub fn estimated_tokens(&self) -> usize {
         self.char_estimated_tokens()
@@ -254,6 +289,11 @@ impl ContextManager {
     pub fn record_reported_prompt_tokens(&mut self, prompt_tokens: usize) {
         if prompt_tokens > 0 {
             self.last_reported_prompt_tokens = prompt_tokens;
+            let raw_chars = self.raw_char_count();
+            if raw_chars >= 60 {
+                let observed_x100 = (raw_chars.saturating_mul(100) / prompt_tokens).clamp(270, 450);
+                self.chars_per_token_x100 = (self.chars_per_token_x100 * 3 + observed_x100) / 4;
+            }
         }
     }
 
@@ -281,9 +321,9 @@ impl ContextManager {
         Some(self.compact_now(tail))
     }
 
-    fn has_reclaimable_turns(&self) -> bool {
+    pub(crate) fn has_reclaimable_turns(&self) -> bool {
         let min_win = self.min_observation_window_m.min(self.observation_window_m);
-        let cutoff = self.turns.len().saturating_sub(min_win);
+        let cutoff = safe_compaction_split_index(&self.turns, min_win);
 
         // A lone `<runtime_state>` tail cannot shrink context because compact_now appends
         // a refreshed tail (with pinned rules), which would grow tokens while busting KV cache.
@@ -313,15 +353,19 @@ impl ContextManager {
             return true;
         }
 
-        // Check for duplicate or covered non-error fs_read observations.
+        // Check for duplicate or covered non-error read-only observations.
         self.turns.iter().any(|t| {
             t.is_tool_observation
                 && !t.masked
                 && !t.is_error
-                && t.tool_name.as_deref() == Some("fs_read")
                 && t.message.content.len() > 80
-                && superseding_fs_read_turn(&self.turns, t).is_some()
+                && superseding_read_only_turn(&self.turns, t).is_some()
         })
+    }
+
+    #[must_use]
+    pub fn has_reclaimable_for_manual(&self) -> bool {
+        self.has_reclaimable_turns() || self.turns.iter().filter(|t| !t.is_state_tail).count() >= 2
     }
 
     /// Perform multi-stage Epoch Compaction:
@@ -340,28 +384,24 @@ impl ContextManager {
 
         let _ = std::fs::create_dir_all(&self.obs_dir);
 
-        // Pass A: Deduplicate older fs_read observations with identical or subsumed line ranges.
+        // Pass A: Deduplicate older read-only observations with identical or subsumed targets.
         let superseding: Vec<Option<usize>> = self
             .turns
             .iter()
             .map(|t| {
-                if t.is_tool_observation
-                    && !t.masked
-                    && !t.is_error
-                    && t.tool_name.as_deref() == Some("fs_read")
-                {
-                    superseding_fs_read_turn(&self.turns, t)
+                if t.is_tool_observation && !t.masked && !t.is_error {
+                    superseding_read_only_turn(&self.turns, t)
                 } else {
                     None
                 }
             })
             .collect();
         for (turn, sup_idx) in self.turns.iter_mut().zip(superseding) {
-            if let Some(latest_idx) = sup_idx
-                && let Some(ref target) = turn.target_hint
-            {
+            if let Some(latest_idx) = sup_idx {
+                let tool = turn.tool_name.as_deref().unwrap_or("tool");
+                let target = turn.target_hint.as_deref().unwrap_or("-");
                 let placeholder = format!(
-                    "[superseded obs turn={} tool=fs_read target={target}; newer read at turn={latest_idx}]",
+                    "[superseded obs turn={} tool={tool} target={target}; newer read at turn={latest_idx}]",
                     turn.index
                 );
                 if turn.message.content.len() > placeholder.len() {
@@ -379,7 +419,7 @@ impl ContextManager {
         let refreshed_tail_tokens = (refreshed_tail.len() + 32).div_ceil(3);
 
         loop {
-            let cutoff = self.turns.len().saturating_sub(window);
+            let cutoff = safe_compaction_split_index(&self.turns, window);
             let mut remove_flags = vec![false; self.turns.len()];
 
             for (pos, turn) in self.turns.iter_mut().take(cutoff).enumerate() {
@@ -467,15 +507,215 @@ impl ContextManager {
         }
 
         let after = self.estimated_tokens();
+        let preserved_trailing = self
+            .turns
+            .iter()
+            .filter(|t| !t.is_state_tail)
+            .count()
+            .min(window);
         CompactionReport {
             epoch: self.epoch,
             masked_turns,
             stripped_thinking_turns,
             collapsed_state_tails,
             deduped_observations,
-            preserved_trailing_window: window,
+            preserved_trailing_window: preserved_trailing,
             estimated_tokens_before: before,
             estimated_tokens_after: after,
+            strategy: "epoch_masking".to_owned(),
+            folded_turns: 0,
+            checkpoint_chars: 0,
+            manual: false,
+            focus_note: None,
+        }
+    }
+
+    #[must_use]
+    pub fn prepare_checkpoint_input(
+        &self,
+        keep_recent: usize,
+        max_input_chars: usize,
+    ) -> Option<CheckpointCandidate> {
+        let split_idx = safe_compaction_split_index(&self.turns, keep_recent);
+        let foldable_turns = self.turns[..split_idx]
+            .iter()
+            .filter(|t| !t.is_state_tail)
+            .count();
+        if foldable_turns < 2 {
+            return None;
+        }
+
+        let prior_checkpoint = self.turns[..split_idx]
+            .iter()
+            .rev()
+            .find(|t| t.is_compaction_checkpoint)
+            .map(|t| t.message.content.clone());
+
+        let mut foldable_messages = Vec::with_capacity(foldable_turns);
+        let mut transcript = String::new();
+        for turn in &self.turns[..split_idx] {
+            if turn.is_state_tail {
+                continue;
+            }
+            foldable_messages.push(turn.message.clone());
+            let mut body = turn.message.content.clone();
+            if turn.message.role == "assistant"
+                && let Some(stripped) = strip_think_blocks(&body)
+            {
+                body = stripped;
+            }
+            if turn.is_tool_observation && body.len() > 600 {
+                let preview: String = body.chars().take(500).collect();
+                body = format!("{preview}... [truncated {} chars]", body.len());
+            }
+            let line = format!(
+                "[turn {} role={}{}]\n{}\n\n",
+                turn.index,
+                turn.message.role,
+                turn.tool_name
+                    .as_deref()
+                    .map(|n| format!(" tool={n}"))
+                    .unwrap_or_default(),
+                body
+            );
+            if transcript.len() + line.len() <= max_input_chars {
+                transcript.push_str(&line);
+            } else {
+                let rem = max_input_chars.saturating_sub(transcript.len());
+                if rem > 48 {
+                    let clip: String = line.chars().take(rem - 24).collect();
+                    transcript.push_str(&clip);
+                    transcript.push_str("\n...[clipped]\n");
+                }
+                break;
+            }
+        }
+
+        Some(CheckpointCandidate {
+            split_idx,
+            folded_turns: foldable_turns,
+            prior_checkpoint,
+            formatted_transcript: transcript,
+            foldable_messages,
+        })
+    }
+
+    pub fn compact_deterministic_fold(
+        &mut self,
+        tail: &RuntimeStateTail,
+        keep_recent: usize,
+        manual: bool,
+        focus_note: Option<&str>,
+    ) -> Option<CompactionReport> {
+        let split_idx = safe_compaction_split_index(&self.turns, keep_recent);
+        let foldable_count = self.turns[..split_idx]
+            .iter()
+            .filter(|t| !t.is_state_tail)
+            .count();
+        if foldable_count < 2 {
+            return None;
+        }
+
+        let summary = build_deterministic_checkpoint_body(&self.turns[..split_idx], focus_note);
+        Some(self.apply_checkpoint_summary(
+            split_idx,
+            &summary,
+            "deterministic_fold",
+            tail,
+            manual,
+            focus_note,
+        ))
+    }
+
+    pub fn apply_checkpoint_summary(
+        &mut self,
+        split_idx: usize,
+        summary_text: &str,
+        strategy: &str,
+        tail: &RuntimeStateTail,
+        manual: bool,
+        focus_note: Option<&str>,
+    ) -> CompactionReport {
+        let before = self.estimated_tokens();
+        let clamped_split = split_idx.min(self.turns.len());
+        let next_epoch = self.epoch + 1;
+        let _ = std::fs::create_dir_all(&self.obs_dir);
+        let archive_path = self
+            .obs_dir
+            .join(format!("epoch-{next_epoch:04}-archive.txt"));
+
+        let mut archive_text = String::new();
+        let mut folded_turns = 0usize;
+        for t in &self.turns[..clamped_split] {
+            if !t.is_state_tail {
+                folded_turns += 1;
+            }
+            archive_text.push_str(&format!(
+                "=== turn {} role={} tool={:?} target={:?} ===\n{}\n\n",
+                t.index, t.message.role, t.tool_name, t.target_hint, t.message.content
+            ));
+        }
+        let _ = std::fs::write(&archive_path, archive_text);
+
+        let next_index = self.turns.iter().map(|t| t.index + 1).max().unwrap_or(0);
+        self.turns.drain(..clamped_split);
+        let collapsed_state_tails = self.turns.iter().filter(|t| t.is_state_tail).count();
+        self.turns.retain(|t| !t.is_state_tail);
+
+        let checkpoint_body = format!(
+            "<compaction_checkpoint epoch=\"{next_epoch}\" mode=\"{strategy}\" archive=\"{}\">\n{}\n</compaction_checkpoint>",
+            display_path_slash(&archive_path),
+            summary_text.trim()
+        );
+        let checkpoint_chars = checkpoint_body.len();
+
+        self.turns.insert(
+            0,
+            TurnRecord {
+                index: next_index,
+                message: ChatMessage::user(checkpoint_body),
+                is_tool_observation: false,
+                tool_name: None,
+                target_hint: None,
+                is_error: false,
+                masked: false,
+                is_state_tail: false,
+                is_compaction_checkpoint: true,
+                spilled_path: Some(archive_path),
+            },
+        );
+
+        let preserved_trailing_window = self.turns.len().saturating_sub(1);
+        self.epoch = next_epoch;
+        self.last_reported_prompt_tokens = 0;
+
+        let refreshed_tail = tail.render_with_options(true);
+        self.last_tail_rendered = Some(refreshed_tail.clone());
+        self.pinned_rules_emitted_in_epoch = true;
+        self.push_record_with_tail(
+            ChatMessage::user(refreshed_tail),
+            false,
+            None,
+            None,
+            false,
+            true,
+        );
+
+        let after = self.estimated_tokens();
+        CompactionReport {
+            epoch: self.epoch,
+            masked_turns: 0,
+            stripped_thinking_turns: 0,
+            collapsed_state_tails,
+            deduped_observations: 0,
+            preserved_trailing_window,
+            estimated_tokens_before: before,
+            estimated_tokens_after: after,
+            strategy: strategy.to_owned(),
+            folded_turns,
+            checkpoint_chars,
+            manual,
+            focus_note: focus_note.map(str::to_owned),
         }
     }
 
@@ -505,6 +745,124 @@ impl ContextManager {
     pub fn obs_dir(&self) -> &Path {
         &self.obs_dir
     }
+}
+
+fn is_dedupable_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "code_outline" | "fs_grep" | "fs_list" | "git_status" | "git_diff"
+    )
+}
+
+fn superseding_read_only_turn(turns: &[TurnRecord], old: &TurnRecord) -> Option<usize> {
+    let tool = old.tool_name.as_deref()?;
+    if tool == "fs_read" {
+        return superseding_fs_read_turn(turns, old);
+    }
+    if !is_dedupable_read_only_tool(tool) {
+        return None;
+    }
+    turns
+        .iter()
+        .filter(|t| {
+            t.index > old.index
+                && t.is_tool_observation
+                && !t.is_error
+                && t.tool_name.as_deref() == Some(tool)
+                && t.target_hint == old.target_hint
+        })
+        .map(|t| t.index)
+        .max()
+}
+
+/// Choose a split index keeping at least `keep_recent` trailing turns while never
+/// separating an assistant tool-call turn from its following `tool` result turns.
+#[must_use]
+pub fn safe_compaction_split_index(turns: &[TurnRecord], keep_recent: usize) -> usize {
+    let mut split = turns.len().saturating_sub(keep_recent);
+    while split > 0 && turns[split].message.role == "tool" {
+        split -= 1;
+    }
+    if split > 0
+        && turns[split - 1].message.role == "assistant"
+        && turns.get(split).is_some_and(|t| t.message.role == "tool")
+    {
+        split -= 1;
+    }
+    split
+}
+
+fn build_deterministic_checkpoint_body(folded: &[TurnRecord], focus_note: Option<&str>) -> String {
+    let mut out = String::new();
+    if let Some(goal_turn) = folded
+        .iter()
+        .find(|t| t.message.role == "user" && !t.is_state_tail && !t.is_compaction_checkpoint)
+    {
+        let clip: String = goal_turn.message.content.chars().take(320).collect();
+        out.push_str(&format!("## Goal\n{clip}\n\n"));
+    }
+
+    if let Some(prior) = folded.iter().rev().find(|t| t.is_compaction_checkpoint) {
+        let clip: String = prior.message.content.chars().take(500).collect();
+        out.push_str(&format!("## Prior Checkpoint\n{clip}\n\n"));
+    }
+
+    if let Some(note) = focus_note
+        && !note.trim().is_empty()
+    {
+        out.push_str(&format!("## Focus\n{}\n\n", note.trim()));
+    }
+
+    let mut seen_targets: Vec<String> = Vec::new();
+    for t in folded {
+        if t.is_tool_observation {
+            let tool = t.tool_name.as_deref().unwrap_or("tool");
+            let target = t.target_hint.as_deref().unwrap_or("-");
+            let entry = format!("{tool}: {target}");
+            if !seen_targets.contains(&entry) {
+                seen_targets.push(entry);
+            }
+        }
+    }
+    if !seen_targets.is_empty() {
+        out.push_str("## Files & Tool Activity\n");
+        for item in seen_targets.iter().take(20) {
+            out.push_str(&format!("- {item}\n"));
+        }
+        out.push('\n');
+    }
+
+    let errors: Vec<&TurnRecord> = folded.iter().filter(|t| t.is_error).collect();
+    if !errors.is_empty() {
+        out.push_str("## Recent Errors\n");
+        for e in errors.iter().rev().take(3).rev() {
+            let snippet: String = e
+                .message
+                .content
+                .lines()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(180)
+                .collect();
+            out.push_str(&format!("- [turn {}] {snippet}\n", e.index));
+        }
+        out.push('\n');
+    }
+
+    if let Some(last_asst) = folded.iter().rev().find(|t| t.message.role == "assistant") {
+        let raw = strip_think_blocks(&last_asst.message.content)
+            .unwrap_or_else(|| last_asst.message.content.clone());
+        let clip: String = raw.chars().take(400).collect();
+        if !clip.trim().is_empty() {
+            out.push_str(&format!("## Latest Assistant Conclusion\n{clip}\n"));
+        }
+    }
+    if out.trim().is_empty() {
+        out.push_str("Prior turns archived.");
+    }
+    out.trim().to_owned()
 }
 
 fn parse_fs_read_hint(hint: &str) -> Option<(&str, usize, usize)> {
@@ -788,5 +1146,145 @@ mod tests {
         let msgs = ctx.build_messages();
         assert!(msgs[2].content.contains("[superseded obs"));
         assert!(msgs[3].content.contains("WWWW"));
+    }
+
+    #[test]
+    fn calibrated_tokens_safe_split_and_deterministic_fold_preserve_invariants() {
+        let dir = tempdir().expect("tempdir");
+        let prefix = FrozenPrefix::build(&[], &[]);
+        let initial_sha = prefix.sha256.clone();
+        let mut ctx = ContextManager::new(prefix, 4, 200, dir.path().join("obs"));
+        let tail = RuntimeStateTail {
+            phase: Phase::Exec,
+            repo_root: dir.path().to_path_buf(),
+            worktree_path: dir.path().to_path_buf(),
+            git_branch: "feat/compact".to_owned(),
+            dirty_files: Vec::new(),
+            pinned_rules: "Pure Rust only.".to_owned(),
+            todo_markdown: String::new(),
+            allowed_tool_names: vec!["fs_read".to_owned(), "code_outline".to_owned()],
+            focus: None,
+            steps: Vec::new(),
+            active_background_tasks: 0,
+            active_subagents: 0,
+        };
+
+        ctx.append_user("Refactor parser");
+        ctx.append_tool_observation(
+            "c1",
+            "code_outline",
+            Some("src/parser.rs".to_owned()),
+            "fn parse_a()\n".repeat(30),
+            false,
+        );
+        ctx.append_tool_observation(
+            "c2",
+            "code_outline",
+            Some("src/parser.rs".to_owned()),
+            "fn parse_a()\nfn parse_b()\n".repeat(20),
+            false,
+        );
+        ctx.append_assistant("Calling fs_read");
+        ctx.append_tool_observation(
+            "c3",
+            "fs_read",
+            Some("src/lib.rs:1-10".to_owned()),
+            "fn main() {}".to_owned(),
+            false,
+        );
+
+        // Calibrate from reported prompt tokens.
+        ctx.record_reported_prompt_tokens(200);
+        assert!(ctx.char_estimated_tokens() > 0);
+
+        // safe_compaction_split_index must NOT split between assistant and its tool observation.
+        let split = safe_compaction_split_index(ctx.turns(), 1);
+        assert_eq!(ctx.turns()[split].message.role, "assistant");
+
+        let report = ctx
+            .compact_deterministic_fold(&tail, 1, true, Some("focus on parser"))
+            .expect("should fold older turns");
+        assert_eq!(report.strategy, "deterministic_fold");
+        assert!(report.folded_turns >= 2);
+        assert!(report.manual);
+        assert_eq!(report.focus_note.as_deref(), Some("focus on parser"));
+        assert_eq!(ctx.prefix.sha256, initial_sha);
+
+        let msgs = ctx.build_messages();
+        assert_eq!(msgs[0].role, "system");
+        assert!(msgs[1].content.contains("<compaction_checkpoint"));
+        assert!(msgs[1].content.contains("focus on parser"));
+        assert_eq!(msgs[2].role, "assistant");
+        assert_eq!(msgs[3].role, "tool");
+        assert!(msgs.last().unwrap().content.contains("<runtime_state>"));
+        assert!(
+            dir.path()
+                .join("obs")
+                .join("epoch-0001-archive.txt")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn compact_now_never_splits_parallel_tool_batch_mid_turn() {
+        let dir = tempdir().expect("tempdir");
+        let prefix = FrozenPrefix::build(&[], &[]);
+        let mut ctx = ContextManager::new(prefix, 2, 100, dir.path().join("obs"));
+        let tail = RuntimeStateTail {
+            phase: Phase::Exec,
+            repo_root: dir.path().to_path_buf(),
+            worktree_path: dir.path().to_path_buf(),
+            git_branch: "feat/test".to_owned(),
+            dirty_files: Vec::new(),
+            pinned_rules: String::new(),
+            todo_markdown: String::new(),
+            allowed_tool_names: vec!["fs_read".to_owned()],
+            focus: None,
+            steps: Vec::new(),
+            active_background_tasks: 0,
+            active_subagents: 0,
+        };
+
+        ctx.append_user("Read files");
+        ctx.append_assistant("Old read");
+        ctx.append_tool_observation(
+            "old1",
+            "fs_read",
+            Some("old.rs".into()),
+            "x".repeat(300),
+            false,
+        );
+        ctx.append_assistant("Reading batch");
+        ctx.append_tool_observation(
+            "c1",
+            "fs_read",
+            Some("retry.rs".into()),
+            "retry_body_".repeat(30),
+            false,
+        );
+        ctx.append_tool_observation(
+            "c2",
+            "fs_read",
+            Some("notes.md".into()),
+            "notes_body_".repeat(30),
+            false,
+        );
+        ctx.append_tool_observation(
+            "c3",
+            "fs_read",
+            Some("main.rs".into()),
+            "main_body_".repeat(30),
+            false,
+        );
+
+        let report = ctx.compact_now(&tail);
+        assert_eq!(report.masked_turns, 1);
+        let msgs = ctx.build_messages();
+        // Old read (msg 3: system=0, user=1, old_asst=2, old_tool=3) must be masked,
+        // while ALL three parallel tool results from the latest batch must remain unmasked.
+        assert!(msgs[3].content.starts_with("[masked obs turn=2"));
+        assert!(msgs[5].content.contains("retry_body_"));
+        assert!(msgs[6].content.contains("notes_body_"));
+        assert!(msgs[7].content.contains("main_body_"));
     }
 }

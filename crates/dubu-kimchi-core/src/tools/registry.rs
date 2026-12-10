@@ -1029,33 +1029,28 @@ impl ToolExecutor {
                 .get("expected_block_hash")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let new_block = args
-                .get("new_block")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let Some(new_block) = args.get("new_block").and_then(Value::as_str) else {
+                return edit_rejection("fs_edit block_edit requires string `new_block`", rel_path);
+            };
             apply_block_edit(&target, symbol, expected_hash, new_block)
         } else if strategy == Some("full_rewrite")
             || (args.get("edits").is_none() && args.get("content").is_some())
         {
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let content = match resolve_full_rewrite_content(&target, args.get("content")) {
+                Ok(c) => c,
+                Err(msg) => return edit_rejection(msg, rel_path),
+            };
             let expected_sha = args.get("expected_file_sha256").and_then(Value::as_str);
-            apply_full_rewrite(&target, expected_sha, content)
+            apply_full_rewrite(&target, expected_sha, &content)
         } else {
             let edits_val = args.get("edits").cloned().unwrap_or_else(|| json!([]));
             let edits: Vec<HashlineEdit> = match serde_json::from_value(edits_val) {
                 Ok(v) => v,
                 Err(e) => {
-                    return ToolExecutionResult {
-                        output: format!("fs_edit invalid `edits` schema: {e}"),
-                        target_hint: Some(rel_path.to_owned()),
-                        is_error: true,
-                        is_edit_rejection: true,
-                        is_test_failure: false,
-                        control: ToolControlSignal::None,
-                    };
+                    return edit_rejection(
+                        format!("fs_edit invalid `edits` schema: {e}"),
+                        rel_path,
+                    );
                 }
             };
             apply_hashline_patch(&target, &edits)
@@ -1613,6 +1608,40 @@ impl ToolExecutor {
     }
 }
 
+fn edit_rejection(output: impl Into<String>, rel_path: &str) -> ToolExecutionResult {
+    ToolExecutionResult {
+        output: output.into(),
+        target_hint: Some(rel_path.to_owned()),
+        is_error: true,
+        is_edit_rejection: true,
+        is_test_failure: false,
+        control: ToolControlSignal::None,
+    }
+}
+
+/// Extract text for `fs_edit` full rewrites, pretty-printing structured JSON objects/arrays
+/// for `.json` targets and rejecting non-string payloads on other files rather than truncating to `""`.
+fn resolve_full_rewrite_content<'a>(
+    target: &Path,
+    content_val: Option<&'a Value>,
+) -> Result<std::borrow::Cow<'a, str>, String> {
+    match content_val {
+        Some(Value::String(s)) => Ok(std::borrow::Cow::Borrowed(s.as_str())),
+        Some(val @ (Value::Object(_) | Value::Array(_)))
+            if target
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json")) =>
+        {
+            let mut pretty = serde_json::to_string_pretty(val)
+                .map_err(|e| format!("failed to serialize JSON `content`: {e}"))?;
+            pretty.push('\n');
+            Ok(std::borrow::Cow::Owned(pretty))
+        }
+        _ => Err("fs_edit full_rewrite requires string `content`".to_owned()),
+    }
+}
+
 fn ok_res(output: String, target_hint: Option<String>) -> ToolExecutionResult {
     ToolExecutionResult {
         output,
@@ -1682,4 +1711,29 @@ pub fn validate_json_against_schema(value: &Value, schema: &Value) -> Result<(),
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_rewrite_content_handles_json_object_and_rejects_non_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg_path = dir.path().join("package.json");
+        let obj = json!({"name": "linear-clone", "type": "module"});
+        let resolved = resolve_full_rewrite_content(&pkg_path, Some(&obj))
+            .expect("JSON object allowed for .json file");
+        let out = apply_full_rewrite(&pkg_path, None, &resolved).expect("rewrite succeeds");
+        assert!(out.lines_after >= 3);
+        let written = std::fs::read_to_string(&pkg_path).expect("read written package.json");
+        let parsed: Value = serde_json::from_str(&written).expect("valid JSON");
+        assert_eq!(parsed["type"], "module");
+
+        let js_path = dir.path().join("main.js");
+        let err = resolve_full_rewrite_content(&js_path, Some(&obj))
+            .expect_err("non-string content rejected for .js target");
+        assert!(err.contains("requires string `content`"));
+        assert!(!js_path.exists());
+    }
 }

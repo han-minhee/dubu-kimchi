@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result, bail};
 use dubu_kimchi_core::config::{Config, PermissionMode, ThinkingEffort};
-use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
+use dubu_kimchi_core::context::epoch::CompactionReport;
+use dubu_kimchi_core::orchestrator::state::{
+    CompactCommand, Orchestrator, OrchestratorOptions, UiEvent,
+};
 use dubu_kimchi_core::orchestrator::swarm::{SwarmCoordinator, SwarmReport};
 use dubu_kimchi_core::path_util::normalize_path;
 use dubu_kimchi_core::runtime::artifacts::{ArtifactStore, SessionSnapshot, list_sessions};
@@ -21,12 +24,13 @@ use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 use crate::protocol::{
-    ArtifactEntry, RemoteEvent, ServerStatus, SessionDetail, SettingsReq, StartSessionReq,
-    ui_event_to_json,
+    ArtifactEntry, CompactSessionReq, RemoteEvent, ServerStatus, SessionDetail, SettingsReq,
+    StartSessionReq, ui_event_to_json,
 };
 
 struct ActiveSessionHandle {
     interrupt_tx: mpsc::UnboundedSender<String>,
+    compact_tx: mpsc::UnboundedSender<CompactCommand>,
     tasks: TaskManager,
     subagents: Arc<SubagentManager>,
     artifacts: ArtifactStore,
@@ -335,6 +339,8 @@ impl DaemonState {
 
         let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
         orch.user_interrupt_rx = Some(interrupt_rx);
+        let (compact_tx, compact_rx) = mpsc::unbounded_channel();
+        orch.compact_rx = Some(compact_rx);
 
         {
             let mut guard = self
@@ -345,6 +351,7 @@ impl DaemonState {
                 sid.clone(),
                 ActiveSessionHandle {
                     interrupt_tx,
+                    compact_tx,
                     tasks: orch.tasks.clone(),
                     subagents: Arc::clone(&orch.subagents),
                     artifacts: orch.artifacts.clone(),
@@ -410,6 +417,81 @@ impl DaemonState {
             start_phase: None,
         })
         .await
+    }
+
+    pub async fn compact_session(
+        self: &Arc<Self>,
+        session_id: &str,
+        req: CompactSessionReq,
+    ) -> Result<Option<CompactionReport>> {
+        let running_tx = {
+            let guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .get(session_id)
+                .filter(|h| h.running)
+                .map(|h| h.compact_tx.clone())
+        };
+
+        if let Some(tx) = running_tx {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            tx.send(CompactCommand {
+                instructions: req.instructions,
+                deterministic: req.deterministic,
+                reply_tx: Some(reply_tx),
+            })?;
+            let res = tokio::time::timeout(std::time::Duration::from_secs(60), reply_rx)
+                .await
+                .context("timed out waiting for running session to compact")?
+                .context("session stopped before returning compaction report")?;
+            return res;
+        }
+
+        let cfg = self
+            .config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let approver = Arc::new(BrokerApprover {
+            session_id: session_id.to_owned(),
+            mode: Arc::clone(&self.permission_mode),
+            broker: Arc::clone(&self.broker),
+        });
+        let interaction = Arc::new(BrokerInteraction {
+            session_id: session_id.to_owned(),
+            broker: Arc::clone(&self.broker),
+        });
+        let opts = OrchestratorOptions {
+            session_id: Some(session_id.to_owned()),
+            ..OrchestratorOptions::default()
+        };
+        let mut orch =
+            Orchestrator::resume(cfg, &self.workdir, session_id, approver, interaction, opts)
+                .await?;
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+        let ev_tx = self.events_tx.clone();
+        let sid = session_id.to_owned();
+        let fwd = tokio::spawn(async move {
+            while let Some(ev) = ui_rx.recv().await {
+                let _ = ev_tx.send(RemoteEvent::Ui {
+                    session_id: sid.clone(),
+                    payload: ui_event_to_json(&ev),
+                });
+            }
+        });
+        let rep = orch
+            .compact_context(
+                true,
+                req.instructions.as_deref(),
+                req.deterministic,
+                Some(&ui_tx),
+            )
+            .await;
+        drop(ui_tx);
+        let _ = fwd.await;
+        rep
     }
 
     pub async fn run_swarm(

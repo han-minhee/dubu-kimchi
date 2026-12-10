@@ -10,10 +10,12 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::config::{BackendKind, Config, EndpointSpec, ThinkingEffort};
+use crate::config::{BackendKind, CompactionMode, Config, EndpointSpec, ThinkingEffort};
 use crate::context::epoch::{CompactionReport, ContextManager, RuntimeStateTail};
 use crate::context::prefix::FrozenPrefix;
-use crate::llm::client::{ChatRequest, LlmClient, PreflightReport, StreamDelta};
+use crate::llm::client::{
+    ChatRequest, LlmClient, PreflightReport, StreamDelta, is_context_overflow_error,
+};
 use crate::llm::sleep_swap::{ActiveRole, ResidencyManager};
 use crate::orchestrator::swarm::SwarmCoordinator;
 use crate::orchestrator::trace::{TraceLogger, TraceStats};
@@ -33,6 +35,13 @@ use crate::tools::registry::{
 };
 use crate::tools::skills::SkillCatalog;
 use crate::types::{ArtifactMetadata, Phase, PlanArtifact, PlanStep, render_steps_markdown};
+
+#[derive(Debug)]
+pub struct CompactCommand {
+    pub instructions: Option<String>,
+    pub deterministic: bool,
+    pub reply_tx: Option<tokio::sync::oneshot::Sender<Result<Option<CompactionReport>>>>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionOutcome {
@@ -149,6 +158,7 @@ pub struct Orchestrator {
     pub egress_proxy: EgressProxy,
     pub options: OrchestratorOptions,
     pub user_interrupt_rx: Option<mpsc::UnboundedReceiver<String>>,
+    pub compact_rx: Option<mpsc::UnboundedReceiver<CompactCommand>>,
     cached_git_branch: String,
     cached_dirty_files: Vec<String>,
     git_state_dirty: bool,
@@ -340,6 +350,7 @@ impl Orchestrator {
             egress_proxy,
             options,
             user_interrupt_rx: None,
+            compact_rx: None,
             cached_git_branch: String::new(),
             cached_dirty_files: Vec::new(),
             git_state_dirty: true,
@@ -496,6 +507,26 @@ impl Orchestrator {
                 );
             }
 
+            let mut pending_compacts = Vec::new();
+            if let Some(ref mut rx) = self.compact_rx {
+                while let Ok(cmd) = rx.try_recv() {
+                    pending_compacts.push(cmd);
+                }
+            }
+            for cmd in pending_compacts {
+                let res = self
+                    .compact_context(
+                        true,
+                        cmd.instructions.as_deref(),
+                        cmd.deterministic,
+                        event_tx.as_ref(),
+                    )
+                    .await;
+                if let Some(reply) = cmd.reply_tx {
+                    let _ = reply.send(res);
+                }
+            }
+
             // Drain any reactive notifications from subagents, background tasks, timers, or cron.
             let pending_msgs = self.hub.drain_pending(&self.agent_id).await;
             for msg in pending_msgs {
@@ -557,20 +588,12 @@ impl Orchestrator {
                 return Err(e);
             }
 
-            let tail = self.build_runtime_tail().await;
-            if let Some(compaction) = self.ctx.maybe_compact(&tail) {
-                self.trace.stats.compactions += 1;
-                self.trace.log(
-                    "epoch_compaction",
-                    self.phase,
-                    None,
-                    None,
-                    serde_json::to_value(&compaction)?,
-                );
-                if let Some(ref tx) = event_tx {
-                    let _ = tx.send(UiEvent::Compaction(compaction));
-                }
-            } else {
+            if self
+                .compact_context(false, None, false, event_tx.as_ref())
+                .await?
+                .is_none()
+            {
+                let tail = self.build_runtime_tail().await;
                 self.ctx.ensure_state_tail(&tail);
             }
 
@@ -591,46 +614,104 @@ impl Orchestrator {
                 );
             }
 
-            let allowed_tools = tools_for_phase_filtered(
-                &self.executor.specs,
-                self.phase,
-                self.options.is_swarm_worker,
-                self.options.read_only_only,
-                plan_review_due,
-            );
-            let messages = self.ctx.build_messages();
-            let est_tokens = self.ctx.estimated_tokens();
+            let mut overflow_attempt = 0usize;
+            let resp = loop {
+                let allowed_tools = tools_for_phase_filtered(
+                    &self.executor.specs,
+                    self.phase,
+                    self.options.is_swarm_worker,
+                    self.options.read_only_only,
+                    plan_review_due,
+                );
+                let messages = self.ctx.build_messages();
+                let est_tokens = self.ctx.estimated_tokens();
 
-            let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
-            let forward_handle = event_tx.as_ref().map(|ui_tx| {
-                let ui_tx = ui_tx.clone();
-                let phase = self.phase;
-                tokio::spawn(async move {
-                    while let Some(delta) = delta_rx.recv().await {
-                        let _ = ui_tx.send(UiEvent::StreamDelta { phase, delta });
+                let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
+                let forward_handle = event_tx.as_ref().map(|ui_tx| {
+                    let ui_tx = ui_tx.clone();
+                    let phase = self.phase;
+                    tokio::spawn(async move {
+                        while let Some(delta) = delta_rx.recv().await {
+                            let _ = ui_tx.send(UiEvent::StreamDelta { phase, delta });
+                        }
+                    })
+                });
+
+                let call_res = self
+                    .client
+                    .chat_completion(
+                        ChatRequest {
+                            endpoint: &endpoint,
+                            messages: &messages,
+                            allowed_tools: &allowed_tools,
+                            budget: &self.config.context_budget,
+                            estimated_prompt_tokens: est_tokens,
+                            stream: self.options.stream,
+                            thinking_override: Some(thinking),
+                        },
+                        Some(delta_tx),
+                    )
+                    .await;
+
+                if let Some(h) = forward_handle {
+                    let _ = h.await;
+                }
+
+                match call_res {
+                    Ok(r) => break r,
+                    Err(err)
+                        if is_context_overflow_error(&err)
+                            && overflow_attempt
+                                < self.config.context_budget.max_overflow_retries =>
+                    {
+                        overflow_attempt += 1;
+                        let force_det = overflow_attempt >= 2;
+                        let keep_win = if force_det {
+                            Some(
+                                self.config
+                                    .context_budget
+                                    .min_observation_window_m
+                                    .clamp(1, 2),
+                            )
+                        } else {
+                            None
+                        };
+                        self.trace.log(
+                            "context_overflow_retry",
+                            self.phase,
+                            Some(&endpoint.model),
+                            None,
+                            json!({
+                                "attempt": overflow_attempt,
+                                "error": err.to_string(),
+                                "deterministic": force_det,
+                            }),
+                        );
+                        if let Some(ref tx) = event_tx {
+                            let _ = tx.send(UiEvent::Warning(format!(
+                                "Context limit hit; running emergency compaction (attempt {overflow_attempt})"
+                            )));
+                        }
+                        let compacted = self
+                            .compact_context_with_window(
+                                true,
+                                Some("Emergency context-overflow compaction"),
+                                force_det,
+                                keep_win,
+                                event_tx.as_ref(),
+                            )
+                            .await?;
+                        let shrunk = compacted.as_ref().is_some_and(|r| {
+                            r.estimated_tokens_after < r.estimated_tokens_before
+                                || r.folded_turns > 0
+                        });
+                        if !shrunk {
+                            return Err(err);
+                        }
                     }
-                })
-            });
-
-            let resp = self
-                .client
-                .chat_completion(
-                    ChatRequest {
-                        endpoint: &endpoint,
-                        messages: &messages,
-                        allowed_tools: &allowed_tools,
-                        budget: &self.config.context_budget,
-                        estimated_prompt_tokens: est_tokens,
-                        stream: self.options.stream,
-                        thinking_override: Some(thinking),
-                    },
-                    Some(delta_tx),
-                )
-                .await?;
-
-            if let Some(h) = forward_handle {
-                let _ = h.await;
-            }
+                    Err(err) => return Err(err),
+                }
+            };
 
             self.trace.stats.turns += 1;
             self.trace.record_usage(&resp.usage);
@@ -1178,6 +1259,195 @@ impl Orchestrator {
             let _ = tx.send(UiEvent::Done(Box::new(outcome.clone())));
         }
         outcome
+    }
+
+    pub async fn compact_context(
+        &mut self,
+        manual: bool,
+        instructions: Option<&str>,
+        force_deterministic: bool,
+        event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
+    ) -> Result<Option<CompactionReport>> {
+        self.compact_context_with_window(manual, instructions, force_deterministic, None, event_tx)
+            .await
+    }
+
+    async fn compact_context_with_window(
+        &mut self,
+        manual: bool,
+        instructions: Option<&str>,
+        force_deterministic: bool,
+        keep_recent_override: Option<usize>,
+        event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
+    ) -> Result<Option<CompactionReport>> {
+        self.trace.stats.prefix_invariance_checks += 1;
+        if let Err(e) = self.ctx.prefix.verify_invariant() {
+            self.trace.stats.prefix_invariance_violations += 1;
+            return Err(e);
+        }
+
+        let tail = self.build_runtime_tail().await;
+        let budget = self.config.context_budget.clone();
+        let est_before = self.ctx.estimated_tokens();
+
+        let mask_report = if !manual {
+            self.ctx.maybe_compact(&tail)
+        } else if self.ctx.has_reclaimable_turns() {
+            Some(self.ctx.compact_now(&tail))
+        } else {
+            None
+        };
+
+        let est_after_mask = self.ctx.estimated_tokens();
+        let needs_checkpoint = if manual {
+            true
+        } else {
+            match budget.compaction_mode {
+                CompactionMode::Deterministic => {
+                    est_after_mask >= budget.effective_semantic_threshold()
+                }
+                CompactionMode::Hybrid => {
+                    est_after_mask >= budget.effective_semantic_threshold()
+                        || (mask_report.is_some()
+                            && est_after_mask >= budget.effective_compaction_target())
+                }
+                CompactionMode::Semantic => {
+                    est_before >= budget.epoch_compaction_threshold
+                        || est_after_mask >= budget.effective_compaction_target()
+                }
+            }
+        };
+
+        let keep_recent = keep_recent_override.unwrap_or_else(|| {
+            if manual {
+                budget.min_observation_window_m.clamp(1, 4)
+            } else {
+                budget.min_observation_window_m.clamp(2, 6)
+            }
+        });
+
+        let checkpoint_report = if needs_checkpoint {
+            let max_input_chars = budget
+                .target_context_tokens
+                .saturating_mul(2)
+                .clamp(4_000, 48_000);
+            if force_deterministic || budget.compaction_mode == CompactionMode::Deterministic {
+                self.ctx
+                    .compact_deterministic_fold(&tail, keep_recent, manual, instructions)
+            } else if let Some(cand) = self
+                .ctx
+                .prepare_checkpoint_input(keep_recent, max_input_chars)
+            {
+                let (_role, endpoint) = self.endpoint_for_phase(self.phase);
+                let mut applied: Option<CompactionReport> = None;
+
+                if endpoint.backend == BackendKind::Dubu && budget.use_server_compaction {
+                    let all_msgs = self.ctx.build_messages();
+                    let preserve_recent = self.ctx.turns().len().saturating_sub(cand.split_idx);
+                    if let Ok(srv_resp) = self
+                        .client
+                        .compact_context_server(
+                            &endpoint,
+                            &budget,
+                            &all_msgs,
+                            preserve_recent,
+                            budget.effective_compaction_target(),
+                            instructions,
+                        )
+                        .await
+                        && let Some(summary) = srv_resp.checkpoint_summary
+                        && !summary.trim().is_empty()
+                    {
+                        applied = Some(self.ctx.apply_checkpoint_summary(
+                            cand.split_idx,
+                            &summary,
+                            "server_compact",
+                            &tail,
+                            manual,
+                            instructions,
+                        ));
+                    }
+                }
+
+                if applied.is_none() {
+                    match self
+                        .client
+                        .summarize_for_compaction(&endpoint, &budget, &cand, instructions)
+                        .await
+                    {
+                        Ok(summary) => {
+                            applied = Some(self.ctx.apply_checkpoint_summary(
+                                cand.split_idx,
+                                &summary,
+                                "llm_checkpoint",
+                                &tail,
+                                manual,
+                                instructions,
+                            ));
+                        }
+                        Err(err) => {
+                            if let Some(tx) = event_tx {
+                                let _ = tx.send(UiEvent::Warning(format!(
+                                    "Semantic compaction fell back to deterministic fold: {err}"
+                                )));
+                            }
+                            applied = self.ctx.compact_deterministic_fold(
+                                &tail,
+                                keep_recent,
+                                manual,
+                                instructions,
+                            );
+                        }
+                    }
+                }
+                applied
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut final_report = checkpoint_report.or(mask_report);
+        if let Some(ref mut rep) = final_report {
+            rep.estimated_tokens_before = est_before;
+            rep.manual = manual;
+            if instructions.is_some() {
+                rep.focus_note = instructions.map(str::to_owned);
+            }
+            self.ctx.prefix.verify_invariant()?;
+            self.trace.stats.compactions += 1;
+            self.trace.log(
+                "epoch_compaction",
+                self.phase,
+                None,
+                None,
+                serde_json::to_value(&*rep)?,
+            );
+            self.transcript.record_step(
+                "SYSTEM",
+                "SYSTEM_MESSAGE",
+                None,
+                None,
+                None,
+                None,
+                &format!(
+                    "[compaction epoch={} strategy={} tokens={}->{} masked={} folded={}]",
+                    rep.epoch,
+                    rep.strategy,
+                    rep.estimated_tokens_before,
+                    rep.estimated_tokens_after,
+                    rep.masked_turns,
+                    rep.folded_turns
+                ),
+            );
+            self.save_snapshot();
+            if let Some(tx) = event_tx {
+                let _ = tx.send(UiEvent::Compaction(rep.clone()));
+            }
+        }
+
+        Ok(final_report)
     }
 
     fn save_snapshot(&self) {

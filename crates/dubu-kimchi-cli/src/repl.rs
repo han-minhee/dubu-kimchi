@@ -206,11 +206,63 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
             }
             continue;
         }
-        if input == "/compact" {
-            println!(
-                "Epoch compaction runs automatically at threshold {} tokens.",
-                config.context_budget.epoch_compaction_threshold
-            );
+        if input == "/compact" || input.starts_with("/compact ") {
+            let Some(ref sid) = current_session_id else {
+                println!("No active session yet. Start or /resume a session first.");
+                continue;
+            };
+            let rest = input.strip_prefix("/compact").unwrap_or("").trim();
+            let mut deterministic = false;
+            let mut focus_parts = Vec::new();
+            for tok in rest.split_whitespace() {
+                if tok == "--deterministic" || tok == "--fast" {
+                    deterministic = true;
+                } else {
+                    focus_parts.push(tok);
+                }
+            }
+            let note_str = focus_parts.join(" ");
+            let note = (!note_str.is_empty()).then_some(note_str.as_str());
+
+            let approver = Arc::new(AutoPolicyApprover {
+                mode: config.permission_mode,
+                interactive_prompt: true,
+            });
+            let interaction = Arc::new(InteractiveCliInteraction);
+            let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
+            let ui_handle = spawn_ui_renderer(OutputFormat::Text, rx);
+            let mut orch = Orchestrator::resume(
+                config.clone(),
+                &workdir,
+                sid,
+                approver,
+                interaction,
+                OrchestratorOptions::default(),
+            )
+            .await?;
+            match orch
+                .compact_context(true, note, deterministic, Some(&tx))
+                .await
+            {
+                Ok(Some(rep)) => {
+                    println!(
+                        "Compacted session {} (epoch={}, strategy={}): {} -> {} est. tokens (masked={}, folded={})",
+                        sid,
+                        rep.epoch,
+                        rep.strategy,
+                        rep.estimated_tokens_before,
+                        rep.estimated_tokens_after,
+                        rep.masked_turns,
+                        rep.folded_turns
+                    );
+                }
+                Ok(None) => {
+                    println!("Context in session {sid} has no foldable history yet.");
+                }
+                Err(e) => eprintln!("compaction error: {e}"),
+            }
+            drop(tx);
+            let _ = ui_handle.await;
             continue;
         }
         if let Some(arg) = input.strip_prefix("/swarm ") {
@@ -353,6 +405,7 @@ fn print_help() {
          /thinking <level>       Override thinking effort (off|low|medium|high|xhigh)\n\
          /mode <safe|workspace>  Switch permission mode\n\
          /status                 Show active session, topology, models, and git branch\n\
+         /compact [note|--fast]  Compact active session context (checkpoint + archive)\n\
          /trace [n]              Print last n JSONL trace entries\n\
          /quit                   Exit REPL"
     );

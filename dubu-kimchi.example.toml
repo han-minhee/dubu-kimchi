@@ -36,9 +36,22 @@ observation_window_m = 10
 min_observation_window_m = 2
 max_tool_output_chars = 8000
 strip_old_thinking_on_compact = true
+compaction_mode = "hybrid" # hybrid | deterministic | semantic
+compaction_target_tokens = 0 # 0 = auto (60% of epoch_compaction_threshold)
+semantic_compaction_threshold = 0 # 0 = auto (target_context_tokens - min_output_headroom)
+max_summary_tokens = 1024
+use_server_compaction = true
+max_overflow_retries = 2
 max_turns = 48
 turn_timeout_secs = 120
 session_timeout_secs = 1800
+
+# Optional inference-time KV-cache compaction when using backend = "dubu":
+# [context_budget.dubu_kv_compaction]
+# mode = "attention_matching" # off | sink_sliding | attention_matching
+# sink_tokens = 64
+# recent_tokens = 256
+# target_tokens = 0
 
 [escalation]
 max_consecutive_edit_rejections = 3

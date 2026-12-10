@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::config::{BackendKind, ContextBudget, EndpointSpec, ThinkingEffort};
+use crate::context::epoch::CheckpointCandidate;
 use crate::llm::canonical::canonicalize_value;
 use crate::llm::grammar::{build_llamacpp_gbnf, build_vllm_structural_tags};
 use crate::llm::parser::{ParsedTurn, RawNativeToolCall, parse_assistant_turn};
@@ -28,7 +29,36 @@ pub struct PreflightReport {
     pub reported_context_len: Option<usize>,
     pub target_context_tokens: usize,
     pub min_output_headroom: usize,
+    #[serde(default)]
+    pub supports_server_compaction: bool,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerCompactResponse {
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub checkpoint_summary: Option<String>,
+    #[serde(default)]
+    pub tokens_before: usize,
+    #[serde(default)]
+    pub tokens_after: usize,
+    #[serde(default)]
+    pub preserved_recent_messages: usize,
+}
+
+#[must_use]
+pub fn is_context_overflow_error(err: &anyhow::Error) -> bool {
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    lower.contains("exceeds max context length")
+        || lower.contains("maximum context length")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("context length exceeded")
+        || lower.contains("prompt is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("kv cache out of physical blocks")
+        || (lower.contains("n_ctx") && (lower.contains("exceed") || lower.contains("overflow")))
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +186,7 @@ impl LlmClient {
         let api_key = endpoint.api_key.as_deref();
         let mut warnings = Vec::new();
         let mut reported_ctx: Option<usize> = None;
+        let mut supports_server_compaction = false;
 
         match endpoint.backend {
             BackendKind::Vllm | BackendKind::Dubu | BackendKind::OpenAiCompat => {
@@ -183,6 +214,12 @@ impl LlmClient {
                             .or_else(|| entry.get("context_length"))
                             .and_then(Value::as_u64)
                             .map(|v| v as usize);
+                        if endpoint.backend == BackendKind::Dubu {
+                            supports_server_compaction = entry
+                                .get("supports_compaction")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                        }
                     }
                 }
             }
@@ -275,8 +312,104 @@ impl LlmClient {
             reported_context_len: reported_ctx,
             target_context_tokens: budget.target_context_tokens,
             min_output_headroom: budget.min_output_headroom,
+            supports_server_compaction,
             warnings,
         })
+    }
+
+    pub async fn compact_context_server(
+        &self,
+        endpoint: &EndpointSpec,
+        budget: &ContextBudget,
+        messages: &[ChatMessage],
+        preserve_recent: usize,
+        target_tokens: usize,
+        instructions: Option<&str>,
+    ) -> Result<ServerCompactResponse> {
+        let base = endpoint.base_url.trim_end_matches('/');
+        let url = format!("{base}/v1/compact");
+        let timeout = Duration::from_secs(budget.turn_timeout_secs.max(15));
+        let formatted_msgs: Vec<Value> = if endpoint.backend == BackendKind::OpenAiCompat {
+            openai_messages(messages)
+        } else {
+            messages.iter().map(chat_message_json).collect()
+        };
+        let payload = json!({
+            "model": endpoint.model,
+            "messages": formatted_msgs,
+            "target_tokens": target_tokens,
+            "preserve_recent": preserve_recent,
+            "strategy": "summarize",
+            "instructions": instructions,
+            "max_summary_tokens": budget.max_summary_tokens,
+        });
+        let (status, val) = self
+            .post_json(&url, &payload, endpoint.api_key.as_deref(), timeout)
+            .await?;
+        if !status.is_success() {
+            bail!("server compact endpoint {url} returned HTTP {status}: {val}");
+        }
+        Ok(serde_json::from_value(val)?)
+    }
+
+    pub async fn summarize_for_compaction(
+        &self,
+        endpoint: &EndpointSpec,
+        budget: &ContextBudget,
+        candidate: &CheckpointCandidate,
+        focus_instructions: Option<&str>,
+    ) -> Result<String> {
+        let system_msg = ChatMessage::system(
+            "You are a precise session state summarizer. Produce a concise, factual checkpoint of the coding session below using these exact headings:\n\
+             ## Goal & Constraints\n\
+             ## Completed Work & Modified Files\n\
+             ## Key Decisions & Findings\n\
+             ## Active Errors / Open Issues\n\
+             ## Immediate Next Steps\n\
+             Preserve exact file paths, symbol names, command outcomes, and unresolved errors. Do not invent facts.",
+        );
+        let mut user_body = String::new();
+        if let Some(ref prior) = candidate.prior_checkpoint {
+            user_body.push_str("### Prior Checkpoint\n");
+            user_body.push_str(prior);
+            user_body.push_str("\n\n");
+        }
+        if let Some(inst) = focus_instructions
+            && !inst.trim().is_empty()
+        {
+            user_body.push_str(&format!("### Focus Instructions\n{}\n\n", inst.trim()));
+        }
+        user_body.push_str("### Transcript to Compact\n");
+        user_body.push_str(&candidate.formatted_transcript);
+
+        let msgs = [system_msg, ChatMessage::user(user_body)];
+        let sum_out_cap = budget
+            .max_summary_tokens
+            .clamp(128, (budget.target_context_tokens / 2).max(128));
+        let sum_budget = ContextBudget {
+            min_output_headroom: sum_out_cap,
+            ..budget.clone()
+        };
+        let est = (msgs[0].content.len() + msgs[1].content.len()).div_ceil(3);
+        let resp = self
+            .chat_completion(
+                ChatRequest {
+                    endpoint,
+                    messages: &msgs,
+                    allowed_tools: &[],
+                    budget: &sum_budget,
+                    estimated_prompt_tokens: est,
+                    stream: false,
+                    thinking_override: Some(ThinkingEffort::Off),
+                },
+                None,
+            )
+            .await?;
+        let text = resp.parsed.content.trim().to_owned();
+        if text.is_empty() {
+            bail!("summarizer returned empty checkpoint");
+        }
+        Ok(text)
     }
 
     /// Execute a chat completion request (streaming SSE or blocking) with structural tag / GBNF
@@ -679,6 +812,17 @@ fn build_chat_payload(req: &ChatRequest<'_>, max_tokens: usize) -> Value {
                 "reasoning_effort".to_owned(),
                 Value::String(effort.as_str().to_owned()),
             );
+            if req.budget.dubu_kv_compaction.mode != "off" {
+                root.insert(
+                    "kv_compaction".to_owned(),
+                    json!({
+                        "mode": req.budget.dubu_kv_compaction.mode,
+                        "sink_tokens": req.budget.dubu_kv_compaction.sink_tokens,
+                        "recent_tokens": req.budget.dubu_kv_compaction.recent_tokens,
+                        "target_tokens": req.budget.dubu_kv_compaction.target_tokens,
+                    }),
+                );
+            }
         }
         BackendKind::Ollama => {
             root.insert(
@@ -708,6 +852,17 @@ fn build_chat_payload(req: &ChatRequest<'_>, max_tokens: usize) -> Value {
                 "reasoning_effort".to_owned(),
                 Value::String(effort.as_str().to_owned()),
             );
+            if req.budget.dubu_kv_compaction.mode != "off" {
+                root.insert(
+                    "kv_compaction".to_owned(),
+                    json!({
+                        "mode": req.budget.dubu_kv_compaction.mode,
+                        "sink_tokens": req.budget.dubu_kv_compaction.sink_tokens,
+                        "recent_tokens": req.budget.dubu_kv_compaction.recent_tokens,
+                        "target_tokens": req.budget.dubu_kv_compaction.target_tokens,
+                    }),
+                );
+            }
         }
         BackendKind::OpenAiCompat => {
             if req.endpoint.native_tools && !req.allowed_tools.is_empty() {

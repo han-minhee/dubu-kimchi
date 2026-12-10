@@ -406,6 +406,7 @@ fn draw_modal(frame: &mut Frame, app: &TuiApp) {
                         Ctrl+E     : Cycle thinking effort\n\
                         Ctrl+P     : Cycle permission mode\n\
                         PgUp/PgDn  : Scroll chat\n\
+                        /compact   : Compact active session context (optional focus or --fast)\n\
                         Ctrl+Q/C   : Quit\n\n\
                         Press Esc or Enter to close.";
             let p = Paragraph::new(text)

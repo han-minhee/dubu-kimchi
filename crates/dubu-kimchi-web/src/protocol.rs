@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use dubu_kimchi_core::config::{BackendKind, PermissionMode, ServingTopology, ThinkingEffort};
+use dubu_kimchi_core::context::epoch::CompactionReport;
 use dubu_kimchi_core::llm::client::StreamDelta;
 use dubu_kimchi_core::orchestrator::state::UiEvent;
 use dubu_kimchi_core::runtime::artifacts::{SessionSnapshot, SessionSummary};
@@ -47,6 +48,20 @@ pub struct StartSessionReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptReq {
     pub prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactSessionReq {
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub deterministic: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactSessionResp {
+    pub session_id: String,
+    pub report: Option<CompactionReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

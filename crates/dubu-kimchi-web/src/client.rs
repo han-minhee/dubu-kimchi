@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::protocol::{
-    ArtifactEntry, PromptReq, RemoteEvent, ServerStatus, SessionDetail, SessionsListResp,
-    SettingsReq, StartSessionReq,
+    ArtifactEntry, CompactSessionReq, CompactSessionResp, PromptReq, RemoteEvent, ServerStatus,
+    SessionDetail, SessionsListResp, SettingsReq, StartSessionReq,
 };
 
 type HttpClient = Client<HttpConnector, Full<Bytes>>;
@@ -71,6 +71,15 @@ impl RemoteClient {
             )
             .await?;
         Ok(val["session_id"].as_str().unwrap_or(session_id).to_owned())
+    }
+
+    pub async fn compact_session(
+        &self,
+        session_id: &str,
+        req: &CompactSessionReq,
+    ) -> Result<CompactSessionResp> {
+        self.post_json(&format!("/api/sessions/{session_id}/compact"), req)
+            .await
     }
 
     pub async fn update_settings(&self, req: &SettingsReq) -> Result<Value> {
