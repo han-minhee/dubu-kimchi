@@ -419,6 +419,15 @@ impl LlmClient {
         req: ChatRequest<'_>,
         on_delta: Option<mpsc::UnboundedSender<StreamDelta>>,
     ) -> Result<ChatResponse> {
+        self.chat_completion_with_schema(req, on_delta, None).await
+    }
+
+    pub(crate) async fn chat_completion_with_schema(
+        &self,
+        req: ChatRequest<'_>,
+        on_delta: Option<mpsc::UnboundedSender<StreamDelta>>,
+        schema: Option<Value>,
+    ) -> Result<ChatResponse> {
         let base = req.endpoint.base_url.trim_end_matches('/');
         let url = format!("{base}/v1/chat/completions");
         let timeout = Duration::from_secs(req.budget.turn_timeout_secs.max(10));
@@ -433,7 +442,16 @@ impl LlmClient {
             .max(remaining_ctx.min(req.budget.min_output_headroom.saturating_mul(2)));
         let max_tokens = max_tokens.min(req.budget.target_context_tokens.max(1024));
 
-        let payload = build_chat_payload(&req, max_tokens);
+        let mut payload = build_chat_payload(&req, max_tokens);
+        if let Some(schema) = schema {
+            // llama.cpp must treat constrained output as the answer, including on
+            // chat templates that normally separate a reasoning prefix.
+            payload["reasoning_format"] = json!("none");
+            payload["response_format"] = json!({
+                "type": "json_schema",
+                "json_schema": {"name": "research", "schema": schema, "strict": true}
+            });
+        }
         let body_bytes = Bytes::from(serde_json::to_vec(&payload)?);
 
         let started = Instant::now();

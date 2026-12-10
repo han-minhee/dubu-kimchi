@@ -7,6 +7,6 @@ Pure-Rust Antigravity-class local-LLM coding agent harness.
 - Never silently mutate or truncate system prefixes; compact only at epoch boundaries via observation masking and append refreshed state tails after compaction.
 - Keep OpenAI-compatible tool calls paired with their executed results across replay and compaction. See [tool history](README.md#openai-compatible-tool-history).
 - Preserve failed swarm worktrees and worker changes for review. See the [swarm workflow](README.md#parallel-workers).
-- Research sessions use the read-only runner and validated public page reader. Keep source passages outside system messages. See [Deep Research](README.md#deep-research).
+- Research sessions use the read-only runner and validated public page reader. Keep source passages outside system messages and apply JSON response schemas only to research calls on supported backends. See [Deep Research](README.md#deep-research).
 - Verify changes with `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (`scripts/check.sh`).
 - Use the [OpenRouter smoke profile](README.md#openrouter-orchestration-smoke-test) with synthetic fixtures for hosted orchestration tests.

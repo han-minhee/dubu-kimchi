@@ -51,6 +51,7 @@ searxng_url = "http://127.0.0.1:8888"
 max_rounds = 3
 max_queries = 12
 max_pages = 20
+max_passage_chars = 4000
 ```
 
 ```bash
@@ -60,6 +61,8 @@ dubu-kimchi research --format json "What changed in the latest trials?"
 ```
 
 Select **Deep Research** in the browser, or enter `/research [--review-plan] <question>` in the local TUI, remote TUI, or REPL. Research starts immediately by default. With plan review enabled, approve the proposed queries, replace them with queries separated by `|`, or stop. The CLI review option requires a terminal.
+
+For llama.cpp, set the planner backend to `llama_cpp` to constrain research responses to JSON. Lower `max_passage_chars` on slow local models to limit how much text from each page reaches the planner.
 
 The runner searches again when the evidence leaves gaps. It stops when the question is covered, a configured limit is reached, or the session times out. PDFs and pages requiring JavaScript are skipped. The browser shows source links and offers a Markdown download. Find the saved report at `.dubu-kimchi/sessions/<id>/artifacts/research-report.md`. Reopen the result with `dubu-kimchi resume <id>` or `/resume <id>` in the REPL. Session details include the plan, queries, source passages, and progress.
 

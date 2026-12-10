@@ -3,7 +3,7 @@
 mod tests;
 mod web;
 
-use crate::config::Config;
+use crate::config::{BackendKind, Config};
 use crate::llm::client::{ChatRequest, LlmClient};
 use crate::runtime::{
     artifacts::{ArtifactStore, SessionSnapshot},
@@ -37,6 +37,7 @@ pub struct ResearchConfig {
     pub max_rounds: usize,
     pub max_queries: usize,
     pub max_pages: usize,
+    pub max_passage_chars: usize,
 }
 impl Default for ResearchConfig {
     fn default() -> Self {
@@ -45,6 +46,7 @@ impl Default for ResearchConfig {
             max_rounds: 3,
             max_queries: 12,
             max_pages: 20,
+            max_passage_chars: 4000,
         }
     }
 }
@@ -98,7 +100,10 @@ impl ResearchSession {
         ensure!(!question.trim().is_empty(), "enter a research question");
         let limits = &cfg.research;
         ensure!(
-            limits.max_pages > 0 && limits.max_queries > 0 && limits.max_rounds > 0,
+            limits.max_pages > 0
+                && limits.max_queries > 0
+                && limits.max_rounds > 0
+                && limits.max_passage_chars > 0,
             "research budgets must be positive"
         );
         let endpoint = web::http_url(&limits.searxng_url)
@@ -433,6 +438,34 @@ impl Draft {
     }
 }
 
+fn response_schema(instruction: &str) -> Value {
+    if instruction != REPORT {
+        return json!({"type":"array", "items":{"type":"string"}});
+    }
+    json!({
+        "type": "object",
+        "properties": {
+            "findings": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "heading": {"type": "string"},
+                        "text": {"type": "string"},
+                        "sources": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1}}
+                    },
+                    "required": ["heading", "text", "sources"],
+                    "additionalProperties": false
+                }
+            },
+            "limitations": {"type": "string"}
+        },
+        "required": ["findings", "limitations"],
+        "additionalProperties": false
+    })
+}
+
 trait Services {
     async fn preflight(&self) -> Result<()>;
     async fn model(&self, instruction: &str, input: Value) -> Result<String>;
@@ -467,10 +500,12 @@ impl Services for WebServices<'_> {
                 .saturating_sub(self.cfg.context_budget.min_output_headroom)
                 .saturating_mul(2)
                 / sources.len().max(1);
+            let cap = cap
+                .saturating_sub(256)
+                .min(self.cfg.research.max_passage_chars);
             for s in sources {
                 if let Some(p) = s["passage"].as_str() {
-                    s["passage"] =
-                        json!(p.chars().take(cap.saturating_sub(256)).collect::<String>());
+                    s["passage"] = json!(p.chars().take(cap).collect::<String>());
                 }
             }
         }
@@ -493,7 +528,14 @@ impl Services for WebServices<'_> {
             stream: false,
             thinking_override: None,
         };
-        Ok(self.client.chat_completion(req, None).await?.parsed.content)
+        let schema =
+            (endpoint.backend == BackendKind::LlamaCpp).then(|| response_schema(instruction));
+        Ok(self
+            .client
+            .chat_completion_with_schema(req, None, schema)
+            .await?
+            .parsed
+            .content)
     }
     async fn search(&self, base: &Url, q: &str) -> Result<Vec<web::ResultLink>> {
         web::search(base, q).await

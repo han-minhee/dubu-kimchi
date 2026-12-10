@@ -2,7 +2,7 @@
 
 Dubu Kimchi is a Rust coding-agent harness for local and OpenAI-compatible models.
 
-- [Deep research configuration, commands, and session API](README.md#deep-research)
+- [Deep research configuration, llama.cpp support, commands, and session API](README.md#deep-research)
 - [Project guide](README.md)
 - [Swarm configuration and result handling](README.md#parallel-workers)
 - [OpenAI-compatible tool history](README.md#openai-compatible-tool-history)
