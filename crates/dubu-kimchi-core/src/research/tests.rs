@@ -7,6 +7,7 @@ struct Fixture {
     queries: Mutex<Vec<String>>,
     bad_citation: bool,
     unreadable: bool,
+    crowded_first_query: bool,
 }
 
 impl Services for Fixture {
@@ -29,10 +30,10 @@ impl Services for Fixture {
     async fn search(&self, _: &Url, q: &str) -> Result<Vec<web::ResultLink>> {
         let mut queries = self.queries.lock().unwrap();
         queries.push(q.into());
-        let paths = if queries.len() == 1 {
-            vec!["one", "one#section", "pdf"]
-        } else {
-            vec!["one", "two"]
+        let paths = match (queries.len(), self.crowded_first_query) {
+            (1, true) => vec!["one", "noise"],
+            (1, false) => vec!["one", "one#section", "pdf"],
+            _ => vec!["one", "two"],
         };
         Ok(paths
             .into_iter()
@@ -69,6 +70,7 @@ fn setup() -> (tempfile::TempDir, ResearchSession, ResearchConfig, Fixture) {
             queries: Mutex::default(),
             bad_citation: false,
             unreadable: false,
+            crowded_first_query: false,
         },
     )
 }
@@ -115,6 +117,34 @@ async fn reviewed_plan_followup_and_saved_report() {
         report
     );
     assert!(report.contains("[2](<https://example.org/two>)"));
+}
+
+#[tokio::test]
+async fn first_round_leaves_room_for_followup_evidence() {
+    let (_dir, mut session, mut limits, mut fixture) = setup();
+    fixture.crowded_first_query = true;
+    limits.max_rounds = 2;
+    limits.max_queries = 2;
+    limits.max_pages = 2;
+    let (_tx, rx) = oneshot::channel();
+    session
+        .run_with(&fixture, &limits, Duration::from_secs(5), None, rx, |_| {})
+        .await
+        .unwrap();
+
+    assert_eq!(
+        session.state.queries,
+        ["original question", "contradictory finding"]
+    );
+    assert_eq!(
+        session
+            .state
+            .sources
+            .iter()
+            .map(|s| s.url.as_str())
+            .collect::<Vec<_>>(),
+        ["https://example.org/one", "https://example.org/two"]
+    );
 }
 
 #[tokio::test]

@@ -191,13 +191,17 @@ async fn read_with(
             passage.split_whitespace().count() >= 5,
             "no readable page text"
         );
-        return Ok((url, relevant_passages(&passage, query)));
+        return Ok((url, relevant_passages(&passage, query, 4000)));
     }
     bail!("too many redirects")
 }
 
 // Rank windows by distinct query terms, then restore their document order.
-fn relevant_passages(text: &str, query: &str) -> String {
+pub(super) fn relevant_passages(text: &str, query: &str, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let window = limit.min(800);
     let terms: HashSet<_> = query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.len() > 2)
@@ -205,7 +209,7 @@ fn relevant_passages(text: &str, query: &str) -> String {
         .collect();
     let chars = text.chars().collect::<Vec<_>>();
     let mut chunks = chars
-        .chunks(800)
+        .chunks(window)
         .enumerate()
         .map(|(index, chars)| {
             let passage = chars.iter().collect::<String>();
@@ -215,7 +219,7 @@ fn relevant_passages(text: &str, query: &str) -> String {
         })
         .collect::<Vec<_>>();
     chunks.sort_by_key(|(index, score, _)| (std::cmp::Reverse(*score), *index));
-    chunks.truncate(5);
+    chunks.truncate(limit.div_ceil(window));
     chunks.sort_by_key(|(index, _, _)| *index);
     let mut text = String::new();
     let mut previous = None;
@@ -226,7 +230,7 @@ fn relevant_passages(text: &str, query: &str) -> String {
         text.push_str(&passage);
         previous = Some(index);
     }
-    text
+    text.chars().take(limit).collect()
 }
 
 fn extract(raw: &str) -> String {
@@ -281,7 +285,7 @@ mod tests {
     #[test]
     fn retains_relevant_text_late_in_long_document() {
         let raw = format!("{} target discovery", "background ".repeat(1000));
-        assert!(relevant_passages(&raw, "target discovery").contains("target discovery"));
+        assert!(relevant_passages(&raw, "target discovery", 800).contains("target discovery"));
     }
 
     #[test]

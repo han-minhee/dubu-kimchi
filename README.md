@@ -64,7 +64,7 @@ Select **Deep Research** in the browser, or enter `/research [--review-plan] <qu
 
 For llama.cpp, set the planner backend to `llama_cpp` to constrain research responses to JSON. Lower `max_passage_chars` on slow local models to limit how much text from each page reaches the planner.
 
-The runner searches again when the evidence leaves gaps. It stops when the question is covered, a configured limit is reached, or the session times out. PDFs and pages requiring JavaScript are skipped. The browser shows source links and offers a Markdown download. Find the saved report at `.dubu-kimchi/sessions/<id>/artifacts/research-report.md`. Reopen the result with `dubu-kimchi resume <id>` or `/resume <id>` in the REPL. Session details include the plan, queries, source passages, and progress.
+The runner reserves part of the query and page budgets for later rounds. When it finds gaps, it schedules focused follow-up searches. It stops when the question is covered, a configured limit is reached, or the session times out. PDFs and pages requiring JavaScript are skipped. The browser shows source links and offers a Markdown download. Find the saved report at `.dubu-kimchi/sessions/<id>/artifacts/research-report.md`. Reopen the result with `dubu-kimchi resume <id>` or `/resume <id>` in the REPL. Session details include the plan, queries, source passages, and progress.
 
 Browser and remote TUI clients can disconnect and reopen a daemon-owned session. Use **Stop research** in the browser, `/stop` in the TUI, or Ctrl+C during a CLI or REPL run. Stopping preserves the evidence gathered so far.
 
