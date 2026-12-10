@@ -14,11 +14,23 @@ impl Services for Fixture {
     async fn preflight(&self) -> Result<()> {
         Ok(())
     }
-    async fn model(&self, instruction: &str, input: Value) -> Result<String> {
+    async fn model(
+        &self,
+        instruction: &str,
+        input: Value,
+        window_tokens: Option<usize>,
+    ) -> Result<String> {
         Ok(match instruction {
             PLAN => json!(["original question"]),
             GAPS if input["queries"].as_array().unwrap().len()==1=>json!(["contradictory finding"]),
             GAPS => json!([]),
+            REVIEW => {
+                let window = window_tokens.expect("evidence review window");
+                if window == 1536 {
+                    assert_eq!(input["previous_review"]["findings"][0]["text"], "Reviewed with 512 tokens.");
+                }
+                json!({"findings":[{"heading":"Evidence","text":format!("Reviewed with {window} tokens."),"sources":[1]}],"limitations":"Small samples."})
+            }
             REPORT => {
                 let mut ids=input["sources"].as_array().unwrap().iter().map(|s|s["id"].clone()).collect::<Vec<_>>();
                 if self.bad_citation{ids.push(json!(99));}
@@ -110,6 +122,15 @@ async fn reviewed_plan_followup_and_saved_report() {
         .research
         .unwrap();
     assert_eq!(restored.sources.len(), 2);
+    assert_eq!(
+        restored
+            .reviews
+            .iter()
+            .map(|r| r.window_tokens)
+            .collect::<Vec<_>>(),
+        [512, 1536]
+    );
+    assert_eq!(restored.reviews[1].notes.findings[0].sources, [1]);
     assert_eq!(restored.plan, ["edited question"]);
     assert_eq!(restored.report.as_deref(), Some(report.as_str()));
     assert_eq!(
@@ -186,8 +207,8 @@ async fn cancel_preserves_evidence() {
         async fn preflight(&self) -> Result<()> {
             Ok(())
         }
-        async fn model(&self, i: &str, v: Value) -> Result<String> {
-            self.0.model(i, v).await
+        async fn model(&self, i: &str, v: Value, window: Option<usize>) -> Result<String> {
+            self.0.model(i, v, window).await
         }
         async fn search(&self, u: &Url, q: &str) -> Result<Vec<web::ResultLink>> {
             self.0.search(u, q).await

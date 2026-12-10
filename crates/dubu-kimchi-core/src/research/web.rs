@@ -191,7 +191,8 @@ async fn read_with(
             passage.split_whitespace().count() >= 5,
             "no readable page text"
         );
-        return Ok((url, relevant_passages(&passage, query, 4000)));
+        // Keep a larger evidence reserve for later passes with different questions.
+        return Ok((url, relevant_passages(&passage, query, 16_000)));
     }
     bail!("too many redirects")
 }
@@ -201,20 +202,27 @@ pub(super) fn relevant_passages(text: &str, query: &str, limit: usize) -> String
     if limit == 0 {
         return String::new();
     }
+    let chars = text.chars().collect::<Vec<_>>();
+    if chars.len() <= limit {
+        return text.to_owned();
+    }
     let window = limit.min(800);
     let terms: HashSet<_> = query
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|w| w.len() > 2)
         .map(str::to_lowercase)
         .collect();
-    let chars = text.chars().collect::<Vec<_>>();
     let mut chunks = chars
         .chunks(window)
         .enumerate()
         .map(|(index, chars)| {
             let passage = chars.iter().collect::<String>();
             let lower = passage.to_lowercase();
-            let score = terms.iter().filter(|term| lower.contains(*term)).count();
+            let score: usize = terms
+                .iter()
+                .filter(|term| lower.contains(*term))
+                .map(|term| if term.contains('_') { 4 } else { 1 })
+                .sum();
             (index, score, passage)
         })
         .collect::<Vec<_>>();
