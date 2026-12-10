@@ -36,42 +36,50 @@ cargo run -p dubu-kimchi-cli -- repl --config dubu-kimchi.toml
 cargo run -p dubu-kimchi-cli -- run "Add unit tests for parser" --format json
 ```
 
-### Parallel workers
-
-Use a TOML spec to assign independent tasks to separate Git worktrees.
-
-```toml
-[[tasks]]
-id = "notes"
-prompt = "Create release-notes.txt with a one-line summary and submit its path as file."
-output_schema = {type = "object", required = ["file"], properties = {file = {type = "string"}}}
-```
-
-```sh
-cargo run -p dubu-kimchi-cli -- swarm --spec swarm.toml --format json
-```
-
-Kimchi prints every worker outcome and exits with status 1 if any worker
-fails. Use each reported `worktree_path` to review or recover its edits.
-With `cleanup_worktrees = true`, Kimchi removes clean successful worktrees.
-Failed worktrees and worktrees with Git changes stay on disk.
-
-Set `[swarm] worker_tools = ["fs_read", "fs_edit"]` in your Kimchi config
-to give small local models a narrower frozen tool catalog. Workers also
-receive `enter_plan_mode`, `exit_plan_mode`, and `submit_results`.
-Omit `worker_tools` to use the default worker catalog.
-
-### OpenAI-compatible tool history
-
-With the `open_ai_compat` backend, Kimchi replays executed native and tagged
-calls in an assistant message followed by their matching tool results.
-Compaction keeps each replayed call with its result. Results saved by older
-versions without call arguments replay as labeled text.
-
 Set `native_tools = true` on an `open_ai_compat` endpoint to forward canonical
 OpenAI function `tools` schemas to providers that require them, and configure
 `max_rate_limit_retries` / `max_retry_delay_secs` to bound automatic retries on
 transient `429` / `5xx` responses (while failing fast on hard quota errors).
+
+### OpenRouter orchestration smoke test
+
+The [smoke profile](dubu-kimchi.openrouter.example.toml) uses Flint 1.1
+for PLAN and RECOVER, Particle-1 for EXEC, and Gemma 4 31B for swarm workers.
+All three IDs select OpenRouter's free variants. Switch the executor and
+swarm model IDs in a copy of the profile to try Gemma in EXEC.
+
+Set `OPENROUTER_API_KEY` in the adapter's environment, then start the
+loopback HTTPS adapter with Python 3.11 or newer. The adapter checks the
+model IDs and pricing against OpenRouter's catalog at startup.
+
+```sh
+python scripts/openrouter-smoke-proxy.py dubu-kimchi.openrouter.example.toml
+```
+
+In another terminal, run the CLI against a scratch directory with a
+synthetic `marker.txt`. Use the same config file for the adapter and CLI.
+
+```sh
+cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.openrouter.example.toml preflight
+cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.openrouter.example.toml --workdir <scratch-dir> run "In PLAN, read marker.txt and submit its token in the plan. In EXEC, call task_complete with that token."
+```
+
+Inspect the `PLAN -> EXEC` event and the final summary for the marker.
+Free-tier provider limits can return HTTP 429.
+
+To test a swarm worker, use a synthetic Git repository with an initial commit.
+Save this specification as `smoke-swarm.toml`.
+
+```toml
+[[tasks]]
+id = "schema-check"
+prompt = "Call submit_results with a results object containing marker = KIMCHI_SWARM."
+output_schema = { type = "object", required = ["marker"], properties = { marker = { type = "string", enum = ["KIMCHI_SWARM"] } } }
+```
+
+```sh
+cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.openrouter.example.toml --workdir <scratch-git-repo> swarm --spec smoke-swarm.toml
+```
 
 ### TUI Keybindings
 

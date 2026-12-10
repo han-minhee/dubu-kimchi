@@ -478,6 +478,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_flint_tagged_arguments_and_rejects_incomplete_pairs() {
+        let valid = "<tool_call>fs_read<arg_key>path</arg_key><arg_value>marker.txt</arg_value><arg_key>start_line</arg_key><arg_value>1</arg_value></tool_call>";
+        let parsed = parse_assistant_turn(valid, None, &[], Some("stop"));
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "fs_read");
+        assert_eq!(
+            parsed.tool_calls[0].arguments,
+            json!({"path": "marker.txt", "start_line": 1})
+        );
+        assert!(!parsed.truncated_tool_call);
+
+        let invalid = "<tool_call>fs_read<arg_key>path</arg_key><arg_value>marker.txt</tool_call>";
+        let parsed = parse_assistant_turn(invalid, None, &[], Some("stop"));
+        assert!(parsed.tool_calls.is_empty());
+        assert!(parsed.truncated_tool_call);
+    }
+
+    #[test]
     fn detects_severed_tool_call_on_length() {
         let raw = "<think>writing edit</think><tool_call>\n{\"name\":\"fs_edit\",\"arguments\":{\"path\":";
         let parsed = parse_assistant_turn(raw, None, &[], Some("length"));
