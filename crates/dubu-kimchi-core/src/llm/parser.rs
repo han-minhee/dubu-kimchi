@@ -67,14 +67,24 @@ pub fn parse_assistant_turn(
 
     for (idx, block) in tool_blocks.into_iter().enumerate() {
         let trimmed = block.trim();
-        if !trimmed.starts_with('{') && trimmed.contains("<function=") {
-            let xml_calls = parse_xml_function_calls(trimmed, idx);
-            if xml_calls.is_empty() {
-                truncated_tool_call = true;
-            } else {
-                tool_calls.extend(xml_calls);
+        if !trimmed.starts_with('{') {
+            if trimmed.contains("<function=") {
+                let xml_calls = parse_xml_function_calls(trimmed, idx);
+                if xml_calls.is_empty() {
+                    truncated_tool_call = true;
+                } else {
+                    tool_calls.extend(xml_calls);
+                }
+                continue;
             }
-            continue;
+            if trimmed.contains("<arg_key>") {
+                if let Some(call) = parse_arg_key_tool_call(trimmed, idx) {
+                    tool_calls.push(call);
+                } else {
+                    truncated_tool_call = true;
+                }
+                continue;
+            }
         }
         match serde_json::from_str::<Value>(trimmed) {
             Ok(val) => {
@@ -106,7 +116,9 @@ pub fn parse_assistant_turn(
 
     if finish_reason == Some("length")
         && tool_calls.is_empty()
-        && (raw_content.contains("<tool_call>") || raw_content.contains("<function="))
+        && (raw_content.contains("<tool_call>")
+            || raw_content.contains("<function=")
+            || raw_content.contains("<arg_key>"))
     {
         truncated_tool_call = true;
     }
@@ -307,6 +319,58 @@ fn parse_xml_function_calls(input: &str, base_idx: usize) -> Vec<ToolInvocation>
     out
 }
 
+fn parse_arg_key_tool_call(input: &str, base_idx: usize) -> Option<ToolInvocation> {
+    const KEY_OPEN: &str = "<arg_key>";
+    const KEY_CLOSE: &str = "</arg_key>";
+    const VAL_OPEN: &str = "<arg_value>";
+    const VAL_CLOSE: &str = "</arg_value>";
+
+    let first_key = input.find(KEY_OPEN)?;
+    let fn_name = input[..first_key].trim();
+    if fn_name.is_empty() {
+        return None;
+    }
+
+    let mut args = serde_json::Map::new();
+    let mut rest = &input[first_key..];
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let after_key_open = rest.strip_prefix(KEY_OPEN)?;
+        let key_end = after_key_open.find(KEY_CLOSE)?;
+        let key = after_key_open[..key_end].trim().to_owned();
+        if key.is_empty() {
+            return None;
+        }
+        let after_key_close = after_key_open[key_end + KEY_CLOSE.len()..].trim_start();
+        let after_val_open = after_key_close.strip_prefix(VAL_OPEN)?;
+        let val_end = after_val_open.find(VAL_CLOSE)?;
+        let raw_val = &after_val_open[..val_end];
+        args.insert(key, parse_xml_param_value(raw_val));
+        rest = &after_val_open[val_end + VAL_CLOSE.len()..];
+    }
+
+    if args.is_empty() {
+        return None;
+    }
+    let arguments = if args.len() == 1 && args.contains_key("arguments") {
+        match args.remove("arguments") {
+            Some(Value::Object(inner)) => Value::Object(inner),
+            _ => return None,
+        }
+    } else {
+        Value::Object(args)
+    };
+
+    Some(ToolInvocation {
+        id: format!("call_argkey_{base_idx}"),
+        name: fn_name.to_owned(),
+        arguments,
+    })
+}
+
 fn parse_xml_param_value(raw: &str) -> Value {
     let mut s = raw
         .strip_prefix("\r\n")
@@ -444,5 +508,34 @@ mod tests {
         assert!(parsed.is_empty);
         assert!(!parsed.truncated_tool_call);
         assert!(parsed.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn parses_glm_arg_key_tool_calls_and_unwraps_arguments() {
+        let wrapped = r#"Writing file now.<tool_call>fs_edit<arg_key>arguments</arg_key><arg_value>{"path":"app.mjs","strategy":"full_rewrite","content":"export {};"}</arg_value></tool_call>"#;
+        let parsed = parse_assistant_turn(wrapped, None, &[], Some("stop"));
+        assert!(!parsed.truncated_tool_call);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "fs_edit");
+        assert_eq!(
+            parsed.tool_calls[0].arguments,
+            json!({"path": "app.mjs", "strategy": "full_rewrite", "content": "export {};"})
+        );
+
+        let multi_key = "<tool_call>exit_plan_mode<arg_key>goal</arg_key><arg_value>Write app.mjs</arg_value><arg_key>plan</arg_key><arg_value>1. Write file</arg_value></tool_call>";
+        let parsed_mk = parse_assistant_turn(multi_key, None, &[], Some("stop"));
+        assert!(!parsed_mk.truncated_tool_call);
+        assert_eq!(parsed_mk.tool_calls.len(), 1);
+        assert_eq!(parsed_mk.tool_calls[0].name, "exit_plan_mode");
+        assert_eq!(
+            parsed_mk.tool_calls[0].arguments,
+            json!({"goal": "Write app.mjs", "plan": "1. Write file"})
+        );
+
+        let truncated =
+            "<tool_call>fs_edit<arg_key>arguments</arg_key><arg_value>{\"path\":\"app.mjs\"";
+        let parsed_tr = parse_assistant_turn(truncated, None, &[], Some("length"));
+        assert!(parsed_tr.truncated_tool_call);
+        assert!(parsed_tr.tool_calls.is_empty());
     }
 }

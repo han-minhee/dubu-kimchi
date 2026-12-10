@@ -68,6 +68,11 @@ calls in an assistant message followed by their matching tool results.
 Compaction keeps each replayed call with its result. Results saved by older
 versions without call arguments replay as labeled text.
 
+Set `native_tools = true` on an `open_ai_compat` endpoint to forward canonical
+OpenAI function `tools` schemas to providers that require them, and configure
+`max_rate_limit_retries` / `max_retry_delay_secs` to bound automatic retries on
+transient `429` / `5xx` responses (while failing fast on hard quota errors).
+
 ### TUI Keybindings
 
 - `Tab`: Cycle focus (`Prompt` -> `Sessions` -> `Chat` -> `Auxiliary`)

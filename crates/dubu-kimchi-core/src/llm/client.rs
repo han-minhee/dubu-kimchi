@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::config::{BackendKind, ContextBudget, EndpointSpec, ThinkingEffort};
+use crate::llm::canonical::canonicalize_value;
 use crate::llm::grammar::{build_llamacpp_gbnf, build_vllm_structural_tags};
 use crate::llm::parser::{ParsedTurn, RawNativeToolCall, parse_assistant_turn};
 use crate::types::{ChatMessage, ToolSpec};
@@ -302,46 +303,90 @@ impl LlmClient {
         let payload = build_chat_payload(&req, max_tokens);
         let body_bytes = Bytes::from(serde_json::to_vec(&payload)?);
 
-        let mut builder = Request::builder()
-            .method(Method::POST)
-            .uri(&url)
-            .header("content-type", "application/json")
-            .header(
-                "accept",
-                if req.stream {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                },
-            );
-        if let Some(ref key) = req.endpoint.api_key {
-            builder = builder.header("authorization", format!("Bearer {key}"));
-        }
-        let http_req = builder.body(Full::new(body_bytes))?;
-
         let started = Instant::now();
-        let resp = tokio::time::timeout(timeout, self.http.request(http_req))
-            .await
-            .with_context(|| format!("chat_completion timed out connecting to {url}"))??;
-        let status = resp.status();
-        if !status.is_success() {
-            let err_bytes = resp.into_body().collect().await?.to_bytes();
-            let err_text = String::from_utf8_lossy(&err_bytes);
-            bail!("LLM endpoint {url} returned HTTP {status}: {err_text}");
-        }
+        let max_attempts = req.endpoint.max_rate_limit_retries.saturating_add(1);
+        for attempt in 0..max_attempts {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                bail!(
+                    "chat_completion timed out before attempt {} to {url}",
+                    attempt + 1
+                );
+            }
 
-        if req.stream {
-            self.consume_sse_response(resp, started, timeout, on_delta)
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri(&url)
+                .header("content-type", "application/json")
+                .header(
+                    "accept",
+                    if req.stream {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    },
+                );
+            if let Some(ref key) = req.endpoint.api_key {
+                builder = builder.header("authorization", format!("Bearer {key}"));
+            }
+            let http_req = builder.body(Full::new(body_bytes.clone()))?;
+
+            let resp = tokio::time::timeout(remaining, self.http.request(http_req))
                 .await
-        } else {
-            let body = tokio::time::timeout(timeout, resp.into_body().collect())
+                .with_context(|| format!("chat_completion timed out connecting to {url}"))??;
+            let status = resp.status();
+            if !status.is_success() {
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let err_bytes = tokio::time::timeout(
+                    timeout
+                        .saturating_sub(started.elapsed())
+                        .max(Duration::from_secs(1)),
+                    resp.into_body().collect(),
+                )
+                .await
+                .with_context(|| format!("chat_completion error body read timed out for {url}"))??
+                .to_bytes();
+                let err_text = String::from_utf8_lossy(&err_bytes);
+                if attempt + 1 < max_attempts
+                    && let Some(delay) = classify_http_retry(
+                        status,
+                        retry_after.as_deref(),
+                        &err_text,
+                        attempt,
+                        req.endpoint.max_retry_delay_secs,
+                    )
+                    && started.elapsed() + delay < timeout
+                {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    continue;
+                }
+                bail!("LLM endpoint {url} returned HTTP {status}: {err_text}");
+            }
+
+            if req.stream {
+                return self
+                    .consume_sse_response(resp, started, timeout, on_delta)
+                    .await;
+            }
+            let remaining_after = timeout
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_secs(1));
+            let body = tokio::time::timeout(remaining_after, resp.into_body().collect())
                 .await
                 .with_context(|| format!("chat_completion body read timed out for {url}"))??
                 .to_bytes();
             let val: Value = serde_json::from_slice(&body)
                 .with_context(|| "invalid JSON from /v1/chat/completions")?;
-            parse_non_streaming_response(&val, started.elapsed().as_millis() as u64)
+            return parse_non_streaming_response(&val, started.elapsed().as_millis() as u64);
         }
+
+        unreachable!("chat_completion retry loop always returns or bails")
     }
 
     async fn consume_sse_response(
@@ -664,10 +709,70 @@ fn build_chat_payload(req: &ChatRequest<'_>, max_tokens: usize) -> Value {
                 Value::String(effort.as_str().to_owned()),
             );
         }
-        BackendKind::OpenAiCompat => {}
+        BackendKind::OpenAiCompat => {
+            if req.endpoint.native_tools && !req.allowed_tools.is_empty() {
+                let mut tools: Vec<&ToolSpec> = req.allowed_tools.to_vec();
+                tools.sort_by(|a, b| a.name.cmp(&b.name));
+                let openai_tools: Vec<Value> = tools
+                    .into_iter()
+                    .map(|spec| {
+                        json!({
+                            "type": "function",
+                            "function": {
+                                "name": spec.name,
+                                "description": spec.description,
+                                "parameters": canonicalize_value(&spec.parameters),
+                            }
+                        })
+                    })
+                    .collect();
+                root.insert("tools".to_owned(), Value::Array(openai_tools));
+            }
+        }
     }
 
     Value::Object(root)
+}
+
+fn classify_http_retry(
+    status: StatusCode,
+    retry_after_header: Option<&str>,
+    body: &str,
+    attempt: usize,
+    max_delay_secs: u64,
+) -> Option<Duration> {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let lower = body.to_ascii_lowercase();
+        if lower.contains("openrouter_free_tier_daily")
+            || lower.contains("free-models-per-day")
+            || lower.contains("insufficient_quota")
+            || lower.contains("daily quota")
+            || lower.contains("quota exceeded")
+        {
+            return None;
+        }
+        let header_secs = retry_after_header
+            .map(str::trim)
+            .and_then(|s| s.parse::<u64>().ok());
+        let body_secs = serde_json::from_str::<Value>(body).ok().and_then(|v| {
+            let meta = v.get("error").and_then(|e| e.get("metadata"))?;
+            meta.get("retry_after_seconds")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    meta.get("retry_after_seconds")
+                        .and_then(Value::as_f64)
+                        .map(|f| f.ceil().max(0.0) as u64)
+                })
+        });
+        let backoff_secs = 1u64 << (attempt.min(4) + 1);
+        let secs = header_secs.or(body_secs).unwrap_or(backoff_secs);
+        return Some(Duration::from_secs(secs.min(max_delay_secs)));
+    }
+    if matches!(status.as_u16(), 502 | 503 | 529) {
+        let backoff_secs = 1u64 << (attempt.min(4) + 1);
+        return Some(Duration::from_secs(backoff_secs.min(max_delay_secs)));
+    }
+    None
 }
 
 fn parse_non_streaming_response(val: &Value, latency_ms: u64) -> Result<ChatResponse> {
@@ -780,4 +885,100 @@ fn extract_ollama_num_ctx(show_val: &Value) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::RiskTier;
+
+    #[test]
+    fn classify_http_retry_distinguishes_transient_429_from_daily_quota() {
+        let upstream_429 = r#"{"error":{"code":429,"metadata":{"limit_source":"upstream_provider_shared_pool","retry_after_seconds":60}}}"#;
+        assert_eq!(
+            classify_http_retry(StatusCode::TOO_MANY_REQUESTS, None, upstream_429, 0, 15),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            classify_http_retry(StatusCode::TOO_MANY_REQUESTS, Some("4"), "{}", 0, 15),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            classify_http_retry(StatusCode::TOO_MANY_REQUESTS, None, "{}", 1, 15),
+            Some(Duration::from_secs(4))
+        );
+
+        let daily_429 = r#"{"error":{"message":"Rate limit exceeded: free-models-per-day.","code":429,"metadata":{"limit_source":"openrouter_free_tier_daily"}}}"#;
+        assert_eq!(
+            classify_http_retry(StatusCode::TOO_MANY_REQUESTS, None, daily_429, 0, 15),
+            None
+        );
+
+        assert_eq!(
+            classify_http_retry(StatusCode::BAD_GATEWAY, None, "bad gateway", 0, 15),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            classify_http_retry(StatusCode::BAD_REQUEST, None, "bad request", 0, 15),
+            None
+        );
+    }
+
+    #[test]
+    fn openai_compat_payload_includes_tools_only_when_native_tools_enabled() {
+        let spec_b = ToolSpec {
+            name: "z_tool".to_owned(),
+            description: "Second".to_owned(),
+            parameters: json!({"type": "object", "properties": {"b": {"type": "string"}, "a": {"type": "number"}}}),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![crate::types::Phase::Exec],
+        };
+        let spec_a = ToolSpec {
+            name: "a_tool".to_owned(),
+            description: "First".to_owned(),
+            parameters: json!({"type": "object", "properties": {}}),
+            risk_tier: RiskTier::Tier1ReadOnly,
+            allowed_phases: vec![crate::types::Phase::Exec],
+        };
+        let allowed = vec![&spec_b, &spec_a];
+        let budget = ContextBudget::default();
+        let msgs = vec![ChatMessage::user("hi")];
+
+        let mut endpoint = EndpointSpec {
+            backend: BackendKind::OpenAiCompat,
+            native_tools: false,
+            ..EndpointSpec::default()
+        };
+        let payload_off = build_chat_payload(
+            &ChatRequest {
+                endpoint: &endpoint,
+                messages: &msgs,
+                allowed_tools: &allowed,
+                budget: &budget,
+                estimated_prompt_tokens: 100,
+                stream: false,
+                thinking_override: None,
+            },
+            1024,
+        );
+        assert!(payload_off.get("tools").is_none());
+
+        endpoint.native_tools = true;
+        let payload_on = build_chat_payload(
+            &ChatRequest {
+                endpoint: &endpoint,
+                messages: &msgs,
+                allowed_tools: &allowed,
+                budget: &budget,
+                estimated_prompt_tokens: 100,
+                stream: false,
+                thinking_override: None,
+            },
+            1024,
+        );
+        let tools = payload_on["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["function"]["name"], "a_tool");
+        assert_eq!(tools[1]["function"]["name"], "z_tool");
+    }
 }

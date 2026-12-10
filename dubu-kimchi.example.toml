@@ -10,6 +10,9 @@ base_url = "http://127.0.0.1:8000"
 model = "Qwen/Qwen3.5-35B-A3B"
 thinking_effort = "high"
 use_structural_tags = true
+native_tools = false
+max_rate_limit_retries = 2
+max_retry_delay_secs = 15
 temperature = 0.0
 
 [executor]

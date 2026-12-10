@@ -89,6 +89,9 @@ pub struct EndpointSpec {
     pub api_key: Option<String>,
     pub thinking_effort: ThinkingEffort,
     pub use_structural_tags: bool,
+    pub native_tools: bool,
+    pub max_rate_limit_retries: usize,
+    pub max_retry_delay_secs: u64,
     pub temperature: f32,
 }
 
@@ -101,6 +104,9 @@ impl Default for EndpointSpec {
             api_key: None,
             thinking_effort: ThinkingEffort::High,
             use_structural_tags: true,
+            native_tools: false,
+            max_rate_limit_retries: 2,
+            max_retry_delay_secs: 15,
             temperature: 0.0,
         }
     }

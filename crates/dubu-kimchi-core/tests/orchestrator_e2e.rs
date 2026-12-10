@@ -680,3 +680,292 @@ async fn stage6_benchmark_alternates_profiles_and_computes_metrics() {
     assert!(md.contains("single_adaptive"));
     assert!(md.contains("baseline"));
 }
+
+#[tokio::test]
+async fn openai_compat_retries_transient_429_and_fails_fast_on_daily_quota() {
+    let dir = tempdir().expect("tempdir");
+    init_temp_git_repo(dir.path()).await;
+
+    let transient_state = MockLlmState::new(32768);
+    transient_state.push_reply(MockReply::ErrorJson(
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        json!({
+            "error": {
+                "code": 429,
+                "metadata": {
+                    "limit_source": "upstream_provider_shared_pool",
+                    "retry_after_seconds": 60
+                }
+            }
+        }),
+    ));
+    transient_state.push_reply(MockReply::Text {
+        content: r#"<tool_call>{"name":"task_complete","arguments":{"summary":"Recovered after transient 429."}}</tool_call>"#.to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 200,
+        cached_tokens: 0,
+        completion_tokens: 15,
+    });
+
+    let srv_ok = start_mock_server(Arc::clone(&transient_state)).await;
+    let mut cfg = Config::default();
+    cfg.planner.backend = BackendKind::OpenAiCompat;
+    cfg.planner.base_url = srv_ok.base_url.clone();
+    cfg.planner.max_rate_limit_retries = 2;
+    cfg.planner.max_retry_delay_secs = 0;
+    cfg.executor = cfg.planner.clone();
+
+    let mut orch = Orchestrator::create(
+        cfg,
+        dir.path(),
+        Arc::new(StaticTestApprover { allow_tier3: false }),
+        OrchestratorOptions {
+            start_phase: Phase::Exec,
+            stream: false,
+            ..OrchestratorOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let outcome = orch
+        .run_task("Complete after transient 429", None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.final_phase, Phase::Done);
+    assert_eq!(transient_state.chat_requests().len(), 2);
+
+    let daily_state = MockLlmState::new(32768);
+    daily_state.push_reply(MockReply::ErrorJson(
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        json!({
+            "error": {
+                "message": "Rate limit exceeded: free-models-per-day",
+                "code": 429,
+                "metadata": {
+                    "limit_source": "openrouter_free_tier_daily"
+                }
+            }
+        }),
+    ));
+    daily_state.push_reply(MockReply::Text {
+        content: r#"<tool_call>{"name":"task_complete","arguments":{"summary":"Should not be reached."}}</tool_call>"#.to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 200,
+        cached_tokens: 0,
+        completion_tokens: 15,
+    });
+
+    let srv_daily = start_mock_server(Arc::clone(&daily_state)).await;
+    let mut daily_cfg = Config::default();
+    daily_cfg.planner.backend = BackendKind::OpenAiCompat;
+    daily_cfg.planner.base_url = srv_daily.base_url.clone();
+    daily_cfg.planner.max_rate_limit_retries = 2;
+    daily_cfg.planner.max_retry_delay_secs = 0;
+    daily_cfg.executor = daily_cfg.planner.clone();
+
+    let mut daily_orch = Orchestrator::create(
+        daily_cfg,
+        dir.path(),
+        Arc::new(StaticTestApprover { allow_tier3: false }),
+        OrchestratorOptions {
+            start_phase: Phase::Exec,
+            stream: false,
+            ..OrchestratorOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let err = daily_orch
+        .run_task("Should fail fast on daily limit", None)
+        .await
+        .expect_err("daily quota 429 must fail fast");
+    assert!(err.to_string().contains("429"));
+    assert_eq!(daily_state.chat_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn openai_compat_native_tools_sends_tools_schema_and_executes_native_calls() {
+    let dir = tempdir().expect("tempdir");
+    init_temp_git_repo(dir.path()).await;
+
+    let state = MockLlmState::new(32768);
+    state.push_reply(MockReply::Json(json!({
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_native_edit",
+                    "type": "function",
+                    "function": {
+                        "name": "fs_edit",
+                        "arguments": r#"{"path":"note.txt","strategy":"full_rewrite","content":"hello native\n"}"#
+                    }
+                }]
+            }
+        }]
+    })));
+    state.push_reply(MockReply::Json(json!({
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_native_done",
+                    "type": "function",
+                    "function": {
+                        "name": "task_complete",
+                        "arguments": r#"{"summary":"Wrote note.txt via native tool call."}"#
+                    }
+                }]
+            }
+        }]
+    })));
+
+    let srv = start_mock_server(Arc::clone(&state)).await;
+    let mut cfg = Config::default();
+    cfg.planner.backend = BackendKind::OpenAiCompat;
+    cfg.planner.base_url = srv.base_url.clone();
+    cfg.planner.native_tools = true;
+    cfg.executor = cfg.planner.clone();
+
+    let mut orch = Orchestrator::create(
+        cfg,
+        dir.path(),
+        Arc::new(StaticTestApprover { allow_tier3: false }),
+        OrchestratorOptions {
+            start_phase: Phase::Exec,
+            stream: false,
+            ..OrchestratorOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let outcome = orch.run_task("Write note.txt", None).await.unwrap();
+    assert_eq!(outcome.final_phase, Phase::Done);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        "hello native\n"
+    );
+
+    let reqs = state.chat_requests();
+    let tools = reqs[0]["tools"].as_array().expect("native tools array");
+    assert!(tools.iter().any(|t| t["function"]["name"] == "fs_edit"));
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["function"]["name"] == "task_complete")
+    );
+}
+
+#[tokio::test]
+async fn empty_length_turn_warns_about_reasoning_budget_before_recovery() {
+    let dir = tempdir().expect("tempdir");
+    init_temp_git_repo(dir.path()).await;
+
+    let state = MockLlmState::new(32768);
+    state.push_reply(MockReply::Text {
+        content: String::new(),
+        reasoning: Some(
+            "Very long internal reasoning that consumed all output tokens...".to_owned(),
+        ),
+        finish_reason: "length".to_owned(),
+        prompt_tokens: 400,
+        cached_tokens: 0,
+        completion_tokens: 4096,
+    });
+    state.push_reply(MockReply::Text {
+        content: r#"<tool_call>{"name":"task_complete","arguments":{"summary":"Recovered concisely."}}</tool_call>"#.to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 500,
+        cached_tokens: 300,
+        completion_tokens: 20,
+    });
+
+    let srv = start_mock_server(Arc::clone(&state)).await;
+    let mut cfg = Config::default();
+    cfg.planner.backend = BackendKind::OpenAiCompat;
+    cfg.planner.base_url = srv.base_url.clone();
+    cfg.executor = cfg.planner.clone();
+    cfg.context_budget.max_turns = 4;
+
+    let mut orch = Orchestrator::create(
+        cfg,
+        dir.path(),
+        Arc::new(StaticTestApprover { allow_tier3: false }),
+        OrchestratorOptions {
+            start_phase: Phase::Exec,
+            stream: false,
+            ..OrchestratorOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let outcome = orch.run_task("Finish cleanly", None).await.unwrap();
+    assert_eq!(outcome.final_phase, Phase::Done);
+    assert_eq!(outcome.stats.empty_turns, 1);
+
+    let reqs = state.chat_requests();
+    assert_eq!(reqs.len(), 2);
+    let second_msgs = reqs[1]["messages"].as_array().unwrap();
+    assert!(second_msgs.iter().any(|m| {
+        m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("exhausted the output token limit during reasoning"))
+    }));
+}
+
+#[tokio::test]
+async fn orchestrator_executes_flint_arg_key_tool_calls() {
+    let dir = tempdir().expect("tempdir");
+    init_temp_git_repo(dir.path()).await;
+
+    let state = MockLlmState::new(32768);
+    state.push_reply(MockReply::Text {
+        content: r#"<tool_call>fs_edit<arg_key>arguments</arg_key><arg_value>{"path":"flint.txt","strategy":"full_rewrite","content":"from flint\n"}</arg_value></tool_call>"#.to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 300,
+        cached_tokens: 0,
+        completion_tokens: 25,
+    });
+    state.push_reply(MockReply::Text {
+        content: "<tool_call>task_complete<arg_key>summary</arg_key><arg_value>Flint done</arg_value></tool_call>".to_owned(),
+        reasoning: None,
+        finish_reason: "stop".to_owned(),
+        prompt_tokens: 350,
+        cached_tokens: 250,
+        completion_tokens: 15,
+    });
+
+    let srv = start_mock_server(Arc::clone(&state)).await;
+    let mut cfg = Config::default();
+    cfg.planner.backend = BackendKind::OpenAiCompat;
+    cfg.planner.base_url = srv.base_url.clone();
+    cfg.executor = cfg.planner.clone();
+
+    let mut orch = Orchestrator::create(
+        cfg,
+        dir.path(),
+        Arc::new(StaticTestApprover { allow_tier3: false }),
+        OrchestratorOptions {
+            start_phase: Phase::Exec,
+            stream: false,
+            ..OrchestratorOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let outcome = orch.run_task("Write flint.txt", None).await.unwrap();
+    assert_eq!(outcome.final_phase, Phase::Done);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("flint.txt")).unwrap(),
+        "from flint\n"
+    );
+}

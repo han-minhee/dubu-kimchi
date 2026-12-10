@@ -461,6 +461,7 @@ impl Orchestrator {
         let mut consecutive_test_failures = 0usize;
         let mut consecutive_empty_turns = 0usize;
         let mut recoveries_used = 0usize;
+        let mut adaptive_thinking: Option<ThinkingEffort> = None;
         let mut plan_review_due = false;
         let mut plan_review_notice_sent = false;
         let mut final_summary = String::new();
@@ -574,9 +575,8 @@ impl Orchestrator {
             }
 
             let (role, endpoint) = self.endpoint_for_phase(self.phase);
-            let thinking = self
-                .options
-                .thinking_override
+            let thinking = adaptive_thinking
+                .or(self.options.thinking_override)
                 .unwrap_or(endpoint.thinking_effort);
 
             if let Some(swap) = self.residency.ensure_active(role).await? {
@@ -699,7 +699,12 @@ impl Orchestrator {
                 // Stall taxonomy mitigation 2: empty reasoning turns
                 self.trace.stats.empty_turns += 1;
                 consecutive_empty_turns += 1;
-                let msg = "Warning: empty response with no visible text or tool call. Either invoke an allowed tool or summarize your result.";
+                let msg = if resp.finish_reason.as_deref() == Some("length") {
+                    adaptive_thinking = Some(step_down_thinking(thinking));
+                    "Warning: your previous turn exhausted the output token limit during reasoning before producing any text or tool call. Keep reasoning brief and emit the required tool call immediately."
+                } else {
+                    "Warning: empty response with no visible text or tool call. Either invoke an allowed tool or summarize your result."
+                };
                 self.ctx.append_user(msg);
                 if let Some(ref tx) = event_tx {
                     let _ = tx.send(UiEvent::Warning(msg.to_owned()));
@@ -797,6 +802,7 @@ impl Orchestrator {
                 continue;
             }
 
+            adaptive_thinking = None;
             let mut phase_changed = false;
             for call in &resp.parsed.tool_calls {
                 if let Some(ref tx) = event_tx {
@@ -1304,5 +1310,14 @@ impl Orchestrator {
             active_background_tasks: self.tasks.active_non_daemon_count(),
             active_subagents: self.subagents.active_working_count(),
         }
+    }
+}
+
+fn step_down_thinking(effort: ThinkingEffort) -> ThinkingEffort {
+    match effort {
+        ThinkingEffort::XHigh => ThinkingEffort::High,
+        ThinkingEffort::High => ThinkingEffort::Medium,
+        ThinkingEffort::Medium | ThinkingEffort::Low => ThinkingEffort::Low,
+        ThinkingEffort::Off => ThinkingEffort::Off,
     }
 }
