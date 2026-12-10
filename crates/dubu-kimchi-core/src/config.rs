@@ -335,6 +335,7 @@ pub struct Config {
     pub permission_mode: PermissionMode,
     pub egress: EgressPolicy,
     pub swarm: SwarmConfig,
+    pub research: crate::research::ResearchConfig,
     pub skip_preflight: bool,
     pub lsp_command: Option<Vec<String>>,
 }
@@ -360,6 +361,7 @@ impl Default for Config {
             permission_mode: PermissionMode::Workspace,
             egress: EgressPolicy::default(),
             swarm: SwarmConfig::default(),
+            research: Default::default(),
             skip_preflight: false,
             lsp_command: None,
         }

@@ -34,8 +34,20 @@ pub enum RemoteEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    #[default]
+    Coding,
+    Research,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartSessionReq {
+    #[serde(default)]
+    pub mode: SessionMode,
+    #[serde(default)]
+    pub review_plan: bool,
     pub prompt: String,
     #[serde(default)]
     pub session_id: Option<String>,

@@ -998,9 +998,12 @@ async fn sim_head_tail_tool_truncation_and_compact_json_savings() {
     git_output(&executor.worktree, &["add", "big.txt"])
         .await
         .unwrap();
-    git_output(&executor.worktree, &["commit", "-m", "add big.txt"])
-        .await
-        .unwrap();
+    git_output(
+        &executor.worktree,
+        &["commit", "-m", "test: add large text fixture"],
+    )
+    .await
+    .unwrap();
     let mut big_content = String::from("HEAD_START_MARKER\n");
     for i in 0..200 {
         big_content.push_str(&format!("line_{i:04}_{}\n", "M".repeat(20)));

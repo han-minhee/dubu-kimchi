@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use dubu_kimchi_core::config::{PermissionMode, ThinkingEffort};
 use dubu_kimchi_core::orchestrator::trace::TraceStats;
 use dubu_kimchi_core::runtime::artifacts::SessionSummary;
@@ -209,6 +209,9 @@ impl TuiApp {
         self.artifacts = detail.artifacts;
 
         self.chat.clear();
+        if let Some(research) = &detail.snapshot.research {
+            self.show_research(research);
+        }
         for t in detail.snapshot.turns {
             if t.message.role == "system" || t.message.content.starts_with("<runtime_state>") {
                 continue;
@@ -240,6 +243,39 @@ impl TuiApp {
         self.auto_scroll = true;
     }
 
+    fn show_research(&mut self, r: &dubu_kimchi_core::research::ResearchState) {
+        self.live_focus = Some(format!("{} · {} pages", r.activity, r.sources.len()));
+        self.phase = match r.status.as_str() {
+            "complete" => Phase::Done,
+            "failed" | "stopped" => Phase::Failed,
+            "review" | "planning" => Phase::Plan,
+            _ => Phase::Exec,
+        };
+        let body = r.report.clone().unwrap_or_else(|| {
+            format!(
+                "{}\n{}\n{}",
+                r.activity,
+                r.plan.join("\n"),
+                r.sources
+                    .iter()
+                    .map(|s| s.url.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        });
+        let card = ChatItem {
+            kind: ChatItemKind::Assistant,
+            header: "Deep Research".into(),
+            body,
+        };
+        if let Some(last) = self.chat.last_mut().filter(|c| c.header == "Deep Research") {
+            *last = card;
+        } else {
+            self.chat.push(card);
+        }
+        self.auto_scroll = true;
+    }
+
     pub fn apply_remote_event(&mut self, ev: RemoteEvent) {
         match ev {
             RemoteEvent::SessionStarted { session_id, goal } => {
@@ -253,6 +289,10 @@ impl TuiApp {
                 self.advance_modal();
             }
             RemoteEvent::InteractionResolved { prompt_id } => {
+                if matches!(&self.active_modal,ActiveModal::Question { info,.. } if info.prompt_id==prompt_id)
+                {
+                    self.active_modal = ActiveModal::None;
+                }
                 self.pending_interactions
                     .retain(|p| p.prompt_id != prompt_id);
                 self.advance_modal();
@@ -275,6 +315,11 @@ impl TuiApp {
                 }
                 let kind = payload["kind"].as_str().unwrap_or_default();
                 match kind {
+                    "research" => {
+                        if let Ok(r) = serde_json::from_value(payload["data"].clone()) {
+                            self.show_research(&r);
+                        }
+                    }
                     "thinking_delta" => {
                         let txt = payload["text"].as_str().unwrap_or_default();
                         if let Some(last) = self.chat.last_mut()
@@ -443,6 +488,9 @@ impl TuiApp {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c' | 'q'))
         {
@@ -776,6 +824,21 @@ mod tests {
 
     use super::*;
     use crate::tui::ui::draw;
+
+    #[test]
+    fn composer_ignores_key_releases() {
+        let mut app = TuiApp::new("LOCAL");
+        for c in "/research compare trials".chars() {
+            for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+                app.handle_key(KeyEvent::new_with_kind(
+                    KeyCode::Char(c),
+                    KeyModifiers::NONE,
+                    kind,
+                ));
+            }
+        }
+        assert_eq!(app.composer, "/research compare trials");
+    }
 
     #[test]
     fn test_backend_renders_three_panes_and_modals() {

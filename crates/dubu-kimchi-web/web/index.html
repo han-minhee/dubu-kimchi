@@ -353,8 +353,8 @@
       padding: 8px 10px;
     }
 
+    .composer-actions, .composer-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
     .composer-actions {
-      display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
@@ -503,11 +503,14 @@
       <form id="composer-form" class="composer">
         <textarea id="prompt-input" placeholder="Describe a task, ask a question, or send a mid-execution instruction... (Enter to send, Shift+Enter for newline)"></textarea>
         <div class="composer-actions">
-          <div style="display:flex;align-items:center;gap:12px;">
+          <div class="composer-tools">
             <label style="display:flex;align-items:center;gap:5px;font-size:12.5px;">
               <input type="checkbox" id="chk-plan-only"> Plan only
             </label>
             <button type="button" id="btn-compact">Compact</button>
+            <label><input type="checkbox" id="research-mode"> Deep Research</label>
+            <label id="review-option" hidden><input type="checkbox" id="review-plan"> Review plan</label>
+            <button type="button" id="stop-research" hidden>Stop research</button>
             <button type="button" id="btn-open-swarm">/swarm</button>
           </div>
           <button type="submit" class="primary">Send</button>
@@ -703,6 +706,7 @@
       state.selectedArtifactContent = null;
       renderSessions();
       const detail = await api(`/api/sessions/${encodeURIComponent(sid)}`);
+      if (state.sessionId !== sid) return;
       const snap = detail.snapshot;
       state.steps = snap.steps || [];
       state.tasks = detail.tasks || [];
@@ -717,6 +721,8 @@
       feed.replaceChildren();
       state.streamThinkEl = null;
       state.streamTextEl = null;
+      el('stop-research').hidden = true;
+      if (snap.research) renderResearch(snap.research);
       for (const t of (snap.turns || [])) {
         if (t.message.role === 'system') continue;
         if (t.message.content && t.message.content.startsWith('<runtime_state>')) continue;
@@ -729,6 +735,57 @@
         }
       }
       renderAux();
+    }
+
+    el('research-mode').onchange = () => {
+      el('review-option').hidden = !el('research-mode').checked;
+    };
+    el('stop-research').onclick = async () => {
+      try { await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/prompt`, {method:'POST',body:JSON.stringify({prompt:'/stop'})}); }
+      catch (err) { appendCard('system', err.message); }
+    };
+
+    function renderResearch(r) {
+      let card = el('research-result');
+      if (!card) {
+        card = document.createElement('article');
+        card.className = 'card assistant';
+        card.id = 'research-result';
+        el('chat-feed').append(card);
+      }
+      card.replaceChildren();
+      el('phase-badge').textContent = r.status;
+      el('focus-text').textContent = `${r.activity} · ${r.sources.length} pages`;
+      el('stop-research').hidden = ['failed','complete','stopped'].includes(r.status);
+      const link = (source, label) => {
+        const a = document.createElement('a');
+        a.href = source.url; a.textContent = label; a.target = '_blank'; a.rel = 'noopener noreferrer';
+        return a;
+      };
+      if (!r.report) {
+        card.append([r.activity, ...r.plan].join('\n'));
+        for (const source of r.sources) card.append(document.createElement('br'), link(source,source.title || source.url));
+        return;
+      }
+      for (const line of r.report.split('\n')) {
+        if (line === '## Sources') break;
+        const row = document.createElement(line.startsWith('# ') ? 'h2' : line.startsWith('## ') ? 'h3' : 'div');
+        const parts = line.replace(/^#{1,2} /,'').split(/(\[\d+\]\(<[^>]*>\))/g);
+        for (const part of parts) {
+          const id = /^\[(\d+)\]\(</.exec(part);
+          const source = id && r.sources.find(s => s.id === Number(id[1]));
+          row.append(source ? link(source, `[${source.id}]`) : part.replace(/\\([!-~])/g,'$1'));
+        }
+        card.append(row);
+      }
+      for (const s of r.sources) card.append(document.createElement('br'), link(s, `[${s.id}] ${s.title || s.url}`));
+      const save = document.createElement('button');
+      save.textContent = 'Download Markdown';
+      save.onclick = () => {
+        const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([r.report],{type:'text/markdown'}));
+        a.download = 'research-report.md'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href),1000);
+      };
+      card.append(document.createElement('br'), save);
     }
 
     function appendCard(kind, text) {
@@ -937,6 +994,7 @@
 
     el('btn-new-session').addEventListener('click', () => {
       state.sessionId = null;
+      el('stop-research').hidden = true;
       state.steps = [];
       state.tasks = [];
       state.subagents = [];
@@ -1002,19 +1060,21 @@
         return;
       }
       appendCard('user', prompt);
-      if (state.sessionId) {
-        await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/prompt`, {
-          method: 'POST',
-          body: JSON.stringify({ prompt }),
-        });
-      } else {
-        const res = await api('/api/sessions', {
-          method: 'POST',
-          body: JSON.stringify({ prompt, plan_only: el('chk-plan-only').checked }),
-        });
-        state.sessionId = res.session_id;
-        await refreshStatusAndSessions();
-      }
+      try {
+        if (state.sessionId && !el('research-mode').checked) {
+          await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/prompt`, {
+            method: 'POST',
+            body: JSON.stringify({ prompt }),
+          });
+        } else {
+          const res = await api('/api/sessions', {
+            method: 'POST',
+            body: JSON.stringify(el('research-mode').checked ? {prompt, mode:'research', review_plan:el('review-plan').checked} : { prompt, plan_only: el('chk-plan-only').checked }),
+          });
+          await loadSession(res.session_id);
+          await refreshStatusAndSessions();
+        }
+      } catch (err) { input.value = prompt; appendCard('system', err.message); }
     });
 
     el('btn-open-swarm').addEventListener('click', () => el('swarm-dialog').showModal());
@@ -1143,15 +1203,30 @@
         if (!state.sessionId) state.sessionId = ev.session_id;
         refreshStatusAndSessions().catch(() => {});
       } else if (ev.event === 'interaction_required') {
+        if (ev.prompt_id === state.activePrompt?.prompt_id || state.pendingQueue.some(p => p.prompt_id === ev.prompt_id)) return;
         state.pendingQueue.push(ev);
         showNextInteraction();
+      } else if (ev.event === 'interaction_resolved') {
+        state.pendingQueue = state.pendingQueue.filter(p => p.prompt_id !== ev.prompt_id);
+        if (state.activePrompt?.prompt_id === ev.prompt_id && el('question-dialog').open) {
+          state.activePrompt = null;
+          el('question-dialog').close();
+        }
       } else if (ev.event === 'settings_updated') {
         el('sel-thinking').value = ev.thinking_effort;
         el('sel-mode').value = ev.permission_mode;
       } else if (ev.event === 'ui') {
         if (state.sessionId && ev.session_id !== state.sessionId) return;
         const p = ev.payload;
-        if (p.kind === 'thinking_delta') appendDelta('thinking', p.text);
+        if (p.kind === 'research') {
+          renderResearch(p.data);
+          if (p.data.status === 'complete') {
+            api(`/api/sessions/${encodeURIComponent(ev.session_id)}/artifacts`).then(r => {
+              if (state.sessionId === ev.session_id) { state.artifacts = r.artifacts || []; renderAux(); }
+            }).catch(() => {});
+          }
+        }
+        else if (p.kind === 'thinking_delta') appendDelta('thinking', p.text);
         else if (p.kind === 'content_delta') appendDelta('content', p.text);
         else if (p.kind === 'phase_transition') {
           el('phase-badge').textContent = p.to;
@@ -1198,6 +1273,13 @@
       if (eventSource) eventSource.close();
       eventSource = new EventSource('/api/events');
       eventSource.onopen = () => {
+        if (el('research-result') && state.sessionId) loadSession(state.sessionId).catch(() => {});
+        api('/api/interactions').then(({pending}) => {
+          for (const p of pending || []) {
+            if (p.prompt_id !== state.activePrompt?.prompt_id && !state.pendingQueue.some(x => x.prompt_id === p.prompt_id)) state.pendingQueue.push(p);
+          }
+          showNextInteraction();
+        }).catch(() => {});
         el('conn-badge').textContent = 'Connected';
         el('conn-badge').className = 'badge ok';
       };

@@ -250,6 +250,8 @@ impl TranscriptLogger {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research: Option<crate::research::ResearchState>,
     pub session_id: String,
     pub goal: String,
     pub phase: Phase,

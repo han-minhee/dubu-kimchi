@@ -26,6 +26,43 @@ enum BackendDriver {
     Remote(RemoteClient),
 }
 
+impl BackendDriver {
+    async fn submit(
+        &self,
+        session_id: Option<String>,
+        prompt: String,
+        plan_only: bool,
+    ) -> Result<String> {
+        use dubu_kimchi_web::protocol::SessionMode;
+        let research = dubu_kimchi_core::research::slash_command(&prompt);
+        if research.is_none()
+            && let Some(id) = session_id
+        {
+            return match self {
+                Self::Local(d) => d.send_prompt(&id, prompt).await,
+                Self::Remote(c) => c.send_prompt(&id, &prompt).await,
+            };
+        }
+        let (question, review_plan) = research.unwrap_or((&prompt, false));
+        let req = StartSessionReq {
+            prompt: question.into(),
+            review_plan,
+            mode: if research.is_some() {
+                SessionMode::Research
+            } else {
+                SessionMode::Coding
+            },
+            plan_only: research.is_none() && plan_only,
+            session_id: None,
+            start_phase: None,
+        };
+        match self {
+            Self::Local(d) => d.start_or_resume_session(req).await,
+            Self::Remote(c) => c.start_session(&req).await,
+        }
+    }
+}
+
 struct TerminalGuard;
 
 impl Drop for TerminalGuard {
@@ -133,35 +170,16 @@ pub async fn run_tui(
                             }
                         }
                         TuiAction::SendPrompt { session_id, prompt, plan_only } => {
-                            let res = match &driver {
-                                BackendDriver::Local(d) => {
-                                    if let Some(sid) = session_id {
-                                        d.send_prompt(&sid, prompt).await
-                                    } else {
-                                        d.start_or_resume_session(StartSessionReq {
-                                            prompt,
-                                            session_id: None,
-                                            plan_only,
-                                            start_phase: None,
-                                        }).await
-                                    }
+                            match driver.submit(session_id, prompt, plan_only).await {
+                                Ok(sid) => {
+                                    app.active_session_id = Some(sid);
+                                    refresh_sessions(&driver, &mut app).await;
                                 }
-                                BackendDriver::Remote(c) => {
-                                    if let Some(sid) = session_id {
-                                        c.send_prompt(&sid, &prompt).await
-                                    } else {
-                                        c.start_session(&StartSessionReq {
-                                            prompt,
-                                            session_id: None,
-                                            plan_only,
-                                            start_phase: None,
-                                        }).await
-                                    }
-                                }
-                            };
-                            if let Ok(sid) = res {
-                                app.active_session_id = Some(sid);
-                                refresh_sessions(&driver, &mut app).await;
+                                Err(e) => app.chat.push(crate::tui::app::ChatItem {
+                                    kind: crate::tui::app::ChatItemKind::System,
+                                    header: "Session error".into(),
+                                    body: e.to_string(),
+                                }),
                             }
                         }
                         TuiAction::CompactSession {

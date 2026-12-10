@@ -206,6 +206,8 @@ async fn web_ui_auth_cookies_and_remote_interactive_session() {
     let mut events = client.subscribe_events().await.expect("subscribe sse");
     let sid = client
         .start_session(&StartSessionReq {
+            mode: Default::default(),
+            review_plan: false,
             prompt: "Run remote parity workflow".to_owned(),
             session_id: None,
             plan_only: false,
@@ -306,4 +308,72 @@ async fn web_ui_auth_cookies_and_remote_interactive_session() {
             .iter()
             .any(|t| t.is_compaction_checkpoint && t.message.content.contains("keep summary"))
     );
+}
+
+#[tokio::test]
+async fn research_review_reconnect_and_cancel() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.planner.base_url = start_mock_llm(vec![r#"["initial query"]"#.into()]).await;
+    cfg.research.searxng_url = "http://127.0.0.1:1".into();
+    let state = DaemonState::new(cfg, dir.path().into(), None);
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    tokio::spawn(axum::serve(socket, build_router(state.clone())).into_future());
+    let client = RemoteClient::new(&url, None);
+    let mut events = client.subscribe_events().await.unwrap();
+    let req = serde_json::from_value(
+        json!({"mode":"research","prompt":"Explore evidence","review_plan":true}),
+    )
+    .unwrap();
+    let id = client.start_session(&req).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(
+                events.recv().await,
+                Some(RemoteEvent::InteractionRequired(_))
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(events);
+    drop(client);
+    let reconnected = RemoteClient::new(url, None);
+    let snap = reconnected
+        .get_session(&id)
+        .await
+        .unwrap()
+        .snapshot
+        .research
+        .unwrap();
+    assert_eq!(snap.plan, ["initial query"]);
+    assert!(snap.queries.is_empty());
+    assert_eq!(reconnected.list_interactions().await.unwrap().len(), 1);
+    let mut events = reconnected.subscribe_events().await.unwrap();
+    reconnected.send_prompt(&id, "/stop").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(
+                events.recv().await,
+                Some(RemoteEvent::InteractionResolved { .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let restored = reconnected
+        .get_session(&id)
+        .await
+        .unwrap()
+        .snapshot
+        .research
+        .unwrap();
+    assert_eq!(restored.status, "stopped");
+    assert!(restored.queries.is_empty());
+    assert!(reconnected.list_interactions().await.unwrap().is_empty());
 }

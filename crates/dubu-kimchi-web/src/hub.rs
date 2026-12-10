@@ -46,6 +46,7 @@ pub struct DaemonState {
     pub broker: Arc<InteractionBroker>,
     pub events_tx: broadcast::Sender<RemoteEvent>,
     sessions: Arc<Mutex<HashMap<String, ActiveSessionHandle>>>,
+    research: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl DaemonState {
@@ -79,6 +80,7 @@ impl DaemonState {
             auth_token,
             broker,
             events_tx,
+            research: Mutex::default(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -108,7 +110,7 @@ impl DaemonState {
             .permission_mode
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let active_sessions: Vec<String> = self
+        let mut active_sessions: Vec<String> = self
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -117,6 +119,7 @@ impl DaemonState {
             .map(|(id, _)| id.clone())
             .collect();
 
+        active_sessions.extend(self.research.lock().unwrap().keys().cloned());
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             workdir: self.workdir.clone(),
@@ -285,6 +288,14 @@ impl DaemonState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
 
+        if req.mode == crate::protocol::SessionMode::Research {
+            anyhow::ensure!(
+                req.session_id.is_none() && !req.plan_only && req.start_phase.is_none(),
+                "research requires a new session"
+            );
+            return self.start_research(cfg, req);
+        }
+        anyhow::ensure!(!req.review_plan, "review_plan requires research mode");
         let is_resume = req.session_id.as_deref().is_some_and(|sid| {
             self.workdir
                 .join(".dubu-kimchi")
@@ -397,7 +408,67 @@ impl DaemonState {
         Ok(sid)
     }
 
+    fn start_research(self: &Arc<Self>, cfg: Config, req: StartSessionReq) -> Result<String> {
+        use dubu_kimchi_core::research::ResearchSession;
+        let session = ResearchSession::create(&self.workdir, &req.prompt, &cfg)?;
+        let id = session.id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.research.lock().unwrap().insert(id.clone(), tx);
+        let state = self.clone();
+        let sid = id.clone();
+        let interaction = Arc::new(BrokerInteraction {
+            session_id: id.clone(),
+            broker: self.broker.clone(),
+        });
+        let _ = self.events_tx.send(RemoteEvent::SessionStarted {
+            session_id: id.clone(),
+            goal: req.prompt,
+        });
+        tokio::spawn(async move {
+            let result = session
+                .run(&cfg, req.review_plan, interaction, rx, |r| {
+                    let _ = state.events_tx.send(RemoteEvent::Ui {
+                        session_id: sid.clone(),
+                        payload: serde_json::json!({"kind":"research","data":r}),
+                    });
+                })
+                .await;
+            if let Err(e) = result {
+                tracing::debug!("research {sid} ended: {e}");
+            }
+            state.research.lock().unwrap().remove(&sid);
+            for info in state
+                .broker
+                .list_pending()
+                .into_iter()
+                .filter(|p| p.session_id == sid)
+            {
+                let _ = state.broker.resolve(
+                    &info.prompt_id,
+                    InteractionResponse::Questions { answers: vec![] },
+                );
+                let _ = state.events_tx.send(RemoteEvent::InteractionResolved {
+                    prompt_id: info.prompt_id,
+                });
+            }
+        });
+        Ok(id)
+    }
+
     pub async fn send_prompt(self: &Arc<Self>, session_id: &str, prompt: String) -> Result<String> {
+        {
+            let mut active = self.research.lock().unwrap();
+            if active.contains_key(session_id) {
+                anyhow::ensure!(
+                    prompt.trim() == "/stop",
+                    "research is running; use /stop to cancel"
+                );
+                if let Some(cancel) = active.remove(session_id) {
+                    let _ = cancel.send(());
+                }
+                return Ok(session_id.to_owned());
+            }
+        }
         {
             let guard = self
                 .sessions
@@ -411,6 +482,8 @@ impl DaemonState {
             }
         }
         self.start_or_resume_session(StartSessionReq {
+            mode: Default::default(),
+            review_plan: false,
             prompt,
             session_id: Some(session_id.to_owned()),
             plan_only: false,

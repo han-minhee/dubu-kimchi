@@ -368,6 +368,9 @@ impl Orchestrator {
         mut options: OrchestratorOptions,
     ) -> Result<Self> {
         let snap = SessionSnapshot::load(worktree, session_id)?;
+        if snap.research.is_some() {
+            bail!("open the saved research report or start a new research session");
+        }
         options.session_id = Some(snap.session_id.clone());
         options.start_phase = Phase::Plan;
 
@@ -1452,6 +1455,7 @@ impl Orchestrator {
 
     fn save_snapshot(&self) {
         let snap = SessionSnapshot {
+            research: None,
             session_id: self.session_id.clone(),
             goal: self.goal.clone(),
             phase: self.phase,

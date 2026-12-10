@@ -69,6 +69,14 @@ enum Commands {
         #[arg(long)]
         mode: Option<String>,
     },
+    /// Research a question using the configured SearXNG instance
+    Research {
+        question: String,
+        #[arg(long)]
+        review_plan: bool,
+        #[arg(long, value_enum, default_value = "text")]
+        format: CliFormat,
+    },
     /// Execute a single autonomous task
     Run {
         prompt: String,
@@ -138,6 +146,91 @@ impl From<CliFormat> for OutputFormat {
             CliFormat::Json => Self::Json,
         }
     }
+}
+
+fn print_saved_research(
+    id: &str,
+    state: &dubu_kimchi_core::research::ResearchState,
+    format: CliFormat,
+) {
+    match format {
+        CliFormat::Json => println!(
+            "{}",
+            serde_json::json!({"kind":"research","session_id":id,"data":state})
+        ),
+        CliFormat::Text => {
+            println!(
+                "[{}] {} ({} pages)",
+                state.status,
+                state.activity,
+                state.sources.len()
+            );
+            if let Some(report) = &state.report {
+                println!("{report}");
+            } else {
+                for query in &state.plan {
+                    println!("- {query}");
+                }
+                for source in &state.sources {
+                    println!("[{}] {}", source.id, source.url);
+                }
+            }
+        }
+    }
+}
+
+async fn run_research(
+    cfg: &Config,
+    workdir: &Path,
+    question: &str,
+    review: bool,
+    format: CliFormat,
+) -> Result<()> {
+    use std::io::IsTerminal;
+    anyhow::ensure!(
+        !review || std::io::stdin().is_terminal(),
+        "--review-plan needs interactive input; omit it to start immediately"
+    );
+    let session = dubu_kimchi_core::research::ResearchSession::create(workdir, question, cfg)?;
+    let id = session.id.clone();
+    let (stop, rx) = tokio::sync::oneshot::channel();
+    let signal = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = stop.send(());
+        }
+    });
+    let result = session
+        .run(
+            cfg,
+            review,
+            Arc::new(InteractiveCliInteraction),
+            rx,
+            |state| match format {
+                CliFormat::Json => println!(
+                    "{}",
+                    serde_json::json!({"kind":"research","session_id":id,"data":state})
+                ),
+                CliFormat::Text => {
+                    eprintln!(
+                        "[{}] {} ({} pages)",
+                        state.status,
+                        state.activity,
+                        state.sources.len()
+                    );
+                    if state.activity == "Research plan ready" {
+                        eprintln!("{}", state.plan.join("\n"));
+                    }
+                }
+            },
+        )
+        .await;
+    signal.abort();
+    let report = result?;
+    if matches!(format, CliFormat::Text) {
+        println!("{report}");
+        eprintln!("Saved session {id}");
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -224,6 +317,13 @@ async fn main() -> Result<()> {
             }
             repl::run_repl(config, workdir).await?;
         }
+        Some(Commands::Research {
+            question,
+            review_plan,
+            format,
+        }) => {
+            run_research(&config, &workdir, &question, review_plan, format).await?;
+        }
         Some(Commands::Run {
             prompt,
             format,
@@ -309,6 +409,12 @@ async fn main() -> Result<()> {
             format,
             mode,
         }) => {
+            let snapshot =
+                dubu_kimchi_core::runtime::artifacts::SessionSnapshot::load(&workdir, &session_id)?;
+            if let Some(state) = snapshot.research {
+                print_saved_research(&session_id, &state, format);
+                return Ok(());
+            }
             if let Some(m) = mode.as_deref().and_then(PermissionMode::parse) {
                 config.permission_mode = m;
             }

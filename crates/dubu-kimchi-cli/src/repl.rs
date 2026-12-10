@@ -43,6 +43,14 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
         if input == "/quit" || input == "/exit" {
             break;
         }
+        if let Some((q, review)) = dubu_kimchi_core::research::slash_command(input) {
+            if let Err(e) =
+                crate::run_research(&config, &workdir, q, review, crate::CliFormat::Text).await
+            {
+                eprintln!("{e:#}");
+            }
+            continue;
+        }
         if input == "/help" {
             print_help();
             continue;
@@ -92,6 +100,14 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
             let sid = id.trim();
             match SessionSnapshot::load(&workdir, sid) {
                 Ok(snap) => {
+                    if let Some(state) = snap.research {
+                        crate::print_saved_research(
+                            &snap.session_id,
+                            &state,
+                            crate::CliFormat::Text,
+                        );
+                        continue;
+                    }
                     current_session_id = Some(snap.session_id.clone());
                     last_plan = snap.plan;
                     println!(
@@ -392,6 +408,7 @@ pub fn print_trace_tail(path: &PathBuf, tail_n: usize) {
 fn print_help() {
     println!(
         "Commands:\n\
+         /research [--review-plan] <question>   Research the web\n\
          /plan <prompt>          Run read-only PLAN phase only and store todo.md\n\
          /exec                   Execute the last generated /plan\n\
          /new                    Start a fresh session (default continues current session)\n\

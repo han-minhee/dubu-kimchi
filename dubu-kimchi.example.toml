@@ -83,3 +83,10 @@ cleanup_worktrees = true
 # thinking_effort = "off"
 # use_structural_tags = true
 # temperature = 0.0
+
+# Optional self-hosted web research. Enable json in SearXNG search.formats.
+# [research]
+# searxng_url = "http://127.0.0.1:8888"
+# max_rounds = 3
+# max_queries = 12
+# max_pages = 20

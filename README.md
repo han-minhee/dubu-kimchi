@@ -41,6 +41,32 @@ OpenAI function `tools` schemas to providers that require them, and configure
 `max_rate_limit_retries` / `max_retry_delay_secs` to bound automatic retries on
 transient `429` / `5xx` responses (while failing fast on hard quota errors).
 
+## Deep Research
+
+Configure your SearXNG instance in `dubu-kimchi.toml`. Enable `json` in its `search.formats` and put system curl 7.70 or newer on PATH. Kimchi sends queries to this instance and reads public HTTP(S) HTML and plain-text pages. The configured planner receives extracted passages and writes the report.
+
+```toml
+[research]
+searxng_url = "http://127.0.0.1:8888"
+max_rounds = 3
+max_queries = 12
+max_pages = 20
+```
+
+```bash
+dubu-kimchi research "How do sodium-ion and lithium-ion batteries compare for stationary storage?"
+dubu-kimchi research --review-plan "Which findings have been independently replicated?"
+dubu-kimchi research --format json "What changed in the latest trials?"
+```
+
+Select **Deep Research** in the browser, or enter `/research [--review-plan] <question>` in the local TUI, remote TUI, or REPL. Research starts immediately by default. With plan review enabled, approve the proposed queries, replace them with queries separated by `|`, or stop. The CLI review option requires a terminal.
+
+The runner searches again when the evidence leaves gaps. It stops when the question is covered, a configured limit is reached, or the session times out. PDFs and pages requiring JavaScript are skipped. The browser shows source links and offers a Markdown download. Find the saved report at `.dubu-kimchi/sessions/<id>/artifacts/research-report.md`. Reopen the result with `dubu-kimchi resume <id>` or `/resume <id>` in the REPL. Session details include the plan, queries, source passages, and progress.
+
+Browser and remote TUI clients can disconnect and reopen a daemon-owned session. Use **Stop research** in the browser, `/stop` in the TUI, or Ctrl+C during a CLI or REPL run. Stopping preserves the evidence gathered so far.
+
+API clients start a session with `POST /api/sessions` and `{"mode":"research","prompt":"Your question","review_plan":false}`. Follow `research` UI events on the existing event stream or read `snapshot.research` from session detail. Send `{"prompt":"/stop"}` to the session prompt endpoint to cancel.
+
 ### OpenRouter orchestration smoke test
 
 The [smoke profile](dubu-kimchi.openrouter.example.toml) uses Flint 1.1
