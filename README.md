@@ -79,3 +79,11 @@ Verify the workspace:
 ```bash
 bash scripts/check.sh
 ```
+
+## License
+
+Dual-licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+
+The `DUBU` and `Dubu` marks, `Dubu Kimchi`, and official logo/icon artwork are reserved trademarks of Han, Minhee; see [TRADEMARKS.md](TRADEMARKS.md) and [NOTICE](NOTICE).
