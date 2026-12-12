@@ -133,6 +133,62 @@ enum Commands {
     },
 }
 
+pub(crate) fn policy_approver(
+    mode: PermissionMode,
+    interactive_prompt: bool,
+) -> Arc<AutoPolicyApprover> {
+    Arc::new(AutoPolicyApprover {
+        mode,
+        interactive_prompt,
+    })
+}
+
+pub(crate) fn setup_cli_turn_ui(
+    mode: PermissionMode,
+    format: OutputFormat,
+) -> (
+    Arc<AutoPolicyApprover>,
+    SharedInteraction,
+    mpsc::UnboundedSender<UiEvent>,
+    tokio::task::JoinHandle<()>,
+) {
+    let interactive = format == OutputFormat::Text && mode != PermissionMode::HeadlessDenyTier3;
+    let approver = policy_approver(mode, interactive);
+    let interaction: SharedInteraction = if interactive {
+        Arc::new(InteractiveCliInteraction)
+    } else {
+        Arc::new(HeadlessInteraction)
+    };
+    let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
+    let ui_handle = spawn_ui_renderer(format, rx);
+    (approver, interaction, tx, ui_handle)
+}
+
+pub(crate) fn parse_compact_command(input: &str) -> Option<(Option<String>, bool)> {
+    let rest = if input == "/compact" {
+        ""
+    } else {
+        input.strip_prefix("/compact ")?.trim()
+    };
+    let mut deterministic = false;
+    let mut note_parts = Vec::new();
+    for tok in rest.split_whitespace() {
+        if tok == "--deterministic" || tok == "--fast" {
+            deterministic = true;
+        } else {
+            note_parts.push(tok);
+        }
+    }
+    let note = note_parts.join(" ");
+    Some(((!note.is_empty()).then_some(note), deterministic))
+}
+
+fn apply_mode(config: &mut Config, mode: Option<&str>) {
+    if let Some(m) = mode.and_then(PermissionMode::parse) {
+        config.permission_mode = m;
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum CliFormat {
     Text,
@@ -266,9 +322,7 @@ async fn main() -> Result<()> {
             token,
             mode,
         }) => {
-            if let Some(m) = mode.as_deref().and_then(PermissionMode::parse) {
-                config.permission_mode = m;
-            }
+            apply_mode(&mut config, mode.as_deref());
             let resolved_tok = token.or_else(|| std::env::var("DUBU_KIMCHI_WEB_TOKEN").ok());
             tui::runner::run_tui(config, workdir, remote, resolved_tok).await?;
         }
@@ -312,9 +366,7 @@ async fn main() -> Result<()> {
             serve(state, &bind).await?;
         }
         Some(Commands::Repl { mode }) => {
-            if let Some(m) = mode.as_deref().and_then(PermissionMode::parse) {
-                config.permission_mode = m;
-            }
+            apply_mode(&mut config, mode.as_deref());
             repl::run_repl(config, workdir).await?;
         }
         Some(Commands::Research {
@@ -332,25 +384,11 @@ async fn main() -> Result<()> {
             thinking,
             mode,
         }) => {
-            if let Some(m) = mode.as_deref().and_then(PermissionMode::parse) {
-                config.permission_mode = m;
-            }
+            apply_mode(&mut config, mode.as_deref());
             let thinking_override = thinking.as_deref().and_then(ThinkingEffort::parse);
             let out_fmt: OutputFormat = format.into();
-            let interactive = out_fmt == OutputFormat::Text
-                && config.permission_mode != PermissionMode::HeadlessDenyTier3;
-
-            let approver = Arc::new(AutoPolicyApprover {
-                mode: config.permission_mode,
-                interactive_prompt: interactive,
-            });
-            let interaction: SharedInteraction = if interactive {
-                Arc::new(InteractiveCliInteraction)
-            } else {
-                Arc::new(HeadlessInteraction)
-            };
-            let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
-            let ui_handle = spawn_ui_renderer(out_fmt, rx);
+            let (approver, interaction, tx, ui_handle) =
+                setup_cli_turn_ui(config.permission_mode, out_fmt);
 
             let skip_initial_plan = config.orchestrator.skip_initial_plan;
             let mut orch = Orchestrator::create_with_runtime(
@@ -415,23 +453,10 @@ async fn main() -> Result<()> {
                 print_saved_research(&session_id, &state, format);
                 return Ok(());
             }
-            if let Some(m) = mode.as_deref().and_then(PermissionMode::parse) {
-                config.permission_mode = m;
-            }
+            apply_mode(&mut config, mode.as_deref());
             let out_fmt: OutputFormat = format.into();
-            let interactive = out_fmt == OutputFormat::Text
-                && config.permission_mode != PermissionMode::HeadlessDenyTier3;
-            let approver = Arc::new(AutoPolicyApprover {
-                mode: config.permission_mode,
-                interactive_prompt: interactive,
-            });
-            let interaction: SharedInteraction = if interactive {
-                Arc::new(InteractiveCliInteraction)
-            } else {
-                Arc::new(HeadlessInteraction)
-            };
-            let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
-            let ui_handle = spawn_ui_renderer(out_fmt, rx);
+            let (approver, interaction, tx, ui_handle) =
+                setup_cli_turn_ui(config.permission_mode, out_fmt);
 
             let mut orch = Orchestrator::resume(
                 config,
@@ -492,10 +517,7 @@ async fn main() -> Result<()> {
             let parsed: SwarmSpec = toml::from_str(&raw)
                 .with_context(|| format!("failed to parse swarm spec {}", spec.display()))?;
             let repo_root = git_repo_root(&workdir).await;
-            let approver = Arc::new(AutoPolicyApprover {
-                mode: config.permission_mode,
-                interactive_prompt: false,
-            });
+            let approver = policy_approver(config.permission_mode, false);
             let coord = SwarmCoordinator::new(config, repo_root, approver);
             let report = coord.run_spec(parsed, None).await?;
             let failed = report.has_failures();
@@ -529,10 +551,7 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("failed to read bench suite {}", suite.display()))?;
             let parsed: BenchSuite = toml::from_str(&raw)
                 .with_context(|| format!("failed to parse bench suite {}", suite.display()))?;
-            let approver = Arc::new(AutoPolicyApprover {
-                mode: PermissionMode::HeadlessDenyTier3,
-                interactive_prompt: false,
-            });
+            let approver = policy_approver(PermissionMode::HeadlessDenyTier3, false);
             let report = run_benchmark_suite(&parsed, approver).await?;
             if let Some(out_path) = out {
                 std::fs::write(&out_path, serde_json::to_string_pretty(&report)?)?;

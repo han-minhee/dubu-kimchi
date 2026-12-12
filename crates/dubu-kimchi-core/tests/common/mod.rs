@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, State};
@@ -10,6 +11,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use dubu_kimchi_core::tools::git::git_output;
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -104,6 +106,38 @@ impl Drop for MockServerHandle {
             let _ = tx.send(());
         }
     }
+}
+
+pub async fn init_temp_git_repo_with_files(dir: &Path, files: &[(&str, &str)]) {
+    git_output(dir, &["init", "-b", "main"]).await.unwrap();
+    git_output(dir, &["config", "user.email", "test@dubu-kimchi.local"])
+        .await
+        .unwrap();
+    git_output(dir, &["config", "user.name", "Dubu Kimchi Test"])
+        .await
+        .unwrap();
+    for (rel_path, content) in files {
+        let full = dir.join(rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(full, content).unwrap();
+    }
+    git_output(dir, &["add", "."]).await.unwrap();
+    git_output(dir, &["commit", "-m", "chore: initial commit"])
+        .await
+        .unwrap();
+}
+
+pub async fn init_temp_git_repo(dir: &Path) {
+    init_temp_git_repo_with_files(
+        dir,
+        &[
+            ("AGENTS.md", "Keep edits minimal.\n"),
+            ("lib.rs", "pub fn val() -> i32 {\n    1\n}\n"),
+        ],
+    )
+    .await;
 }
 
 pub async fn start_mock_server(state: Arc<MockLlmState>) -> MockServerHandle {

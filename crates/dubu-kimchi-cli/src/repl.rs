@@ -1,21 +1,18 @@
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use dubu_kimchi_core::config::{Config, PermissionMode, ThinkingEffort};
-use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
+use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions};
 use dubu_kimchi_core::orchestrator::swarm::SwarmCoordinator;
 use dubu_kimchi_core::runtime::artifacts::{SessionSnapshot, list_sessions};
-use dubu_kimchi_core::runtime::interaction::InteractiveCliInteraction;
-use dubu_kimchi_core::sandbox::policy::AutoPolicyApprover;
 use dubu_kimchi_core::tools::git::{git_branch, git_repo_root};
 use dubu_kimchi_core::tools::registry::SwarmTaskInput;
 use dubu_kimchi_core::types::{Phase, PlanArtifact, render_steps_markdown};
 use serde_json::json;
-use tokio::sync::mpsc;
 
-use crate::render::{OutputFormat, spawn_ui_renderer};
+use crate::render::OutputFormat;
+use crate::{parse_compact_command, policy_approver, setup_cli_turn_ui};
 
 pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
     println!("Dubu Kimchi REPL (workdir: {})", workdir.display());
@@ -132,37 +129,11 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
             continue;
         }
         if input == "/artifacts" {
-            if let Some(ref sid) = current_session_id {
-                let art_dir = workdir
-                    .join(".dubu-kimchi")
-                    .join("sessions")
-                    .join(sid)
-                    .join("artifacts");
-                if let Ok(entries) = std::fs::read_dir(&art_dir) {
-                    for e in entries.filter_map(Result::ok) {
-                        println!("{}", e.path().display());
-                    }
-                }
-            } else {
-                println!("No active session.");
-            }
+            print_session_subdir(&workdir, current_session_id.as_deref(), "artifacts");
             continue;
         }
         if input == "/tasks" {
-            if let Some(ref sid) = current_session_id {
-                let task_dir = workdir
-                    .join(".dubu-kimchi")
-                    .join("sessions")
-                    .join(sid)
-                    .join("tasks");
-                if let Ok(entries) = std::fs::read_dir(&task_dir) {
-                    for e in entries.filter_map(Result::ok) {
-                        println!("{}", e.path().display());
-                    }
-                }
-            } else {
-                println!("No active session.");
-            }
+            print_session_subdir(&workdir, current_session_id.as_deref(), "tasks");
             continue;
         }
         if input == "/subagents" {
@@ -222,31 +193,13 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
             }
             continue;
         }
-        if input == "/compact" || input.starts_with("/compact ") {
+        if let Some((note, deterministic)) = parse_compact_command(input) {
             let Some(ref sid) = current_session_id else {
                 println!("No active session yet. Start or /resume a session first.");
                 continue;
             };
-            let rest = input.strip_prefix("/compact").unwrap_or("").trim();
-            let mut deterministic = false;
-            let mut focus_parts = Vec::new();
-            for tok in rest.split_whitespace() {
-                if tok == "--deterministic" || tok == "--fast" {
-                    deterministic = true;
-                } else {
-                    focus_parts.push(tok);
-                }
-            }
-            let note_str = focus_parts.join(" ");
-            let note = (!note_str.is_empty()).then_some(note_str.as_str());
-
-            let approver = Arc::new(AutoPolicyApprover {
-                mode: config.permission_mode,
-                interactive_prompt: true,
-            });
-            let interaction = Arc::new(InteractiveCliInteraction);
-            let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
-            let ui_handle = spawn_ui_renderer(OutputFormat::Text, rx);
+            let (approver, interaction, tx, ui_handle) =
+                setup_cli_turn_ui(config.permission_mode, OutputFormat::Text);
             let mut orch = Orchestrator::resume(
                 config.clone(),
                 &workdir,
@@ -257,7 +210,7 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
             )
             .await?;
             match orch
-                .compact_context(true, note, deterministic, Some(&tx))
+                .compact_context(true, note.as_deref(), deterministic, Some(&tx))
                 .await
             {
                 Ok(Some(rep)) => {
@@ -304,10 +257,7 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
                 continue;
             }
             let repo_root = git_repo_root(&workdir).await;
-            let approver = Arc::new(AutoPolicyApprover {
-                mode: config.permission_mode,
-                interactive_prompt: true,
-            });
+            let approver = policy_approver(config.permission_mode, true);
             let coord = SwarmCoordinator::new(config.clone(), repo_root, approver);
             match coord.run_tasks(tasks, None).await {
                 Ok(rep) => println!("{}", serde_json::to_string_pretty(&rep)?),
@@ -336,13 +286,8 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
             (input.to_owned(), false, Phase::Plan)
         };
 
-        let approver = Arc::new(AutoPolicyApprover {
-            mode: config.permission_mode,
-            interactive_prompt: true,
-        });
-        let interaction = Arc::new(InteractiveCliInteraction);
-        let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
-        let ui_handle = spawn_ui_renderer(OutputFormat::Text, rx);
+        let (approver, interaction, tx, ui_handle) =
+            setup_cli_turn_ui(config.permission_mode, OutputFormat::Text);
 
         let opts = OrchestratorOptions {
             plan_only,
@@ -390,6 +335,23 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_session_subdir(workdir: &Path, session_id: Option<&str>, subdir: &str) {
+    let Some(sid) = session_id else {
+        println!("No active session.");
+        return;
+    };
+    let dir = workdir
+        .join(".dubu-kimchi")
+        .join("sessions")
+        .join(sid)
+        .join(subdir);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.filter_map(Result::ok) {
+            println!("{}", e.path().display());
+        }
+    }
 }
 
 pub fn print_trace_tail(path: &PathBuf, tail_n: usize) {

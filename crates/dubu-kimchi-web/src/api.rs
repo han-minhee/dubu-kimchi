@@ -18,8 +18,8 @@ use tokio::sync::broadcast;
 
 use crate::hub::DaemonState;
 use crate::protocol::{
-    CompactSessionReq, CompactSessionResp, LoginReq, PromptReq, RemoteEvent, SessionsListResp,
-    SettingsReq, StartSessionReq, SwarmReq,
+    CompactSessionReq, CompactSessionResp, LoginReq, PromptReq, SessionsListResp, SettingsReq,
+    StartSessionReq, SwarmReq,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -488,6 +488,3 @@ async fn handle_ws_socket(state: Arc<DaemonState>, socket: WebSocket) {
 
     send_task.abort();
 }
-
-#[allow(dead_code)]
-fn _keep_remote_event_imported(_: RemoteEvent) {}

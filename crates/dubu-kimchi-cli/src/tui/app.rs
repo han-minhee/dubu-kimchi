@@ -693,7 +693,9 @@ impl TuiApp {
                         return None;
                     }
                     self.composer.clear();
-                    if prompt == "/compact" || prompt.starts_with("/compact ") {
+                    if let Some((instructions, deterministic)) =
+                        crate::parse_compact_command(&prompt)
+                    {
                         let Some(ref sid) = self.active_session_id else {
                             self.chat.push(ChatItem {
                                 kind: ChatItemKind::System,
@@ -703,20 +705,9 @@ impl TuiApp {
                             self.auto_scroll = true;
                             return None;
                         };
-                        let rest = prompt.strip_prefix("/compact").unwrap_or("").trim();
-                        let mut deterministic = false;
-                        let mut note_parts = Vec::new();
-                        for tok in rest.split_whitespace() {
-                            if tok == "--deterministic" || tok == "--fast" {
-                                deterministic = true;
-                            } else {
-                                note_parts.push(tok);
-                            }
-                        }
-                        let note = note_parts.join(" ");
                         return Some(TuiAction::CompactSession {
                             session_id: sid.clone(),
-                            instructions: (!note.is_empty()).then_some(note),
+                            instructions,
                             deterministic,
                         });
                     }

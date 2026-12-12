@@ -750,7 +750,7 @@ impl ContextManager {
 fn is_dedupable_read_only_tool(name: &str) -> bool {
     matches!(
         name,
-        "code_outline" | "fs_grep" | "fs_list" | "git_status" | "git_diff"
+        "code_outline" | "fs_grep" | "fs_glob" | "git_status" | "git_diff"
     )
 }
 

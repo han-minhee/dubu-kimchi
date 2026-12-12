@@ -3,7 +3,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{MockLlmState, MockReply, start_mock_server};
+use common::{MockLlmState, MockReply, init_temp_git_repo, start_mock_server};
 use dubu_kimchi_core::config::Config;
 use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
 use dubu_kimchi_core::runtime::artifacts::list_sessions;
@@ -13,29 +13,10 @@ use dubu_kimchi_core::runtime::interaction::{
 use dubu_kimchi_core::runtime::messaging::{AgentMessage, MessageHub, MessagePriority};
 use dubu_kimchi_core::runtime::tasks::TaskManager;
 use dubu_kimchi_core::sandbox::policy::StaticTestApprover;
-use dubu_kimchi_core::tools::git::git_output;
 use dubu_kimchi_core::tools::hashline::line_hash4;
 use dubu_kimchi_core::types::{Phase, QuestionAnswer};
 use tempfile::tempdir;
 use tokio::sync::mpsc;
-
-async fn init_temp_git_repo(dir: &std::path::Path) {
-    git_output(dir, &["init", "-b", "main"]).await.unwrap();
-    git_output(dir, &["config", "user.email", "test@dubu-kimchi.local"])
-        .await
-        .unwrap();
-    git_output(dir, &["config", "user.name", "Dubu Kimchi Test"])
-        .await
-        .unwrap();
-    std::fs::write(dir.join("AGENTS.md"), "Follow parity rules.\n").unwrap();
-    std::fs::write(dir.join("lib.rs"), "pub fn val() -> i32 {\n    1\n}\n").unwrap();
-    git_output(dir, &["add", "AGENTS.md", "lib.rs"])
-        .await
-        .unwrap();
-    git_output(dir, &["commit", "-m", "chore: initial commit"])
-        .await
-        .unwrap();
-}
 
 #[tokio::test]
 async fn plan_execute_periodic_review_and_handback_cycle() {

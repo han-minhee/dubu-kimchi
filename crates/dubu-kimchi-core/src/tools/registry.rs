@@ -70,502 +70,401 @@ pub struct ToolExecutionResult {
     pub control: ToolControlSignal,
 }
 
+const ALL_PHASES: &[Phase] = &[Phase::Plan, Phase::Exec, Phase::Recover];
+const PLAN_RECOVER: &[Phase] = &[Phase::Plan, Phase::Recover];
+const EXEC_ONLY: &[Phase] = &[Phase::Exec];
+
+fn obj_schema(required: &[&str], properties: Value) -> Value {
+    if required.is_empty() {
+        json!({"type": "object", "properties": properties})
+    } else {
+        json!({"type": "object", "required": required, "properties": properties})
+    }
+}
+
+fn tool_spec(
+    name: &str,
+    description: &str,
+    parameters: Value,
+    risk_tier: RiskTier,
+    allowed_phases: &[Phase],
+) -> ToolSpec {
+    ToolSpec {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        parameters,
+        risk_tier,
+        allowed_phases: allowed_phases.to_vec(),
+    }
+}
+
 #[must_use]
 pub fn builtin_tool_specs() -> Vec<ToolSpec> {
+    let plan_steps_schema = json!({
+        "type": "array",
+        "items": obj_schema(&["title", "status"], json!({
+            "title": {"type": "string"},
+            "status": {"type": "string"},
+            "target_files": {"type": "array", "items": {"type": "string"}}
+        }))
+    });
+    let str_prop = json!({"type": "string"});
+    let pos_int_prop = json!({"type": "integer", "minimum": 1});
+    let bool_prop = json!({"type": "boolean"});
+
     vec![
-        ToolSpec {
-            name: "fs_read".to_owned(),
-            description: "Read a file slice inside the active worktree with Hashline `line:hash4|` anchors."
-                .to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": {"type": "string"},
-                    "start_line": {"type": "integer", "minimum": 1},
-                    "end_line": {"type": "integer", "minimum": 1}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "fs_glob".to_owned(),
-            description: "Find files matching a glob pattern inside the worktree.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["pattern"],
-                "properties": {
-                    "pattern": {"type": "string"},
-                    "max_results": {"type": "integer", "minimum": 1}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "fs_grep".to_owned(),
-            description: "Search file contents inside the worktree using ripgrep or regex."
-                .to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["pattern"],
-                "properties": {
-                    "pattern": {"type": "string"},
-                    "glob": {"type": "string"},
-                    "max_matches": {"type": "integer", "minimum": 1}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "code_outline".to_owned(),
-            description: "Extract structural symbols, line ranges, and block hashes for a file."
-                .to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": {"type": "string"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "code_diagnostics".to_owned(),
-            description: "Collect compiler or LSP diagnostics in the active worktree.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "git_status".to_owned(),
-            description: "Inspect git working tree status.".to_owned(),
-            parameters: json!({"type": "object", "properties": {}}),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "git_diff".to_owned(),
-            description: "Inspect git diff in the active worktree.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "staged": {"type": "boolean"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "git_log".to_owned(),
-            description: "Inspect recent git commit history.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "limit": {"type": "integer", "minimum": 1}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "skill_load".to_owned(),
-            description: "Load the full body of a discovered SKILL.md by name.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["name"],
-                "properties": {
-                    "name": {"type": "string"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "plan_submit".to_owned(),
-            description: "Submit the structured execution plan and transition PLAN/RECOVER -> EXEC."
-                .to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["summary", "steps"],
-                "properties": {
-                    "goal": {"type": "string"},
-                    "summary": {"type": "string"},
-                    "steps": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["title", "status"],
-                            "properties": {
-                                "title": {"type": "string"},
-                                "status": {"type": "string"},
-                                "target_files": {"type": "array", "items": {"type": "string"}}
-                            }
-                        }
-                    },
-                    "replan_conditions": {"type": "array", "items": {"type": "string"}}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Recover],
-        },
-        ToolSpec {
-            name: "fs_edit".to_owned(),
-            description: "Edit or create a file using Hashline `edits`, AdaEdit `block_edit`, or `full_rewrite`. For Hashline anchors, copy only `line:hash4` from `fs_read`."
-                .to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": {"type": "string"},
+        tool_spec(
+            "fs_read",
+            "Read a file slice inside the active worktree with Hashline `line:hash4|` anchors.",
+            obj_schema(
+                &["path"],
+                json!({"path": str_prop, "start_line": pos_int_prop, "end_line": pos_int_prop}),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "fs_glob",
+            "Find files matching a glob pattern inside the worktree.",
+            obj_schema(
+                &["pattern"],
+                json!({"pattern": str_prop, "max_results": pos_int_prop}),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "fs_grep",
+            "Search file contents inside the worktree using ripgrep or regex.",
+            obj_schema(
+                &["pattern"],
+                json!({"pattern": str_prop, "glob": str_prop, "max_matches": pos_int_prop}),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "code_outline",
+            "Extract structural symbols, line ranges, and block hashes for a file.",
+            obj_schema(&["path"], json!({"path": str_prop})),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "code_diagnostics",
+            "Collect compiler or LSP diagnostics in the active worktree.",
+            obj_schema(&[], json!({"path": str_prop})),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "git_status",
+            "Inspect git working tree status.",
+            obj_schema(&[], json!({})),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "git_diff",
+            "Inspect git diff in the active worktree.",
+            obj_schema(&[], json!({"staged": bool_prop})),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "git_log",
+            "Inspect recent git commit history.",
+            obj_schema(&[], json!({"limit": pos_int_prop})),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "skill_load",
+            "Load the full body of a discovered SKILL.md by name.",
+            obj_schema(&["name"], json!({"name": str_prop})),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "plan_submit",
+            "Submit the structured execution plan and transition PLAN/RECOVER -> EXEC.",
+            obj_schema(
+                &["summary", "steps"],
+                json!({
+                    "goal": str_prop,
+                    "summary": str_prop,
+                    "steps": plan_steps_schema,
+                    "replan_conditions": {"type": "array", "items": str_prop}
+                }),
+            ),
+            RiskTier::Tier1ReadOnly,
+            PLAN_RECOVER,
+        ),
+        tool_spec(
+            "fs_edit",
+            "Edit or create a file using Hashline `edits`, AdaEdit `block_edit`, or `full_rewrite`. For Hashline anchors, copy only `line:hash4` from `fs_read`.",
+            obj_schema(
+                &["path"],
+                json!({
+                    "path": str_prop,
                     "strategy": {"type": "string", "enum": ["hashline", "block_edit", "full_rewrite"]},
                     "edits": {
                         "type": "array",
                         "items": {
                             "oneOf": [
-                                {
-                                    "type": "object",
-                                    "required": ["op", "start_anchor", "end_anchor", "new_lines"],
-                                    "properties": {
-                                        "op": {"const": "replace_range"},
-                                        "start_anchor": {"type": "string"},
-                                        "end_anchor": {"type": "string"},
-                                        "new_lines": {"type": "array", "items": {"type": "string"}}
-                                    }
-                                },
-                                {
-                                    "type": "object",
-                                    "required": ["op", "anchor", "new_lines"],
-                                    "properties": {
-                                        "op": {"const": "insert_after"},
-                                        "anchor": {"type": "string"},
-                                        "new_lines": {"type": "array", "items": {"type": "string"}}
-                                    }
-                                },
-                                {
-                                    "type": "object",
-                                    "required": ["op", "start_anchor", "end_anchor"],
-                                    "properties": {
-                                        "op": {"const": "delete_range"},
-                                        "start_anchor": {"type": "string"},
-                                        "end_anchor": {"type": "string"}
-                                    }
-                                }
+                                obj_schema(&["op", "start_anchor", "end_anchor", "new_lines"], json!({
+                                    "op": {"const": "replace_range"},
+                                    "start_anchor": str_prop,
+                                    "end_anchor": str_prop,
+                                    "new_lines": {"type": "array", "items": str_prop}
+                                })),
+                                obj_schema(&["op", "anchor", "new_lines"], json!({
+                                    "op": {"const": "insert_after"},
+                                    "anchor": str_prop,
+                                    "new_lines": {"type": "array", "items": str_prop}
+                                })),
+                                obj_schema(&["op", "start_anchor", "end_anchor"], json!({
+                                    "op": {"const": "delete_range"},
+                                    "start_anchor": str_prop,
+                                    "end_anchor": str_prop
+                                }))
                             ]
                         }
                     },
-                    "symbol": {"type": "string"},
-                    "expected_block_hash": {"type": "string"},
-                    "new_block": {"type": "string"},
-                    "expected_file_sha256": {"type": "string"},
-                    "content": {"type": "string"}
-                }
-            }),
-            risk_tier: RiskTier::Tier2ScopedWrite,
-            allowed_phases: vec![Phase::Exec],
-        },
-        ToolSpec {
-            name: "shell_exec".to_owned(),
-            description: "Run a shell command inside the OS-sandboxed worktree (supports optional `wait_ms` / `is_daemon` backgrounding).".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["command"],
-                "properties": {
-                    "command": {"type": "string"},
-                    "timeout_secs": {"type": "integer", "minimum": 1},
+                    "symbol": str_prop,
+                    "expected_block_hash": str_prop,
+                    "new_block": str_prop,
+                    "expected_file_sha256": str_prop,
+                    "content": str_prop
+                }),
+            ),
+            RiskTier::Tier2ScopedWrite,
+            EXEC_ONLY,
+        ),
+        tool_spec(
+            "shell_exec",
+            "Run a shell command inside the OS-sandboxed worktree (supports optional `wait_ms` / `is_daemon` backgrounding).",
+            obj_schema(
+                &["command"],
+                json!({
+                    "command": str_prop,
+                    "timeout_secs": pos_int_prop,
                     "wait_ms": {"type": "integer", "minimum": 50, "maximum": 10000},
-                    "is_daemon": {"type": "boolean"},
-                    "notification_timeout_secs": {"type": "integer", "minimum": 1},
-                    "summary": {"type": "string"}
-                }
-            }),
-            risk_tier: RiskTier::Tier2ScopedWrite,
-            allowed_phases: vec![Phase::Exec],
-        },
-        ToolSpec {
-            name: "update_steps".to_owned(),
-            description: "Replace the live task checklist shown to the user (statuses: pending, in_progress, done, skipped, failed).".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["steps"],
-                "properties": {
+                    "is_daemon": bool_prop,
+                    "notification_timeout_secs": pos_int_prop,
+                    "summary": str_prop
+                }),
+            ),
+            RiskTier::Tier2ScopedWrite,
+            EXEC_ONLY,
+        ),
+        tool_spec(
+            "update_steps",
+            "Replace the live task checklist shown to the user (statuses: pending, in_progress, done, skipped, failed).",
+            obj_schema(
+                &["steps"],
+                json!({
                     "steps": {
                         "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["title", "status"],
-                            "properties": {
-                                "title": {"type": "string"},
-                                "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]},
-                                "target_files": {"type": "array", "items": {"type": "string"}}
-                            }
-                        }
+                        "items": obj_schema(&["title", "status"], json!({
+                            "title": str_prop,
+                            "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]},
+                            "target_files": {"type": "array", "items": str_prop}
+                        }))
                     }
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "update_focus".to_owned(),
-            description: "Update the concise high-level live status phrase shown to the user.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["focus"],
-                "properties": {
-                    "focus": {"type": "string"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "exit_plan_mode".to_owned(),
-            description: "Exit PLAN/RECOVER and hand off the finalized plan to EXEC.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["plan"],
-                "properties": {
-                    "plan": {"type": "string"},
-                    "goal": {"type": "string"},
-                    "steps": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["title", "status"],
-                            "properties": {
-                                "title": {"type": "string"},
-                                "status": {"type": "string"},
-                                "target_files": {"type": "array", "items": {"type": "string"}}
-                            }
-                        }
-                    },
-                    "replan_conditions": {"type": "array", "items": {"type": "string"}}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Recover],
-        },
-        ToolSpec {
-            name: "enter_plan_mode".to_owned(),
-            description: "Hand back from EXEC to PLAN for design decision or periodic plan review.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["reason"],
-                "properties": {
-                    "reason": {"type": "string"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Exec],
-        },
-        ToolSpec {
-            name: "ask_question".to_owned(),
-            description: "Ask the user one or more structured multiple-choice questions and wait for answers.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["questions"],
-                "properties": {
+                }),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "update_focus",
+            "Update the concise high-level live status phrase shown to the user.",
+            obj_schema(&["focus"], json!({"focus": str_prop})),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "exit_plan_mode",
+            "Exit PLAN/RECOVER and hand off the finalized plan to EXEC.",
+            obj_schema(
+                &["plan"],
+                json!({
+                    "plan": str_prop,
+                    "goal": str_prop,
+                    "steps": plan_steps_schema,
+                    "replan_conditions": {"type": "array", "items": str_prop}
+                }),
+            ),
+            RiskTier::Tier1ReadOnly,
+            PLAN_RECOVER,
+        ),
+        tool_spec(
+            "enter_plan_mode",
+            "Hand back from EXEC to PLAN for design decision or periodic plan review.",
+            obj_schema(&["reason"], json!({"reason": str_prop})),
+            RiskTier::Tier1ReadOnly,
+            EXEC_ONLY,
+        ),
+        tool_spec(
+            "ask_question",
+            "Ask the user one or more structured multiple-choice questions and wait for answers.",
+            obj_schema(
+                &["questions"],
+                json!({
                     "questions": {
                         "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["question", "options"],
-                            "properties": {
-                                "question": {"type": "string"},
-                                "options": {"type": "array", "items": {"type": "string"}},
-                                "is_multi_select": {"type": "boolean"}
-                            }
-                        }
+                        "items": obj_schema(&["question", "options"], json!({
+                            "question": str_prop,
+                            "options": {"type": "array", "items": str_prop},
+                            "is_multi_select": bool_prop
+                        }))
                     }
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "artifact_write".to_owned(),
-            description: "Write a Markdown artifact in the session artifacts directory and optionally request user review feedback.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["name", "content", "summary"],
-                "properties": {
-                    "name": {"type": "string"},
-                    "content": {"type": "string"},
-                    "summary": {"type": "string"},
-                    "user_facing": {"type": "boolean"},
-                    "request_feedback": {"type": "boolean"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "manage_task".to_owned(),
-            description: "List, inspect, send stdin to, or kill background tasks and scheduled jobs.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
+                }),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "artifact_write",
+            "Write a Markdown artifact in the session artifacts directory and optionally request user review feedback.",
+            obj_schema(
+                &["name", "content", "summary"],
+                json!({
+                    "name": str_prop,
+                    "content": str_prop,
+                    "summary": str_prop,
+                    "user_facing": bool_prop,
+                    "request_feedback": bool_prop
+                }),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "manage_task",
+            "List, inspect, send stdin to, or kill background tasks and scheduled jobs.",
+            obj_schema(
+                &["action"],
+                json!({
                     "action": {"type": "string", "enum": ["list", "status", "send_input", "kill"]},
-                    "task_id": {"type": "string"},
-                    "input": {"type": "string"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "schedule".to_owned(),
-            description: "Schedule a one-shot timer (with optional early cancellation condition) or a 5-field UTC cron job.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["prompt"],
-                "properties": {
-                    "duration_seconds": {"type": "integer", "minimum": 1},
-                    "cron_expression": {"type": "string"},
-                    "prompt": {"type": "string"},
-                    "timer_condition": {"type": "string"},
-                    "max_iterations": {"type": "integer", "minimum": 1},
-                    "is_daemon": {"type": "boolean"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "subagent_define".to_owned(),
-            description: "Define a reusable custom subagent type.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["name", "description", "system_prompt"],
-                "properties": {
-                    "name": {"type": "string"},
-                    "description": {"type": "string"},
-                    "system_prompt": {"type": "string"},
-                    "enable_write_tools": {"type": "boolean"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "subagent_invoke".to_owned(),
-            description: "Launch a persistent background subagent (`research`, `worker`, or custom type) that notifies via MessageHub.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["type_name", "role", "prompt"],
-                "properties": {
-                    "type_name": {"type": "string"},
-                    "role": {"type": "string"},
-                    "prompt": {"type": "string"},
+                    "task_id": str_prop,
+                    "input": str_prop
+                }),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "schedule",
+            "Schedule a one-shot timer (with optional early cancellation condition) or a 5-field UTC cron job.",
+            obj_schema(
+                &["prompt"],
+                json!({
+                    "duration_seconds": pos_int_prop,
+                    "cron_expression": str_prop,
+                    "prompt": str_prop,
+                    "timer_condition": str_prop,
+                    "max_iterations": pos_int_prop,
+                    "is_daemon": bool_prop
+                }),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "subagent_define",
+            "Define a reusable custom subagent type.",
+            obj_schema(
+                &["name", "description", "system_prompt"],
+                json!({
+                    "name": str_prop,
+                    "description": str_prop,
+                    "system_prompt": str_prop,
+                    "enable_write_tools": bool_prop
+                }),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "subagent_invoke",
+            "Launch a persistent background subagent (`research`, `worker`, or custom type) that notifies via MessageHub.",
+            obj_schema(
+                &["type_name", "role", "prompt"],
+                json!({
+                    "type_name": str_prop,
+                    "role": str_prop,
+                    "prompt": str_prop,
                     "workspace": {"type": "string", "enum": ["inherit", "worktree", "branch"]}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "subagent_message".to_owned(),
-            description: "Send a follow-up message to an existing subagent conversationId.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["recipient", "message"],
-                "properties": {
-                    "recipient": {"type": "string"},
-                    "message": {"type": "string"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "subagent_manage".to_owned(),
-            description: "List active subagents or terminate specific/all subagents.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
+                }),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "subagent_message",
+            "Send a follow-up message to an existing subagent conversationId.",
+            obj_schema(
+                &["recipient", "message"],
+                json!({"recipient": str_prop, "message": str_prop}),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "subagent_manage",
+            "List active subagents or terminate specific/all subagents.",
+            obj_schema(
+                &["action"],
+                json!({
                     "action": {"type": "string", "enum": ["list", "kill", "kill_all"]},
-                    "conversation_ids": {"type": "array", "items": {"type": "string"}}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Plan, Phase::Exec, Phase::Recover],
-        },
-        ToolSpec {
-            name: "swarm_dispatch".to_owned(),
-            description: "Run parallel subtasks in isolated git worktrees with schema-validated results."
-                .to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["tasks"],
-                "properties": {
+                    "conversation_ids": {"type": "array", "items": str_prop}
+                }),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "swarm_dispatch",
+            "Run parallel subtasks in isolated git worktrees with schema-validated results.",
+            obj_schema(
+                &["tasks"],
+                json!({
                     "tasks": {
                         "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["id", "prompt", "output_schema"],
-                            "properties": {
-                                "id": {"type": "string"},
-                                "prompt": {"type": "string"},
-                                "output_schema": {"type": "object"}
-                            }
-                        }
+                        "items": obj_schema(&["id", "prompt", "output_schema"], json!({
+                            "id": str_prop,
+                            "prompt": str_prop,
+                            "output_schema": {"type": "object"}
+                        }))
                     }
-                }
-            }),
-            risk_tier: RiskTier::Tier2ScopedWrite,
-            allowed_phases: vec![Phase::Exec],
-        },
-        ToolSpec {
-            name: "escalate_recover".to_owned(),
-            description: "Explicitly escalate execution back to RECOVER mode with a reason."
-                .to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["reason"],
-                "properties": {
-                    "reason": {"type": "string"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Exec],
-        },
-        ToolSpec {
-            name: "task_complete".to_owned(),
-            description: "Mark the current task as DONE and present the final summary.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["summary"],
-                "properties": {
-                    "summary": {"type": "string"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Exec],
-        },
-        ToolSpec {
-            name: "submit_results".to_owned(),
-            description: "Submit structured JSON results for a swarm subtask.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["results"],
-                "properties": {
-                    "results": {"type": "object"}
-                }
-            }),
-            risk_tier: RiskTier::Tier1ReadOnly,
-            allowed_phases: vec![Phase::Exec],
-        },
+                }),
+            ),
+            RiskTier::Tier2ScopedWrite,
+            EXEC_ONLY,
+        ),
+        tool_spec(
+            "escalate_recover",
+            "Explicitly escalate execution back to RECOVER mode with a reason.",
+            obj_schema(&["reason"], json!({"reason": str_prop})),
+            RiskTier::Tier1ReadOnly,
+            EXEC_ONLY,
+        ),
+        tool_spec(
+            "task_complete",
+            "Mark the current task as DONE and present the final summary.",
+            obj_schema(&["summary"], json!({"summary": str_prop})),
+            RiskTier::Tier1ReadOnly,
+            EXEC_ONLY,
+        ),
+        tool_spec(
+            "submit_results",
+            "Submit structured JSON results for a swarm subtask.",
+            obj_schema(&["results"], json!({"results": {"type": "object"}})),
+            RiskTier::Tier1ReadOnly,
+            EXEC_ONLY,
+        ),
     ]
 }
 
@@ -690,14 +589,11 @@ impl ToolExecutor {
                     .as_str()
                     .unwrap_or("plan review requested")
                     .to_owned();
-                ToolExecutionResult {
-                    output: format!("Handing back to PLAN mode: {reason}"),
-                    target_hint: None,
-                    is_error: false,
-                    is_edit_rejection: false,
-                    is_test_failure: false,
-                    control: ToolControlSignal::EnterPlanMode(reason),
-                }
+                control_res(
+                    format!("Handing back to PLAN mode: {reason}"),
+                    None,
+                    ToolControlSignal::EnterPlanMode(reason),
+                )
             }
             "update_steps" => self.exec_update_steps(&call.arguments),
             "update_focus" => self.exec_update_focus(&call.arguments),
@@ -717,28 +613,22 @@ impl ToolExecutor {
                     .as_str()
                     .unwrap_or("explicit escalation")
                     .to_owned();
-                ToolExecutionResult {
-                    output: format!("Escalating to RECOVER: {reason}"),
-                    target_hint: None,
-                    is_error: false,
-                    is_edit_rejection: false,
-                    is_test_failure: false,
-                    control: ToolControlSignal::EscalateRecover(reason),
-                }
+                control_res(
+                    format!("Escalating to RECOVER: {reason}"),
+                    None,
+                    ToolControlSignal::EscalateRecover(reason),
+                )
             }
             "task_complete" => {
                 let summary = call.arguments["summary"]
                     .as_str()
                     .unwrap_or("Task completed.")
                     .to_owned();
-                ToolExecutionResult {
-                    output: summary.clone(),
-                    target_hint: None,
-                    is_error: false,
-                    is_edit_rejection: false,
-                    is_test_failure: false,
-                    control: ToolControlSignal::TaskComplete(summary),
-                }
+                control_res(
+                    summary.clone(),
+                    None,
+                    ToolControlSignal::TaskComplete(summary),
+                )
             }
             "submit_results" => {
                 let val = call
@@ -746,23 +636,13 @@ impl ToolExecutor {
                     .get("results")
                     .cloned()
                     .unwrap_or_else(|| call.arguments.clone());
-                ToolExecutionResult {
-                    output: "Submitted structured swarm results.".to_owned(),
-                    target_hint: None,
-                    is_error: false,
-                    is_edit_rejection: false,
-                    is_test_failure: false,
-                    control: ToolControlSignal::SubmitResults(val),
-                }
+                control_res(
+                    "Submitted structured swarm results.",
+                    None,
+                    ToolControlSignal::SubmitResults(val),
+                )
             }
-            _ => ToolExecutionResult {
-                output: format!("Error: unhandled tool `{}`", call.name),
-                target_hint: None,
-                is_error: true,
-                is_edit_rejection: false,
-                is_test_failure: false,
-                control: ToolControlSignal::None,
-            },
+            _ => err_res(format!("Error: unhandled tool `{}`", call.name), None),
         }
     }
 
@@ -941,44 +821,18 @@ impl ToolExecutor {
     }
 
     fn exec_plan_submit(&self, args: &Value) -> ToolExecutionResult {
-        let goal = args
-            .get("goal")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
         let summary = args
             .get("summary")
             .and_then(Value::as_str)
             .unwrap_or("Execution plan")
             .to_owned();
-        let steps_val = args.get("steps").cloned().unwrap_or_else(|| json!([]));
-        let steps = serde_json::from_value(steps_val).unwrap_or_default();
-        let replan_conditions = args
-            .get("replan_conditions")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let plan = PlanArtifact {
-            goal,
-            summary,
-            steps,
-            replan_conditions,
-        };
+        let plan = parse_plan_artifact(args, summary);
         let todo = plan.to_todo_markdown();
-        ToolExecutionResult {
-            output: format!("Plan accepted.\n{todo}"),
-            target_hint: Some("todo.md".to_owned()),
-            is_error: false,
-            is_edit_rejection: false,
-            is_test_failure: false,
-            control: ToolControlSignal::SubmitPlan(plan),
-        }
+        control_res(
+            format!("Plan accepted.\n{todo}"),
+            Some("todo.md".to_owned()),
+            ToolControlSignal::SubmitPlan(plan),
+        )
     }
 
     async fn exec_fs_edit(&self, args: &Value) -> ToolExecutionResult {
@@ -1220,40 +1074,12 @@ impl ToolExecutor {
         let Some(plan_text) = args.get("plan").and_then(Value::as_str) else {
             return err_res("exit_plan_mode requires string `plan`", None);
         };
-        let goal = args
-            .get("goal")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let steps: Vec<PlanStep> = args
-            .get("steps")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let replan_conditions = args
-            .get("replan_conditions")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let plan = PlanArtifact {
-            goal,
-            summary: plan_text.to_owned(),
-            steps,
-            replan_conditions,
-        };
-        ToolExecutionResult {
-            output: "Plan approved; transitioning to EXEC mode.".to_owned(),
-            target_hint: Some("artifacts/plan.md".to_owned()),
-            is_error: false,
-            is_edit_rejection: false,
-            is_test_failure: false,
-            control: ToolControlSignal::ExitPlanMode(plan),
-        }
+        let plan = parse_plan_artifact(args, plan_text.to_owned());
+        control_res(
+            "Plan approved; transitioning to EXEC mode.",
+            Some("artifacts/plan.md".to_owned()),
+            ToolControlSignal::ExitPlanMode(plan),
+        )
     }
 
     async fn exec_ask_question(&self, args: &Value) -> ToolExecutionResult {
@@ -1642,15 +1468,52 @@ fn resolve_full_rewrite_content<'a>(
     }
 }
 
-fn ok_res(output: String, target_hint: Option<String>) -> ToolExecutionResult {
+fn parse_plan_artifact(args: &Value, summary: String) -> PlanArtifact {
+    let goal = args
+        .get("goal")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let steps = args
+        .get("steps")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let replan_conditions = args
+        .get("replan_conditions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    PlanArtifact {
+        goal,
+        summary,
+        steps,
+        replan_conditions,
+    }
+}
+
+fn control_res(
+    output: impl Into<String>,
+    target_hint: Option<String>,
+    control: ToolControlSignal,
+) -> ToolExecutionResult {
     ToolExecutionResult {
-        output,
+        output: output.into(),
         target_hint,
         is_error: false,
         is_edit_rejection: false,
         is_test_failure: false,
-        control: ToolControlSignal::None,
+        control,
     }
+}
+
+fn ok_res(output: String, target_hint: Option<String>) -> ToolExecutionResult {
+    control_res(output, target_hint, ToolControlSignal::None)
 }
 
 fn err_res(output: impl Into<String>, target_hint: Option<String>) -> ToolExecutionResult {
@@ -1716,6 +1579,16 @@ pub fn validate_json_against_schema(value: &Value, schema: &Value) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::prefix::FrozenPrefix;
+
+    #[test]
+    fn frozen_prefix_builtin_tools_sha256_is_invariant() {
+        let prefix = FrozenPrefix::build(&[], &builtin_tool_specs());
+        assert_eq!(
+            prefix.sha256,
+            "45ccb21c1c536a3a00cc7d3644e45005a4f3d08d706b5c6c0cd80458c1723208"
+        );
+    }
 
     #[test]
     fn full_rewrite_content_handles_json_object_and_rejects_non_json() {

@@ -1,0 +1,4 @@
+[alias]
+check-short = "check --quiet --workspace --all-targets --locked --message-format=short"
+clippy-short = "clippy --quiet --workspace --all-targets --locked --message-format=short -- -D warnings"
+test-short = "test --quiet --workspace --all-targets --locked --message-format=short"

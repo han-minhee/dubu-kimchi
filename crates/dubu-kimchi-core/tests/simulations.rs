@@ -1,9 +1,8 @@
 mod common;
 
-use std::path::Path;
 use std::sync::Arc;
 
-use common::{MockLlmState, MockReply, start_mock_server};
+use common::{MockLlmState, MockReply, init_temp_git_repo, start_mock_server};
 use dubu_kimchi_core::config::{
     BackendKind, Config, ContextBudget, EgressPolicy, EndpointSpec, ServingTopology,
     SleepModeConfig, ThinkingEffort,
@@ -32,24 +31,6 @@ use serde_json::json;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-async fn init_temp_git_repo(dir: &Path) {
-    git_output(dir, &["init", "-b", "main"]).await.unwrap();
-    git_output(dir, &["config", "user.email", "sim@dubu-kimchi.local"])
-        .await
-        .unwrap();
-    git_output(dir, &["config", "user.name", "Dubu Kimchi Sim"])
-        .await
-        .unwrap();
-    std::fs::write(dir.join("AGENTS.md"), "Keep edits minimal.\n").unwrap();
-    std::fs::write(dir.join("lib.rs"), "pub fn val() -> i32 {\n    1\n}\n").unwrap();
-    git_output(dir, &["add", "AGENTS.md", "lib.rs"])
-        .await
-        .unwrap();
-    git_output(dir, &["commit", "-m", "chore: initial commit"])
-        .await
-        .unwrap();
-}
 
 #[tokio::test]
 async fn sim_sse_utf8_multibyte_chunk_splitting() {

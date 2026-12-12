@@ -11,27 +11,16 @@ use dubu_kimchi_core::config::{BackendKind, CompactionMode, Config, DubuKvCompac
 use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions};
 use dubu_kimchi_core::runtime::interaction::HeadlessInteraction;
 use dubu_kimchi_core::sandbox::policy::AutoPolicyApprover;
-use dubu_kimchi_core::tools::git::git_output;
 use dubu_kimchi_core::types::Phase;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
-use common::{MockLlmState, MockReply, start_mock_server};
+use common::{MockLlmState, MockReply, init_temp_git_repo_with_files, start_mock_server};
 
-async fn init_git_repo(dir: &std::path::Path) {
-    git_output(dir, &["init", "-b", "main"]).await.unwrap();
-    git_output(dir, &["config", "user.email", "test@dubu-kimchi.local"])
-        .await
-        .unwrap();
-    git_output(dir, &["config", "user.name", "Dubu Kimchi Test"])
-        .await
-        .unwrap();
-    std::fs::write(dir.join("a.txt"), "alpha ".repeat(120)).unwrap();
-    std::fs::write(dir.join("b.txt"), "beta ".repeat(120)).unwrap();
-    git_output(dir, &["add", "."]).await.unwrap();
-    git_output(dir, &["commit", "-m", "chore: init"])
-        .await
-        .unwrap();
+async fn init_compaction_repo(dir: &std::path::Path) {
+    let a = "alpha ".repeat(120);
+    let b = "beta ".repeat(120);
+    init_temp_git_repo_with_files(dir, &[("a.txt", &a), ("b.txt", &b)]).await;
 }
 
 fn assert_openai_tool_pairing_valid(messages: &[Value]) {
@@ -70,7 +59,7 @@ fn assert_openai_tool_pairing_valid(messages: &[Value]) {
 #[tokio::test]
 async fn hybrid_llm_summarized_compaction_and_openai_tool_pairing() {
     let dir = tempdir().expect("tempdir");
-    init_git_repo(dir.path()).await;
+    init_compaction_repo(dir.path()).await;
 
     let state = MockLlmState::new(32768);
     // 1. Plan -> Exec
@@ -188,7 +177,7 @@ async fn hybrid_llm_summarized_compaction_and_openai_tool_pairing() {
 #[tokio::test]
 async fn reactive_context_overflow_triggers_emergency_compaction_and_retries() {
     let dir = tempdir().expect("tempdir");
-    init_git_repo(dir.path()).await;
+    init_compaction_repo(dir.path()).await;
 
     let state = MockLlmState::new(32768);
     state.push_reply(MockReply::Text {
@@ -273,7 +262,7 @@ async fn reactive_context_overflow_triggers_emergency_compaction_and_retries() {
 #[tokio::test]
 async fn deterministic_only_compaction_makes_zero_extra_llm_calls() {
     let dir = tempdir().expect("tempdir");
-    init_git_repo(dir.path()).await;
+    init_compaction_repo(dir.path()).await;
 
     let state = MockLlmState::new(32768);
     state.push_reply(MockReply::Text {
@@ -354,7 +343,7 @@ async fn deterministic_only_compaction_makes_zero_extra_llm_calls() {
 #[tokio::test]
 async fn dubu_backend_server_compaction_and_404_fallback() {
     let dir = tempdir().expect("tempdir");
-    init_git_repo(dir.path()).await;
+    init_compaction_repo(dir.path()).await;
 
     #[derive(Default)]
     struct DubuMock {

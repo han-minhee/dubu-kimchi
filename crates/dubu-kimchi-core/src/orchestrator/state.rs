@@ -14,7 +14,7 @@ use crate::config::{BackendKind, CompactionMode, Config, EndpointSpec, ThinkingE
 use crate::context::epoch::{CompactionReport, ContextManager, RuntimeStateTail};
 use crate::context::prefix::FrozenPrefix;
 use crate::llm::client::{
-    ChatRequest, LlmClient, PreflightReport, StreamDelta, is_context_overflow_error,
+    ChatRequest, ChatResponse, LlmClient, PreflightReport, StreamDelta, is_context_overflow_error,
 };
 use crate::llm::sleep_swap::{ActiveRole, ResidencyManager};
 use crate::orchestrator::swarm::SwarmCoordinator;
@@ -22,7 +22,7 @@ use crate::orchestrator::trace::{TraceLogger, TraceStats};
 use crate::path_util::normalize_path;
 use crate::runtime::artifacts::{ArtifactStore, SessionSnapshot, TranscriptLogger};
 use crate::runtime::interaction::{HeadlessInteraction, SharedInteraction};
-use crate::runtime::messaging::{MessageHub, now_ms};
+use crate::runtime::messaging::{AgentMessage, MessageHub, now_ms};
 use crate::runtime::subagents::SubagentManager;
 use crate::runtime::tasks::TaskManager;
 use crate::sandbox::egress::EgressProxy;
@@ -162,6 +162,19 @@ pub struct Orchestrator {
     cached_git_branch: String,
     cached_dirty_files: Vec<String>,
     git_state_dirty: bool,
+}
+
+#[derive(Default)]
+struct TurnLoopState {
+    consecutive_edit_rejections: usize,
+    consecutive_test_failures: usize,
+    consecutive_empty_turns: usize,
+    recoveries_used: usize,
+    adaptive_thinking: Option<ThinkingEffort>,
+    plan_review_due: bool,
+    plan_review_notice_sent: bool,
+    final_summary: String,
+    swarm_submitted_results: Option<Value>,
 }
 
 impl Orchestrator {
@@ -471,118 +484,17 @@ impl Orchestrator {
 
         let session_started = Instant::now();
         let max_session_secs = self.config.context_budget.session_timeout_secs;
-        let mut consecutive_edit_rejections = 0usize;
-        let mut consecutive_test_failures = 0usize;
-        let mut consecutive_empty_turns = 0usize;
-        let mut recoveries_used = 0usize;
-        let mut adaptive_thinking: Option<ThinkingEffort> = None;
-        let mut plan_review_due = false;
-        let mut plan_review_notice_sent = false;
-        let mut final_summary = String::new();
-        let mut swarm_submitted_results: Option<Value> = None;
+        let mut state = TurnLoopState::default();
 
         for turn in 0..self.config.context_budget.max_turns {
             if session_started.elapsed().as_secs() >= max_session_secs {
                 self.phase = Phase::Failed;
-                final_summary = format!("Session exceeded timeout of {max_session_secs}s");
+                state.final_summary = format!("Session exceeded timeout of {max_session_secs}s");
                 break;
             }
 
-            // Check mid-EXEC queued user interrupt (hands back to PLAN cleanly).
-            if let Some(ref mut rx) = self.user_interrupt_rx
-                && let Ok(user_msg) = rx.try_recv()
-            {
-                if self.phase == Phase::Exec {
-                    self.transition_phase(Phase::Plan, "user message interrupt", event_tx.as_ref())
-                        .await?;
-                    plan_review_due = false;
-                    plan_review_notice_sent = false;
-                }
-                self.ctx.append_user(user_msg.clone());
-                self.transcript.record_step(
-                    "USER_EXPLICIT",
-                    "USER_INPUT",
-                    None,
-                    None,
-                    None,
-                    None,
-                    &user_msg,
-                );
-            }
-
-            let mut pending_compacts = Vec::new();
-            if let Some(ref mut rx) = self.compact_rx {
-                while let Ok(cmd) = rx.try_recv() {
-                    pending_compacts.push(cmd);
-                }
-            }
-            for cmd in pending_compacts {
-                let res = self
-                    .compact_context(
-                        true,
-                        cmd.instructions.as_deref(),
-                        cmd.deterministic,
-                        event_tx.as_ref(),
-                    )
-                    .await;
-                if let Some(reply) = cmd.reply_tx {
-                    let _ = reply.send(res);
-                }
-            }
-
-            // Drain any reactive notifications from subagents, background tasks, timers, or cron.
-            let pending_msgs = self.hub.drain_pending(&self.agent_id).await;
-            for msg in pending_msgs {
-                let block = msg.format_system_block();
-                self.ctx.append_user(block.clone());
-                self.transcript.record_step(
-                    "SYSTEM",
-                    "SYSTEM_MESSAGE",
-                    None,
-                    None,
-                    None,
-                    None,
-                    &block,
-                );
-                if let Some(ref tx) = event_tx {
-                    let _ = tx.send(UiEvent::SystemNotification {
-                        sender: msg.sender,
-                        title: msg.title,
-                    });
-                }
-            }
-
-            // Antigravity periodic plan review cadence check.
-            if self.phase == Phase::Exec
-                && self.config.orchestrator.plan_review_cadence > 0
-                && self.exec_invocations_since_review
-                    >= self.config.orchestrator.plan_review_cadence
-                && self.plan_reviews_done < self.config.orchestrator.max_plan_reviews
-            {
-                plan_review_due = true;
-                if !plan_review_notice_sent {
-                    plan_review_notice_sent = true;
-                    let notice = format!(
-                        "[plan review due] {} execution tool invocations have run since the last plan review. Call `enter_plan_mode` now with a status report.",
-                        self.exec_invocations_since_review
-                    );
-                    self.ctx.append_user(notice.clone());
-                    self.transcript.record_step(
-                        "SYSTEM",
-                        "SYSTEM_MESSAGE",
-                        None,
-                        None,
-                        None,
-                        None,
-                        &notice,
-                    );
-                    if let Some(ref tx) = event_tx {
-                        let _ = tx.send(UiEvent::PlanReviewTriggered {
-                            invocations: self.exec_invocations_since_review,
-                        });
-                    }
-                }
-            }
+            self.poll_turn_interrupts_and_reviews(&mut state, event_tx.as_ref())
+                .await?;
 
             // Pillar 2: verify Token-0 prefix byte-for-byte invariance before every turn.
             self.trace.stats.prefix_invariance_checks += 1;
@@ -601,7 +513,8 @@ impl Orchestrator {
             }
 
             let (role, endpoint) = self.endpoint_for_phase(self.phase);
-            let thinking = adaptive_thinking
+            let thinking = state
+                .adaptive_thinking
                 .or(self.options.thinking_override)
                 .unwrap_or(endpoint.thinking_effort);
 
@@ -617,104 +530,14 @@ impl Orchestrator {
                 );
             }
 
-            let mut overflow_attempt = 0usize;
-            let resp = loop {
-                let allowed_tools = tools_for_phase_filtered(
-                    &self.executor.specs,
-                    self.phase,
-                    self.options.is_swarm_worker,
-                    self.options.read_only_only,
-                    plan_review_due,
-                );
-                let messages = self.ctx.build_messages();
-                let est_tokens = self.ctx.estimated_tokens();
-
-                let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
-                let forward_handle = event_tx.as_ref().map(|ui_tx| {
-                    let ui_tx = ui_tx.clone();
-                    let phase = self.phase;
-                    tokio::spawn(async move {
-                        while let Some(delta) = delta_rx.recv().await {
-                            let _ = ui_tx.send(UiEvent::StreamDelta { phase, delta });
-                        }
-                    })
-                });
-
-                let call_res = self
-                    .client
-                    .chat_completion(
-                        ChatRequest {
-                            endpoint: &endpoint,
-                            messages: &messages,
-                            allowed_tools: &allowed_tools,
-                            budget: &self.config.context_budget,
-                            estimated_prompt_tokens: est_tokens,
-                            stream: self.options.stream,
-                            thinking_override: Some(thinking),
-                        },
-                        Some(delta_tx),
-                    )
-                    .await;
-
-                if let Some(h) = forward_handle {
-                    let _ = h.await;
-                }
-
-                match call_res {
-                    Ok(r) => break r,
-                    Err(err)
-                        if is_context_overflow_error(&err)
-                            && overflow_attempt
-                                < self.config.context_budget.max_overflow_retries =>
-                    {
-                        overflow_attempt += 1;
-                        let force_det = overflow_attempt >= 2;
-                        let keep_win = if force_det {
-                            Some(
-                                self.config
-                                    .context_budget
-                                    .min_observation_window_m
-                                    .clamp(1, 2),
-                            )
-                        } else {
-                            None
-                        };
-                        self.trace.log(
-                            "context_overflow_retry",
-                            self.phase,
-                            Some(&endpoint.model),
-                            None,
-                            json!({
-                                "attempt": overflow_attempt,
-                                "error": err.to_string(),
-                                "deterministic": force_det,
-                            }),
-                        );
-                        if let Some(ref tx) = event_tx {
-                            let _ = tx.send(UiEvent::Warning(format!(
-                                "Context limit hit; running emergency compaction (attempt {overflow_attempt})"
-                            )));
-                        }
-                        let compacted = self
-                            .compact_context_with_window(
-                                true,
-                                Some("Emergency context-overflow compaction"),
-                                force_det,
-                                keep_win,
-                                event_tx.as_ref(),
-                            )
-                            .await?;
-                        let shrunk = compacted.as_ref().is_some_and(|r| {
-                            r.estimated_tokens_after < r.estimated_tokens_before
-                                || r.folded_turns > 0
-                        });
-                        if !shrunk {
-                            return Err(err);
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-            };
+            let resp = self
+                .chat_turn_with_overflow_retry(
+                    &endpoint,
+                    thinking,
+                    state.plan_review_due,
+                    event_tx.as_ref(),
+                )
+                .await?;
 
             self.trace.stats.turns += 1;
             self.trace.record_usage(&resp.usage);
@@ -737,11 +560,9 @@ impl Orchestrator {
                 }),
             );
 
-            let tc_json = if resp.parsed.tool_calls.is_empty() {
-                None
-            } else {
-                serde_json::to_value(&resp.parsed.tool_calls).ok()
-            };
+            let tc_json = (!resp.parsed.tool_calls.is_empty())
+                .then(|| serde_json::to_value(&resp.parsed.tool_calls).ok())
+                .flatten();
             self.transcript.record_step(
                 "MODEL",
                 "PLANNER_RESPONSE",
@@ -762,10 +583,10 @@ impl Orchestrator {
             };
             self.ctx.append_assistant(assistant_msg);
 
-            // Stall taxonomy mitigation 1: severed/truncated tool calls or repetitive loops
+            // Stall taxonomy mitigation 1 & 2: truncated tool calls, loops, or empty turns
             if resp.parsed.truncated_tool_call {
                 self.trace.stats.truncated_tool_calls += 1;
-                consecutive_empty_turns += 1;
+                state.consecutive_empty_turns += 1;
                 let msg = "Warning: your previous `<tool_call>` was truncated or malformed JSON. Emit smaller, valid `<tool_call>` JSON payloads within output headroom.";
                 self.ctx.append_user(msg);
                 if let Some(ref tx) = event_tx {
@@ -773,18 +594,17 @@ impl Orchestrator {
                 }
             } else if resp.parsed.is_repetitive_loop {
                 self.trace.stats.empty_turns += 1;
-                consecutive_empty_turns += 1;
+                state.consecutive_empty_turns += 1;
                 let msg = "Warning: repetitive output loop detected with no tool call. Stop repeating prose and immediately invoke one concrete tool (`fs_read`, `fs_grep`, `fs_edit`, `shell_exec`, or `exit_plan_mode`).";
                 self.ctx.append_user(msg);
                 if let Some(ref tx) = event_tx {
                     let _ = tx.send(UiEvent::Warning(msg.to_owned()));
                 }
             } else if resp.parsed.is_empty {
-                // Stall taxonomy mitigation 2: empty reasoning turns
                 self.trace.stats.empty_turns += 1;
-                consecutive_empty_turns += 1;
+                state.consecutive_empty_turns += 1;
                 let msg = if resp.finish_reason.as_deref() == Some("length") {
-                    adaptive_thinking = Some(step_down_thinking(thinking));
+                    state.adaptive_thinking = Some(step_down_thinking(thinking));
                     "Warning: your previous turn exhausted the output token limit during reasoning before producing any text or tool call. Keep reasoning brief and emit the required tool call immediately."
                 } else {
                     "Warning: empty response with no visible text or tool call. Either invoke an allowed tool or summarize your result."
@@ -794,7 +614,7 @@ impl Orchestrator {
                     let _ = tx.send(UiEvent::Warning(msg.to_owned()));
                 }
             } else {
-                consecutive_empty_turns = 0;
+                state.consecutive_empty_turns = 0;
             }
 
             if resp.parsed.tool_calls.is_empty() {
@@ -806,24 +626,8 @@ impl Orchestrator {
                     let wait_dur =
                         Duration::from_secs(self.config.context_budget.turn_timeout_secs.max(10));
                     if let Some(msg) = self.hub.wait_next(&self.agent_id, wait_dur).await {
-                        let block = msg.format_system_block();
-                        self.ctx.append_user(block.clone());
-                        self.transcript.record_step(
-                            "SYSTEM",
-                            "SYSTEM_MESSAGE",
-                            None,
-                            None,
-                            None,
-                            None,
-                            &block,
-                        );
-                        if let Some(ref tx) = event_tx {
-                            let _ = tx.send(UiEvent::SystemNotification {
-                                sender: msg.sender,
-                                title: msg.title,
-                            });
-                        }
-                        consecutive_empty_turns = 0;
+                        self.ingest_system_notification(msg, event_tx.as_ref());
+                        state.consecutive_empty_turns = 0;
                         self.save_snapshot();
                         continue;
                     }
@@ -839,7 +643,7 @@ impl Orchestrator {
                     && resp.finish_reason.as_deref() != Some("length")
                 {
                     self.phase = Phase::Done;
-                    final_summary = resp.parsed.content.clone();
+                    state.final_summary = resp.parsed.content.clone();
                     self.save_snapshot();
                     break;
                 }
@@ -849,7 +653,7 @@ impl Orchestrator {
                     && !resp.parsed.is_repetitive_loop
                 {
                     if self.phase == Phase::Exec && !self.options.is_swarm_worker {
-                        if plan_review_due {
+                        if state.plan_review_due {
                             self.ctx.append_user(
                                 "Call `enter_plan_mode` now to complete the pending plan review.",
                             );
@@ -864,29 +668,30 @@ impl Orchestrator {
                         );
                     }
                 }
-                if consecutive_empty_turns >= self.config.escalation.max_empty_turns
+                if state.consecutive_empty_turns >= self.config.escalation.max_empty_turns
                     && self.phase == Phase::Exec
                 {
                     if self
                         .transition_to_recover(
                             "consecutive empty or truncated turns",
-                            &mut recoveries_used,
+                            &mut state.recoveries_used,
                             event_tx.as_ref(),
                         )
                         .await
                         .is_err()
                     {
                         self.phase = Phase::Failed;
-                        final_summary = "Exceeded max_recoveries after repeated stalls".to_owned();
+                        state.final_summary =
+                            "Exceeded max_recoveries after repeated stalls".to_owned();
                         break;
                     }
-                    consecutive_empty_turns = 0;
+                    state.consecutive_empty_turns = 0;
                 }
                 self.save_snapshot();
                 continue;
             }
 
-            adaptive_thinking = None;
+            state.adaptive_thinking = None;
             let mut phase_changed = false;
             for call in &resp.parsed.tool_calls {
                 if let Some(ref tx) = event_tx {
@@ -899,7 +704,7 @@ impl Orchestrator {
 
                 let exec_res = self
                     .executor
-                    .execute(self.phase, plan_review_due, call)
+                    .execute(self.phase, state.plan_review_due, call)
                     .await;
                 if self.phase == Phase::Exec {
                     self.exec_invocations_since_review += 1;
@@ -915,208 +720,32 @@ impl Orchestrator {
                     self.trace.stats.edit_attempts += 1;
                     if exec_res.is_edit_rejection {
                         self.trace.stats.edit_rejections += 1;
-                        consecutive_edit_rejections += 1;
+                        state.consecutive_edit_rejections += 1;
                     } else {
-                        consecutive_edit_rejections = 0;
+                        state.consecutive_edit_rejections = 0;
                     }
                 }
                 if call.name == "shell_exec" {
                     self.trace.stats.shell_runs += 1;
                     if exec_res.is_test_failure {
                         self.trace.stats.shell_failures += 1;
-                        consecutive_test_failures += 1;
+                        state.consecutive_test_failures += 1;
                     } else {
-                        consecutive_test_failures = 0;
+                        state.consecutive_test_failures = 0;
                     }
                 }
 
                 let mut observation_text = exec_res.output.clone();
                 let mut is_err = exec_res.is_error;
-
-                match exec_res.control {
-                    ToolControlSignal::SubmitPlan(mut plan)
-                    | ToolControlSignal::ExitPlanMode(mut plan) => {
-                        if plan.goal.is_empty() {
-                            plan.goal = self.goal.clone();
-                        }
-                        if plan.steps.is_empty() && !self.steps.is_empty() {
-                            plan.steps = self.steps.clone();
-                        } else if !plan.steps.is_empty() {
-                            self.steps = plan.steps.clone();
-                        }
-                        let todo = plan.to_todo_markdown();
-                        let _ = std::fs::write(self.session_dir.join("todo.md"), &todo);
-                        let _ = std::fs::write(
-                            self.session_dir.join("plan.json"),
-                            serde_json::to_string_pretty(&plan).unwrap_or_default(),
-                        );
-                        let _ = std::fs::write(
-                            self.session_dir.join("steps.json"),
-                            serde_json::to_string_pretty(&self.steps).unwrap_or_default(),
-                        );
-                        if let Ok((art_path, meta)) = self.artifacts.write_artifact(
-                            "plan.md",
-                            &format!("{}\n\n{}", plan.summary, todo),
-                            "Execution plan",
-                            true,
-                            false,
-                        ) && let Some(ref tx) = event_tx
-                        {
-                            let _ = tx.send(UiEvent::ArtifactWritten {
-                                path: art_path,
-                                metadata: Box::new(meta),
-                            });
-                        }
-                        self.plan = Some(plan);
-                        if self.options.plan_only {
-                            self.phase = Phase::Done;
-                            final_summary = "Plan generated (--plan-only).".to_owned();
-                            phase_changed = true;
-                        } else {
-                            self.transition_phase(Phase::Exec, "plan accepted", event_tx.as_ref())
-                                .await?;
-                            self.exec_invocations_since_review = 0;
-                            plan_review_due = false;
-                            plan_review_notice_sent = false;
-                            consecutive_edit_rejections = 0;
-                            consecutive_test_failures = 0;
-                            consecutive_empty_turns = 0;
-                            phase_changed = true;
-                        }
-                    }
-                    ToolControlSignal::EnterPlanMode(reason) => {
-                        self.transition_phase(Phase::Plan, &reason, event_tx.as_ref())
-                            .await?;
-                        plan_review_due = false;
-                        plan_review_notice_sent = false;
-                        self.exec_invocations_since_review = 0;
-                        self.plan_reviews_done += 1;
-                        let diff = git_diff(&self.worktree, false)
-                            .await
-                            .unwrap_or_default()
-                            .chars()
-                            .take(3000)
-                            .collect::<String>();
-                        self.ctx.append_user(format!(
-                            "[plan review] Entered PLAN mode: {reason}\nReview progress, either call `exit_plan_mode` with a refined plan to continue execution or answer the user directly to finish.\nCurrent diff:\n```diff\n{diff}\n```"
-                        ));
-                        phase_changed = true;
-                    }
-                    ToolControlSignal::UpdateSteps(steps) => {
-                        self.steps = steps.clone();
-                        let _ = std::fs::write(
-                            self.session_dir.join("steps.json"),
-                            serde_json::to_string_pretty(&steps).unwrap_or_default(),
-                        );
-                        if let Some(ref mut plan) = self.plan {
-                            plan.steps = steps.clone();
-                            let _ = std::fs::write(
-                                self.session_dir.join("todo.md"),
-                                plan.to_todo_markdown(),
-                            );
-                        } else {
-                            let _ = std::fs::write(
-                                self.session_dir.join("todo.md"),
-                                render_steps_markdown(&steps),
-                            );
-                        }
-                        if let Some(ref tx) = event_tx {
-                            let _ = tx.send(UiEvent::StepsUpdated(steps));
-                        }
-                    }
-                    ToolControlSignal::UpdateFocus(focus) => {
-                        self.focus = Some(focus.clone());
-                        if let Some(ref tx) = event_tx {
-                            let _ = tx.send(UiEvent::FocusUpdated(focus));
-                        }
-                    }
-                    ToolControlSignal::ArtifactWritten {
-                        path,
-                        metadata,
-                        feedback,
-                    } => {
-                        if let Some(ref tx) = event_tx {
-                            let _ = tx.send(UiEvent::ArtifactWritten {
-                                path,
-                                metadata: Box::new(metadata),
-                            });
-                        }
-                        if let Some(fb) = feedback {
-                            observation_text =
-                                format!("{observation_text}\nUser requested changes: {fb}");
-                        }
-                    }
-                    ToolControlSignal::SubagentChanged {
-                        conversation_id,
-                        role,
-                        state,
-                    } => {
-                        if let Some(ref tx) = event_tx {
-                            let _ = tx.send(UiEvent::SubagentEvent {
-                                conversation_id,
-                                role,
-                                state,
-                            });
-                        }
-                    }
-                    ToolControlSignal::EscalateRecover(reason) => {
-                        if self
-                            .transition_to_recover(&reason, &mut recoveries_used, event_tx.as_ref())
-                            .await
-                            .is_err()
-                        {
-                            self.phase = Phase::Failed;
-                            final_summary = format!("Exceeded max_recoveries: {reason}");
-                        }
-                        plan_review_due = false;
-                        plan_review_notice_sent = false;
-                        phase_changed = true;
-                    }
-                    ToolControlSignal::TaskComplete(summary) => {
-                        self.phase = Phase::Done;
-                        final_summary = summary;
-                        phase_changed = true;
-                    }
-                    ToolControlSignal::SubmitResults(val) => {
-                        if let Some(ref schema) = self.options.worker_output_schema {
-                            if let Err(err) = validate_json_against_schema(&val, schema) {
-                                is_err = true;
-                                observation_text = format!(
-                                    "submit_results schema validation failed: {err}. Fix your JSON payload and call submit_results again."
-                                );
-                            } else {
-                                swarm_submitted_results = Some(val);
-                                self.phase = Phase::Done;
-                                final_summary = "Swarm subtask completed and validated.".to_owned();
-                                phase_changed = true;
-                            }
-                        } else {
-                            swarm_submitted_results = Some(val);
-                            self.phase = Phase::Done;
-                            final_summary = "Swarm subtask completed.".to_owned();
-                            phase_changed = true;
-                        }
-                    }
-                    ToolControlSignal::DispatchSwarm(tasks) => {
-                        let coord = SwarmCoordinator::new(
-                            self.config.clone(),
-                            self.repo_root.clone(),
-                            self.executor.approver.clone(),
-                        );
-                        match Box::pin(coord.run_tasks(tasks, event_tx.clone())).await {
-                            Ok(report) => {
-                                is_err = report.has_failures();
-                                observation_text =
-                                    serde_json::to_string_pretty(&report).unwrap_or_default();
-                            }
-                            Err(e) => {
-                                is_err = true;
-                                observation_text = format!("swarm_dispatch failed: {e}");
-                            }
-                        }
-                    }
-                    ToolControlSignal::None => {}
-                }
+                phase_changed = self
+                    .apply_tool_control_signal(
+                        exec_res.control,
+                        &mut observation_text,
+                        &mut is_err,
+                        &mut state,
+                        event_tx.as_ref(),
+                    )
+                    .await?;
 
                 self.transcript.record_step(
                     "MODEL",
@@ -1179,17 +808,19 @@ impl Orchestrator {
 
             // Deterministic escalation rules from EXEC -> RECOVER
             if !phase_changed && self.phase == Phase::Exec {
-                let escalate_reason = if consecutive_edit_rejections
+                let escalate_reason = if state.consecutive_edit_rejections
                     >= self.config.escalation.max_consecutive_edit_rejections
                 {
                     Some(format!(
-                        "{consecutive_edit_rejections} consecutive edit-hash rejections"
+                        "{} consecutive edit-hash rejections",
+                        state.consecutive_edit_rejections
                     ))
-                } else if consecutive_test_failures
+                } else if state.consecutive_test_failures
                     >= self.config.escalation.max_consecutive_test_failures
                 {
                     Some(format!(
-                        "{consecutive_test_failures} consecutive shell/test failures"
+                        "{} consecutive shell/test failures",
+                        state.consecutive_test_failures
                     ))
                 } else {
                     None
@@ -1197,31 +828,437 @@ impl Orchestrator {
 
                 if let Some(reason) = escalate_reason {
                     if self
-                        .transition_to_recover(&reason, &mut recoveries_used, event_tx.as_ref())
+                        .transition_to_recover(
+                            &reason,
+                            &mut state.recoveries_used,
+                            event_tx.as_ref(),
+                        )
                         .await
                         .is_err()
                     {
                         self.phase = Phase::Failed;
-                        final_summary = format!("Exceeded max_recoveries after: {reason}");
+                        state.final_summary = format!("Exceeded max_recoveries after: {reason}");
                         break;
                     }
-                    plan_review_due = false;
-                    plan_review_notice_sent = false;
-                    consecutive_edit_rejections = 0;
-                    consecutive_test_failures = 0;
+                    state.plan_review_due = false;
+                    state.plan_review_notice_sent = false;
+                    state.consecutive_edit_rejections = 0;
+                    state.consecutive_test_failures = 0;
                 }
             }
         }
 
         if !matches!(self.phase, Phase::Done | Phase::Failed) {
             self.phase = Phase::Failed;
-            final_summary = format!(
+            state.final_summary = format!(
                 "Reached max_turns ({}) without completion",
                 self.config.context_budget.max_turns
             );
         }
 
-        Ok(self.finish_run(final_summary, swarm_submitted_results, event_tx.as_ref()))
+        Ok(self.finish_run(
+            state.final_summary,
+            state.swarm_submitted_results,
+            event_tx.as_ref(),
+        ))
+    }
+
+    fn ingest_system_notification(
+        &mut self,
+        msg: AgentMessage,
+        event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
+    ) {
+        let block = msg.format_system_block();
+        self.ctx.append_user(block.clone());
+        self.transcript
+            .record_step("SYSTEM", "SYSTEM_MESSAGE", None, None, None, None, &block);
+        if let Some(tx) = event_tx {
+            let _ = tx.send(UiEvent::SystemNotification {
+                sender: msg.sender,
+                title: msg.title,
+            });
+        }
+    }
+
+    fn persist_plan_and_steps(
+        &mut self,
+        write_plan_artifact: bool,
+        event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
+    ) {
+        let _ = std::fs::write(
+            self.session_dir.join("steps.json"),
+            serde_json::to_string_pretty(&self.steps).unwrap_or_default(),
+        );
+        let todo = self
+            .plan
+            .as_ref()
+            .map(PlanArtifact::to_todo_markdown)
+            .unwrap_or_else(|| render_steps_markdown(&self.steps));
+        let _ = std::fs::write(self.session_dir.join("todo.md"), &todo);
+
+        if write_plan_artifact {
+            if let Some(ref plan) = self.plan {
+                let _ = std::fs::write(
+                    self.session_dir.join("plan.json"),
+                    serde_json::to_string_pretty(plan).unwrap_or_default(),
+                );
+                if let Ok((art_path, meta)) = self.artifacts.write_artifact(
+                    "plan.md",
+                    &format!("{}\n\n{}", plan.summary, todo),
+                    "Execution plan",
+                    true,
+                    false,
+                ) && let Some(tx) = event_tx
+                {
+                    let _ = tx.send(UiEvent::ArtifactWritten {
+                        path: art_path,
+                        metadata: Box::new(meta),
+                    });
+                }
+            }
+        } else if let Some(tx) = event_tx {
+            let _ = tx.send(UiEvent::StepsUpdated(self.steps.clone()));
+        }
+    }
+
+    async fn poll_turn_interrupts_and_reviews(
+        &mut self,
+        state: &mut TurnLoopState,
+        event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
+    ) -> Result<()> {
+        if let Some(ref mut rx) = self.user_interrupt_rx
+            && let Ok(user_msg) = rx.try_recv()
+        {
+            if self.phase == Phase::Exec {
+                self.transition_phase(Phase::Plan, "user message interrupt", event_tx)
+                    .await?;
+                state.plan_review_due = false;
+                state.plan_review_notice_sent = false;
+            }
+            self.ctx.append_user(user_msg.clone());
+            self.transcript.record_step(
+                "USER_EXPLICIT",
+                "USER_INPUT",
+                None,
+                None,
+                None,
+                None,
+                &user_msg,
+            );
+        }
+
+        let mut pending_compacts = Vec::new();
+        if let Some(ref mut rx) = self.compact_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                pending_compacts.push(cmd);
+            }
+        }
+        for cmd in pending_compacts {
+            let res = self
+                .compact_context(
+                    true,
+                    cmd.instructions.as_deref(),
+                    cmd.deterministic,
+                    event_tx,
+                )
+                .await;
+            if let Some(reply) = cmd.reply_tx {
+                let _ = reply.send(res);
+            }
+        }
+
+        let pending_msgs = self.hub.drain_pending(&self.agent_id).await;
+        for msg in pending_msgs {
+            self.ingest_system_notification(msg, event_tx);
+        }
+
+        if self.phase == Phase::Exec
+            && self.config.orchestrator.plan_review_cadence > 0
+            && self.exec_invocations_since_review >= self.config.orchestrator.plan_review_cadence
+            && self.plan_reviews_done < self.config.orchestrator.max_plan_reviews
+        {
+            state.plan_review_due = true;
+            if !state.plan_review_notice_sent {
+                state.plan_review_notice_sent = true;
+                let notice = format!(
+                    "[plan review due] {} execution tool invocations have run since the last plan review. Call `enter_plan_mode` now with a status report.",
+                    self.exec_invocations_since_review
+                );
+                self.ctx.append_user(notice.clone());
+                self.transcript.record_step(
+                    "SYSTEM",
+                    "SYSTEM_MESSAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    &notice,
+                );
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(UiEvent::PlanReviewTriggered {
+                        invocations: self.exec_invocations_since_review,
+                    });
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn chat_turn_with_overflow_retry(
+        &mut self,
+        endpoint: &EndpointSpec,
+        thinking: ThinkingEffort,
+        plan_review_due: bool,
+        event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
+    ) -> Result<ChatResponse> {
+        let mut overflow_attempt = 0usize;
+        loop {
+            let allowed_tools = tools_for_phase_filtered(
+                &self.executor.specs,
+                self.phase,
+                self.options.is_swarm_worker,
+                self.options.read_only_only,
+                plan_review_due,
+            );
+            let messages = self.ctx.build_messages();
+            let est_tokens = self.ctx.estimated_tokens();
+
+            let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
+            let forward_handle = event_tx.map(|ui_tx| {
+                let ui_tx = ui_tx.clone();
+                let phase = self.phase;
+                tokio::spawn(async move {
+                    while let Some(delta) = delta_rx.recv().await {
+                        let _ = ui_tx.send(UiEvent::StreamDelta { phase, delta });
+                    }
+                })
+            });
+
+            let call_res = self
+                .client
+                .chat_completion(
+                    ChatRequest {
+                        endpoint,
+                        messages: &messages,
+                        allowed_tools: &allowed_tools,
+                        budget: &self.config.context_budget,
+                        estimated_prompt_tokens: est_tokens,
+                        stream: self.options.stream,
+                        thinking_override: Some(thinking),
+                    },
+                    Some(delta_tx),
+                )
+                .await;
+
+            if let Some(h) = forward_handle {
+                let _ = h.await;
+            }
+
+            match call_res {
+                Ok(r) => return Ok(r),
+                Err(err)
+                    if is_context_overflow_error(&err)
+                        && overflow_attempt < self.config.context_budget.max_overflow_retries =>
+                {
+                    overflow_attempt += 1;
+                    let force_det = overflow_attempt >= 2;
+                    let keep_win = force_det.then(|| {
+                        self.config
+                            .context_budget
+                            .min_observation_window_m
+                            .clamp(1, 2)
+                    });
+                    self.trace.log(
+                        "context_overflow_retry",
+                        self.phase,
+                        Some(&endpoint.model),
+                        None,
+                        json!({
+                            "attempt": overflow_attempt,
+                            "error": err.to_string(),
+                            "deterministic": force_det,
+                        }),
+                    );
+                    if let Some(tx) = event_tx {
+                        let _ = tx.send(UiEvent::Warning(format!(
+                            "Context limit hit; running emergency compaction (attempt {overflow_attempt})"
+                        )));
+                    }
+                    let compacted = self
+                        .compact_context_with_window(
+                            true,
+                            Some("Emergency context-overflow compaction"),
+                            force_det,
+                            keep_win,
+                            event_tx,
+                        )
+                        .await?;
+                    let shrunk = compacted.as_ref().is_some_and(|r| {
+                        r.estimated_tokens_after < r.estimated_tokens_before || r.folded_turns > 0
+                    });
+                    if !shrunk {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn apply_tool_control_signal(
+        &mut self,
+        control: ToolControlSignal,
+        observation_text: &mut String,
+        is_err: &mut bool,
+        state: &mut TurnLoopState,
+        event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
+    ) -> Result<bool> {
+        let mut phase_changed = false;
+        match control {
+            ToolControlSignal::SubmitPlan(mut plan) | ToolControlSignal::ExitPlanMode(mut plan) => {
+                if plan.goal.is_empty() {
+                    plan.goal = self.goal.clone();
+                }
+                if plan.steps.is_empty() && !self.steps.is_empty() {
+                    plan.steps = self.steps.clone();
+                } else if !plan.steps.is_empty() {
+                    self.steps = plan.steps.clone();
+                }
+                self.plan = Some(plan);
+                self.persist_plan_and_steps(true, event_tx);
+                if self.options.plan_only {
+                    self.phase = Phase::Done;
+                    state.final_summary = "Plan generated (--plan-only).".to_owned();
+                } else {
+                    self.transition_phase(Phase::Exec, "plan accepted", event_tx)
+                        .await?;
+                    self.exec_invocations_since_review = 0;
+                    state.plan_review_due = false;
+                    state.plan_review_notice_sent = false;
+                    state.consecutive_edit_rejections = 0;
+                    state.consecutive_test_failures = 0;
+                    state.consecutive_empty_turns = 0;
+                }
+                phase_changed = true;
+            }
+            ToolControlSignal::EnterPlanMode(reason) => {
+                self.transition_phase(Phase::Plan, &reason, event_tx)
+                    .await?;
+                state.plan_review_due = false;
+                state.plan_review_notice_sent = false;
+                self.exec_invocations_since_review = 0;
+                self.plan_reviews_done += 1;
+                let diff = git_diff(&self.worktree, false)
+                    .await
+                    .unwrap_or_default()
+                    .chars()
+                    .take(3000)
+                    .collect::<String>();
+                self.ctx.append_user(format!(
+                    "[plan review] Entered PLAN mode: {reason}\nReview progress, either call `exit_plan_mode` with a refined plan to continue execution or answer the user directly to finish.\nCurrent diff:\n```diff\n{diff}\n```"
+                ));
+                phase_changed = true;
+            }
+            ToolControlSignal::UpdateSteps(steps) => {
+                self.steps = steps.clone();
+                if let Some(ref mut plan) = self.plan {
+                    plan.steps = steps;
+                }
+                self.persist_plan_and_steps(false, event_tx);
+            }
+            ToolControlSignal::UpdateFocus(focus) => {
+                self.focus = Some(focus.clone());
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(UiEvent::FocusUpdated(focus));
+                }
+            }
+            ToolControlSignal::ArtifactWritten {
+                path,
+                metadata,
+                feedback,
+            } => {
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(UiEvent::ArtifactWritten {
+                        path,
+                        metadata: Box::new(metadata),
+                    });
+                }
+                if let Some(fb) = feedback {
+                    *observation_text = format!("{observation_text}\nUser requested changes: {fb}");
+                }
+            }
+            ToolControlSignal::SubagentChanged {
+                conversation_id,
+                role,
+                state: subagent_state,
+            } => {
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(UiEvent::SubagentEvent {
+                        conversation_id,
+                        role,
+                        state: subagent_state,
+                    });
+                }
+            }
+            ToolControlSignal::EscalateRecover(reason) => {
+                if self
+                    .transition_to_recover(&reason, &mut state.recoveries_used, event_tx)
+                    .await
+                    .is_err()
+                {
+                    self.phase = Phase::Failed;
+                    state.final_summary = format!("Exceeded max_recoveries: {reason}");
+                }
+                state.plan_review_due = false;
+                state.plan_review_notice_sent = false;
+                phase_changed = true;
+            }
+            ToolControlSignal::TaskComplete(summary) => {
+                self.phase = Phase::Done;
+                state.final_summary = summary;
+                phase_changed = true;
+            }
+            ToolControlSignal::SubmitResults(val) => {
+                if let Some(ref schema) = self.options.worker_output_schema
+                    && let Err(err) = validate_json_against_schema(&val, schema)
+                {
+                    *is_err = true;
+                    *observation_text = format!(
+                        "submit_results schema validation failed: {err}. Fix your JSON payload and call submit_results again."
+                    );
+                } else {
+                    state.swarm_submitted_results = Some(val);
+                    self.phase = Phase::Done;
+                    state.final_summary = if self.options.worker_output_schema.is_some() {
+                        "Swarm subtask completed and validated.".to_owned()
+                    } else {
+                        "Swarm subtask completed.".to_owned()
+                    };
+                    phase_changed = true;
+                }
+            }
+            ToolControlSignal::DispatchSwarm(tasks) => {
+                let coord = SwarmCoordinator::new(
+                    self.config.clone(),
+                    self.repo_root.clone(),
+                    self.executor.approver.clone(),
+                );
+                match Box::pin(coord.run_tasks(tasks, event_tx.cloned())).await {
+                    Ok(report) => {
+                        *is_err = report.has_failures();
+                        *observation_text =
+                            serde_json::to_string_pretty(&report).unwrap_or_default();
+                    }
+                    Err(e) => {
+                        *is_err = true;
+                        *observation_text = format!("swarm_dispatch failed: {e}");
+                    }
+                }
+            }
+            ToolControlSignal::None => {}
+        }
+        Ok(phase_changed)
     }
 
     pub(crate) fn fail_run(
