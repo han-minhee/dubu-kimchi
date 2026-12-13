@@ -377,3 +377,59 @@ async fn research_review_reconnect_and_cancel() {
     assert!(restored.queries.is_empty());
     assert!(reconnected.list_interactions().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn web_ui_serves_accessible_responsive_html() {
+    let dir = tempdir().unwrap();
+    let state = DaemonState::new(Config::default(), dir.path().into(), None);
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_addr = socket.local_addr().unwrap();
+    tokio::spawn(axum::serve(socket, build_router(state)).into_future());
+
+    let raw_http = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let resp = raw_http
+        .request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{web_addr}/"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&html_bytes);
+
+    assert!(html.contains("<meta name=\"color-scheme\" content=\"light dark\">"));
+    assert!(html.contains("<dialog"));
+    assert!(html.contains("btn-compact"));
+    assert!(html.contains("/compact"));
+    assert!(!html.contains("innerHTML"));
+    // Semantic landmarks, skip link, ARIA live region, tablist/tabpanel, and form labels
+    assert!(html.contains("class=\"skip-link\""));
+    assert!(html.contains("<header class=\"topbar\">"));
+    assert!(html.contains("<main id=\"main-content\""));
+    assert!(html.contains("<nav id=\"session-list\""));
+    assert!(html.contains("<h1 class=\"brand-title\">"));
+    assert!(html.contains("role=\"status\" aria-live=\"polite\""));
+    assert!(html.contains("role=\"tablist\""));
+    assert!(html.contains("role=\"tab\""));
+    assert!(html.contains("role=\"tabpanel\""));
+    assert!(html.contains("aria-selected=\"true\""));
+    assert!(html.contains("<label for=\"prompt-input\""));
+    assert!(html.contains("<label for=\"auth-token-input\""));
+    // Accessibility, contrast tokens, motion, tabular numbers, and responsive reflow invariants
+    assert!(html.contains(":focus-visible"));
+    assert!(html.contains("@media (hover: hover)"));
+    assert!(html.contains("prefers-reduced-motion: reduce"));
+    assert!(html.contains("font-variant-numeric: tabular-nums"));
+    assert!(html.contains("scrollbar-color:"));
+    assert!(html.contains("--accent-solid"));
+    assert!(html.contains("--accent-fg"));
+    assert!(html.contains("--border-control"));
+    assert!(html.contains("@media (max-width: 720px)"));
+    assert!(html.contains("minmax(0, 1fr)"));
+    assert!(html.contains("[hidden] { display: none !important; }"));
+    assert!(!html.contains("grid-template-rows: 48px"));
+}

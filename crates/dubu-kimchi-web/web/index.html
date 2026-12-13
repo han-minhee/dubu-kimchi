@@ -15,26 +15,35 @@
       --bg-elev-dark: #1d2430;
       --border-light: #d7dee8;
       --border-dark: #2a3342;
+      --border-control-light: #6b7280;
+      --border-control-dark: #6b7a90;
       --text-primary-light: #111827;
       --text-primary-dark: #e6edf5;
       --text-muted-light: #4b5563;
       --text-muted-dark: #9aa7b8;
       --accent-light: #0d5bd9;
       --accent-dark: #58a6ff;
+      --accent-solid-light: #0d5bd9;
+      --accent-solid-dark: #58a6ff;
+      --accent-fg-light: #ffffff;
+      --accent-fg-dark: #0b1220;
       --ok-light: #166534;
       --ok-dark: #3fb950;
-      --warn-light: #9a6700;
+      --warn-light: #7c4d00;
       --warn-dark: #d29922;
       --err-light: #b91c1c;
-      --err-dark: #f85149;
+      --err-dark: #ff7b72;
 
       --bg-canvas: var(--bg-canvas-light);
       --bg-panel: var(--bg-panel-light);
       --bg-elev: var(--bg-elev-light);
       --border: var(--border-light);
+      --border-control: var(--border-control-light);
       --text-primary: var(--text-primary-light);
       --text-muted: var(--text-muted-light);
       --accent: var(--accent-light);
+      --accent-solid: var(--accent-solid-light);
+      --accent-fg: var(--accent-fg-light);
       --ok: var(--ok-light);
       --warn: var(--warn-light);
       --err: var(--err-light);
@@ -42,6 +51,8 @@
       color-scheme: light dark;
       accent-color: var(--accent);
       scrollbar-color: var(--text-muted) var(--bg-elev);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
     }
 
     @media (prefers-color-scheme: dark) {
@@ -50,9 +61,12 @@
         --bg-panel: var(--bg-panel-dark);
         --bg-elev: var(--bg-elev-dark);
         --border: var(--border-dark);
+        --border-control: var(--border-control-dark);
         --text-primary: var(--text-primary-dark);
         --text-muted: var(--text-muted-dark);
         --accent: var(--accent-dark);
+        --accent-solid: var(--accent-solid-dark);
+        --accent-fg: var(--accent-fg-dark);
         --ok: var(--ok-dark);
         --warn: var(--warn-dark);
         --err: var(--err-dark);
@@ -65,9 +79,12 @@
         --bg-panel: light-dark(var(--bg-panel-light), var(--bg-panel-dark));
         --bg-elev: light-dark(var(--bg-elev-light), var(--bg-elev-dark));
         --border: light-dark(var(--border-light), var(--border-dark));
+        --border-control: light-dark(var(--border-control-light), var(--border-control-dark));
         --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
         --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
         --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-solid: light-dark(var(--accent-solid-light), var(--accent-solid-dark));
+        --accent-fg: light-dark(var(--accent-fg-light), var(--accent-fg-dark));
         --ok: light-dark(var(--ok-light), var(--ok-dark));
         --warn: light-dark(var(--warn-light), var(--warn-dark));
         --err: light-dark(var(--err-light), var(--err-dark));
@@ -77,6 +94,16 @@
     :root[data-theme="light"] { color-scheme: light; }
     :root[data-theme="dark"] { color-scheme: dark; }
 
+    .theme-switching *, .theme-switching *::before, .theme-switching *::after {
+      transition: none !important;
+    }
+
+    .scroller {
+      scrollbar-width: thin;
+      scrollbar-color: var(--text-muted) var(--bg-elev);
+      overscroll-behavior: contain;
+    }
+
     @supports not (scrollbar-color: auto) {
       .scroller { scrollbar-width: auto; }
       .scroller::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -85,42 +112,134 @@
     }
 
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
 
     body {
       margin: 0;
       font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      font-size: 14px;
-      line-height: 1.45;
+      font-size: 0.875rem;
+      line-height: 1.5;
       background: var(--bg-canvas);
       color: var(--text-primary);
-      height: 100dvh;
+      min-height: 100dvh;
       display: grid;
-      grid-template-rows: 48px 1fr;
+      grid-template-rows: auto minmax(0, 1fr);
+      overflow-x: clip;
+    }
+
+    h1, h2, h3 {
+      line-height: 1.25;
+      margin: 0;
+    }
+
+    a {
+      color: var(--accent);
+      text-underline-offset: 0.15em;
+      text-decoration-thickness: from-font;
+      overflow-wrap: anywhere;
     }
 
     code, pre, .mono {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 12.5px;
+      font-size: 0.8125rem;
+    }
+
+    .tabular-nums, .badge, .session-meta, .kv-grid {
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .skip-link {
+      position: absolute;
+      inset-block-start: -999px;
+      inset-inline-start: 0.75rem;
+      z-index: 100;
+      padding: 0.5rem 0.875rem;
+      background: var(--accent-solid);
+      color: var(--accent-fg);
+      border-radius: 6px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+
+    .skip-link:focus {
+      inset-block-start: 0.75rem;
     }
 
     button, select, input, textarea {
       font: inherit;
       color: inherit;
+      max-width: 100%;
+    }
+
+    button, select, input[type="text"], input[type="password"], textarea {
+      border: 1px solid var(--border-control);
     }
 
     button {
       cursor: pointer;
       background: var(--bg-elev);
-      border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 5px 10px;
+      padding: 0.4375rem 0.75rem;
+      min-height: 36px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.375rem;
+      text-align: center;
+      -webkit-tap-highlight-color: transparent;
     }
 
-    button:hover { border-color: var(--accent); }
+    @media (prefers-reduced-motion: no-preference) {
+      button, select, input, textarea, .session-item, a {
+        transition: border-color 150ms ease-out, background-color 150ms ease-out, color 150ms ease-out, transform 150ms ease-out;
+      }
+      button:not(:disabled):active {
+        transform: scale(0.96);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition: none !important;
+        animation: none !important;
+      }
+    }
+
+    @media (hover: hover) {
+      button:not(:disabled):hover { border-color: var(--accent); }
+      .session-item:hover { border-color: var(--accent); }
+      details.thinking-box summary:hover { color: var(--text-primary); }
+      a:hover { text-decoration-thickness: 2px; }
+    }
+
+    :where(button, select, input, textarea, summary, a, [tabindex]):focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      scroll-margin-block: 1rem;
+    }
+
+    @media (forced-colors: active) {
+      :where(button, select, input, textarea, summary, a, [tabindex]):focus-visible {
+        outline: 2px solid Highlight;
+      }
+    }
+
     button.primary {
-      background: var(--accent);
-      color: #ffffff;
-      border-color: var(--accent);
+      background: var(--accent-solid);
+      color: var(--accent-fg);
+      border-color: var(--accent-solid);
       font-weight: 600;
     }
     button.danger {
@@ -130,31 +249,57 @@
 
     .topbar {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding: 0 14px;
+      gap: 0.5rem 0.75rem;
+      min-height: 48px;
+      padding: 0.5rem 0.875rem;
       background: var(--bg-panel);
       border-bottom: 1px solid var(--border);
     }
 
     .brand {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 10px;
+      gap: 0.5rem 0.625rem;
       font-weight: 700;
+      min-width: 0;
+    }
+
+    .brand-title {
+      font-size: 1rem;
+      font-weight: 700;
+    }
+
+    .topbar-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      min-width: 0;
+    }
+
+    .theme-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.375rem;
+      font-size: 0.75rem;
     }
 
     .badge {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      padding: 2px 8px;
+      gap: 0.3125rem;
+      padding: 0.125rem 0.5rem;
       border-radius: 999px;
-      font-size: 12px;
+      font-size: 0.75rem;
       font-weight: 600;
       background: var(--bg-elev);
       border: 1px solid var(--border);
+      max-width: 100%;
+      overflow-wrap: anywhere;
     }
 
     .badge.ok { color: var(--ok); border-color: var(--ok); }
@@ -163,17 +308,8 @@
 
     .workspace-grid {
       display: grid;
-      grid-template-columns: 260px minmax(360px, 1fr) 360px;
+      grid-template-columns: minmax(220px, 260px) minmax(0, 1fr) minmax(260px, 340px);
       min-height: 0;
-    }
-
-    @media (max-width: 1020px) {
-      .workspace-grid {
-        grid-template-columns: 220px 1fr;
-      }
-      .aux-pane {
-        display: none;
-      }
     }
 
     .sidebar, .aux-pane {
@@ -181,164 +317,205 @@
       display: flex;
       flex-direction: column;
       min-height: 0;
+      min-width: 0;
     }
 
-    .sidebar { border-right: 1px solid var(--border); }
-    .aux-pane { border-left: 1px solid var(--border); }
+    .sidebar { border-inline-end: 1px solid var(--border); }
+    .aux-pane { border-inline-start: 1px solid var(--border); }
 
     .section-hdr {
-      padding: 10px 12px;
-      font-size: 12px;
+      padding: 0.625rem 0.75rem;
+      font-size: 0.75rem;
       font-weight: 700;
       text-transform: uppercase;
-      letter-spacing: 0.04em;
+      letter-spacing: 0.05em;
       color: var(--text-muted);
       border-bottom: 1px solid var(--border);
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .section-hdr h2 {
+      font-size: 0.75rem;
+      font-weight: 700;
     }
 
     .scroller {
       overflow-y: auto;
       min-height: 0;
       flex: 1;
-      padding: 10px;
+      padding: 0.625rem;
     }
 
     .session-item {
       width: 100%;
-      text-align: left;
-      padding: 8px 10px;
-      margin-bottom: 6px;
+      text-align: start;
+      padding: 0.5rem 0.625rem;
+      margin-bottom: 0.375rem;
       border-radius: 6px;
       background: var(--bg-elev);
-      border: 1px solid transparent;
+      border: 1px solid var(--border);
       display: flex;
       flex-direction: column;
-      gap: 3px;
+      align-items: stretch;
+      justify-content: flex-start;
+      gap: 0.25rem;
+      min-height: 44px;
+      overflow-wrap: anywhere;
     }
 
     .session-item.active {
       border-color: var(--accent);
+      box-shadow: inset 3px 0 0 var(--accent);
     }
 
     .session-meta {
       display: flex;
+      flex-wrap: wrap;
       justify-content: space-between;
-      font-size: 11.5px;
+      gap: 0.25rem 0.5rem;
+      font-size: 0.75rem;
       color: var(--text-muted);
     }
 
     .sidebar-controls {
-      padding: 10px 12px;
+      padding: 0.625rem 0.75rem;
       border-top: 1px solid var(--border);
       display: grid;
-      gap: 8px;
-      font-size: 12.5px;
+      gap: 0.5rem;
+      font-size: 0.8125rem;
     }
 
     .ctrl-row {
       display: flex;
+      flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
-      gap: 8px;
+      gap: 0.375rem 0.5rem;
+      min-width: 0;
     }
 
-    .ctrl-row select {
+    .ctrl-row > .mono {
+      overflow-wrap: anywhere;
+      min-width: 0;
+    }
+
+    select {
       background: var(--bg-elev);
-      border: 1px solid var(--border);
       border-radius: 5px;
-      padding: 3px 6px;
+      padding: 0.3125rem 0.5rem;
+      min-height: 36px;
     }
 
     .chat-pane {
       display: flex;
       flex-direction: column;
       min-height: 0;
+      min-width: 0;
       background: var(--bg-canvas);
     }
 
     .focus-bar {
-      padding: 8px 14px;
+      padding: 0.5rem 0.875rem;
       background: var(--bg-panel);
       border-bottom: 1px solid var(--border);
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 10px;
-      font-size: 12.5px;
+      gap: 0.5rem 0.625rem;
+      font-size: 0.8125rem;
+    }
+
+    #focus-text {
+      flex: 1 1 140px;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
 
     .chat-feed {
       flex: 1;
       overflow-y: auto;
-      padding: 14px;
+      padding: 0.875rem;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 0.625rem;
+      min-height: 120px;
+    }
+
+    .empty-state {
+      color: var(--text-muted);
+      margin: 0.25rem 0;
+      font-size: 0.875rem;
     }
 
     .card {
       background: var(--bg-panel);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 10px 12px;
+      padding: 0.625rem 0.75rem;
       white-space: pre-wrap;
-      word-break: break-word;
+      overflow-wrap: anywhere;
+      max-width: 75ch;
     }
 
     .card.user {
-      border-left: 3px solid var(--accent);
+      border-inline-start: 3px solid var(--accent);
     }
 
     .card.system {
-      border-left: 3px solid var(--warn);
+      border-inline-start: 3px solid var(--warn);
       background: var(--bg-elev);
-      font-size: 12.5px;
+      font-size: 0.8125rem;
     }
 
     .card.tool {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 12px;
+      font-size: 0.75rem;
       background: var(--bg-elev);
+      max-width: 100%;
     }
 
     .card.tool.err {
-      border-left: 3px solid var(--err);
+      border-inline-start: 3px solid var(--err);
     }
 
     .card.phase-divider {
       text-align: center;
-      font-size: 12px;
+      font-size: 0.75rem;
       font-weight: 600;
       color: var(--text-muted);
       background: transparent;
       border-style: dashed;
-      padding: 6px 10px;
+      padding: 0.375rem 0.625rem;
+      max-width: 100%;
     }
 
     details.thinking-box {
       background: var(--bg-elev);
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 6px 10px;
+      padding: 0.375rem 0.625rem;
       color: var(--text-muted);
-      font-size: 12.5px;
+      font-size: 0.8125rem;
     }
 
     details.thinking-box summary {
       cursor: pointer;
       font-weight: 600;
-      user-select: none;
+      min-height: 28px;
+      display: flex;
+      align-items: center;
     }
 
     .composer {
       background: var(--bg-panel);
       border-top: 1px solid var(--border);
-      padding: 10px 14px;
+      padding: 0.625rem 0.875rem;
       display: grid;
-      gap: 8px;
+      gap: 0.5rem;
     }
 
     .composer textarea {
@@ -348,54 +525,77 @@
       field-sizing: content;
       resize: vertical;
       background: var(--bg-elev);
-      border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 8px 10px;
+      padding: 0.5rem 0.625rem;
     }
 
-    .composer-actions, .composer-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-    .composer-actions {
+    .composer-actions, .composer-tools {
+      display: flex;
+      flex-wrap: wrap;
       align-items: center;
+      gap: 0.5rem 0.625rem;
+    }
+
+    .composer-actions {
       justify-content: space-between;
-      gap: 10px;
+    }
+
+    .check-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.375rem;
+      font-size: 0.8125rem;
+      min-height: 36px;
+      padding: 0.125rem 0.25rem;
+      cursor: pointer;
+    }
+
+    .check-label input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      margin: 0;
+      flex-shrink: 0;
     }
 
     .tab-bar {
       display: flex;
-      gap: 4px;
-      padding: 8px;
+      gap: 0.375rem;
+      padding: 0.5rem;
       border-bottom: 1px solid var(--border);
       flex-wrap: wrap;
     }
 
     .tab-btn {
-      font-size: 12px;
-      padding: 4px 8px;
+      font-size: 0.75rem;
+      padding: 0.375rem 0.625rem;
+      min-height: 36px;
     }
 
     .tab-btn.active {
-      background: var(--accent);
-      color: #ffffff;
-      border-color: var(--accent);
+      background: var(--accent-solid);
+      color: var(--accent-fg);
+      border-color: var(--accent-solid);
+      font-weight: 600;
     }
 
     .step-row {
       display: flex;
-      gap: 8px;
-      padding: 6px 8px;
+      gap: 0.5rem;
+      padding: 0.375rem 0.5rem;
       border-radius: 6px;
       background: var(--bg-elev);
-      margin-bottom: 6px;
-      font-size: 13px;
+      margin-bottom: 0.375rem;
+      font-size: 0.8125rem;
+      overflow-wrap: anywhere;
     }
 
     .kv-grid {
       display: grid;
-      grid-template-columns: 1fr auto;
-      gap: 6px 10px;
-      font-size: 12.5px;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 0.375rem 0.625rem;
+      font-size: 0.8125rem;
       background: var(--bg-elev);
-      padding: 10px;
+      padding: 0.625rem;
       border-radius: 6px;
     }
 
@@ -406,7 +606,8 @@
       color: var(--text-primary);
       max-width: 560px;
       width: 92vw;
-      padding: 18px;
+      padding: 1.125rem;
+      overscroll-behavior: contain;
     }
 
     dialog:modal {
@@ -421,47 +622,113 @@
 
     .dialog-actions {
       display: flex;
+      flex-wrap: wrap;
       justify-content: flex-end;
-      gap: 8px;
-      margin-top: 14px;
+      gap: 0.5rem;
+      margin-top: 0.875rem;
     }
 
     .field-input {
       width: 100%;
       background: var(--bg-elev);
-      border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 7px 9px;
-      margin-top: 6px;
+      padding: 0.5rem 0.625rem;
+      margin-top: 0.375rem;
+      min-height: 38px;
+    }
+
+    @media (min-width: 1021px) {
+      .sidebar .scroller {
+        min-height: 100px;
+        max-height: calc(100dvh - 260px);
+      }
+      .chat-feed {
+        max-height: max(180px, calc(100dvh - 220px));
+      }
+      .aux-pane .scroller {
+        min-height: 120px;
+        max-height: calc(100dvh - 130px);
+      }
+    }
+
+    @media (max-width: 1020px) {
+      body {
+        height: auto;
+        min-height: 100dvh;
+      }
+      .workspace-grid {
+        grid-template-columns: minmax(200px, 240px) minmax(0, 1fr);
+      }
+      .chat-pane {
+        min-height: 60dvh;
+      }
+      .aux-pane {
+        grid-column: 1 / -1;
+        border-inline-start: none;
+        border-top: 1px solid var(--border);
+        min-height: 240px;
+        max-height: 420px;
+      }
+    }
+
+    @media (max-width: 720px) {
+      input, select, textarea {
+        font-size: 1rem;
+      }
+      .workspace-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .sidebar {
+        border-inline-end: none;
+        border-bottom: 1px solid var(--border);
+      }
+      .sidebar .scroller {
+        max-height: 220px;
+      }
+      .chat-pane {
+        min-height: 55dvh;
+      }
+      .aux-pane {
+        max-height: none;
+      }
+    }
+
+    @media (pointer: coarse) {
+      button, select, .tab-btn, .check-label {
+        min-height: 44px;
+      }
     }
   </style>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to conversation</a>
+  <div id="live-status" class="sr-only" role="status" aria-live="polite"></div>
+
   <header class="topbar">
     <div class="brand">
-      <span>Dubu Kimchi</span>
-      <span id="conn-badge" class="badge warn">Connecting...</span>
+      <h1 class="brand-title">Dubu Kimchi</h1>
+      <span id="conn-badge" class="badge warn">Connecting…</span>
       <span id="branch-badge" class="badge mono">branch: -</span>
     </div>
-    <div style="display:flex;align-items:center;gap:8px;">
-      <label class="mono" style="font-size:12px;">Theme
+    <div class="topbar-controls">
+      <label class="theme-label mono">Theme
         <select id="theme-select">
           <option value="system">System</option>
           <option value="dark">Dark</option>
           <option value="light">Light</option>
         </select>
       </label>
-      <button type="button" id="btn-auth">Token</button>
+      <button type="button" id="btn-auth" aria-label="Token settings">Token</button>
     </div>
   </header>
 
-  <main class="workspace-grid">
-    <aside class="sidebar">
+  <div class="workspace-grid">
+    <aside class="sidebar" aria-label="Sessions and settings">
       <div class="section-hdr">
-        <span>Sessions</span>
-        <button type="button" id="btn-new-session" class="primary">+ New</button>
+        <h2>Sessions</h2>
+        <button type="button" id="btn-new-session" class="primary"><span aria-hidden="true">+ </span>New session</button>
       </div>
-      <div id="session-list" class="scroller"></div>
+      <nav id="session-list" class="scroller" aria-label="Session history"></nav>
       <div class="sidebar-controls">
         <div class="ctrl-row">
           <span>Planner</span>
@@ -492,49 +759,53 @@
       </div>
     </aside>
 
-    <section class="chat-pane">
+    <main id="main-content" class="chat-pane" aria-label="Conversation">
+      <h2 class="sr-only">Conversation</h2>
       <div class="focus-bar">
         <span id="phase-badge" class="badge">PLAN</span>
-        <span id="focus-text" style="flex:1;min-width:140px;">Idle — enter a task below</span>
+        <span id="focus-text">Idle — enter a task below</span>
         <span id="kv-badge" class="badge mono">KV: 0%</span>
         <span id="prefix-badge" class="badge ok mono">Prefix OK</span>
       </div>
-      <div id="chat-feed" class="chat-feed scroller"></div>
+      <div id="chat-feed" class="chat-feed scroller" role="log" aria-label="Conversation feed"></div>
       <form id="composer-form" class="composer">
-        <textarea id="prompt-input" placeholder="Describe a task, ask a question, or send a mid-execution instruction... (Enter to send, Shift+Enter for newline)"></textarea>
+        <label for="prompt-input" class="sr-only">Task prompt</label>
+        <textarea id="prompt-input" placeholder="Describe a task, ask a question, or send a mid-execution instruction… (Enter to send, Shift+Enter for newline)"></textarea>
         <div class="composer-actions">
           <div class="composer-tools">
-            <label style="display:flex;align-items:center;gap:5px;font-size:12.5px;">
+            <label class="check-label">
               <input type="checkbox" id="chk-plan-only"> Plan only
             </label>
             <button type="button" id="btn-compact">Compact</button>
-            <label><input type="checkbox" id="research-mode"> Deep Research</label>
-            <label id="review-option" hidden><input type="checkbox" id="review-plan"> Review plan</label>
+            <label class="check-label"><input type="checkbox" id="research-mode"> Deep Research</label>
+            <label id="review-option" class="check-label" hidden><input type="checkbox" id="review-plan"> Review plan</label>
             <button type="button" id="stop-research" hidden>Stop research</button>
-            <button type="button" id="btn-open-swarm">/swarm</button>
+            <button type="button" id="btn-open-swarm" aria-label="/swarm subtasks">/swarm</button>
           </div>
           <button type="submit" class="primary">Send</button>
         </div>
       </form>
-    </section>
+    </main>
 
-    <aside class="aux-pane">
-      <div class="tab-bar" role="tablist">
-        <button type="button" class="tab-btn active" data-tab="steps">Steps</button>
-        <button type="button" class="tab-btn" data-tab="tasks">Tasks</button>
-        <button type="button" class="tab-btn" data-tab="subagents">Subagents</button>
-        <button type="button" class="tab-btn" data-tab="artifacts">Artifacts</button>
-        <button type="button" class="tab-btn" data-tab="trace">Files &amp; Trace</button>
+    <aside class="aux-pane" aria-label="Session inspector">
+      <h2 class="sr-only">Session inspector</h2>
+      <div class="tab-bar" role="tablist" aria-label="Inspector sections">
+        <button type="button" id="tab-steps" class="tab-btn active" role="tab" aria-selected="true" aria-controls="aux-content" tabindex="0" data-tab="steps">Steps</button>
+        <button type="button" id="tab-tasks" class="tab-btn" role="tab" aria-selected="false" aria-controls="aux-content" tabindex="-1" data-tab="tasks">Tasks</button>
+        <button type="button" id="tab-subagents" class="tab-btn" role="tab" aria-selected="false" aria-controls="aux-content" tabindex="-1" data-tab="subagents">Subagents</button>
+        <button type="button" id="tab-artifacts" class="tab-btn" role="tab" aria-selected="false" aria-controls="aux-content" tabindex="-1" data-tab="artifacts">Artifacts</button>
+        <button type="button" id="tab-trace" class="tab-btn" role="tab" aria-selected="false" aria-controls="aux-content" tabindex="-1" data-tab="trace">Files &amp; Trace</button>
       </div>
-      <div id="aux-content" class="scroller"></div>
+      <div id="aux-content" class="scroller" role="tabpanel" aria-labelledby="tab-steps" tabindex="0"></div>
     </aside>
-  </main>
+  </div>
 
   <dialog id="auth-dialog" aria-labelledby="auth-title">
-    <h2 id="auth-title" style="margin-top:0;">Remote Access Token</h2>
+    <h2 id="auth-title">Remote Access Token</h2>
     <p style="color:var(--text-muted);margin:6px 0;">Enter the bearer token printed by <code>dubu-kimchi web</code>.</p>
     <form method="dialog" id="auth-form">
-      <input id="auth-token-input" class="field-input mono" type="password" placeholder="Token" autofocus>
+      <label for="auth-token-input" class="sr-only">Bearer token</label>
+      <input id="auth-token-input" class="field-input mono" type="password" autocomplete="current-password" placeholder="Token" autofocus>
       <div class="dialog-actions">
         <button type="submit" value="cancel">Cancel</button>
         <button type="submit" value="login" class="primary">Authenticate</button>
@@ -543,9 +814,9 @@
   </dialog>
 
   <dialog id="approval-dialog" aria-labelledby="approval-title">
-    <h2 id="approval-title" style="margin-top:0;">Privileged Action Approval</h2>
-    <p id="approval-summary" class="mono" style="background:var(--bg-elev);padding:8px;border-radius:6px;"></p>
-    <p id="approval-reasons" style="color:var(--warn);font-size:13px;"></p>
+    <h2 id="approval-title">Privileged Action Approval</h2>
+    <p id="approval-summary" class="mono" style="background:var(--bg-elev);padding:8px;border-radius:6px;overflow-wrap:anywhere;"></p>
+    <p id="approval-reasons" style="color:var(--warn);font-size:0.8125rem;"></p>
     <form method="dialog">
       <div class="dialog-actions">
         <button type="submit" value="deny" autofocus>Deny</button>
@@ -555,7 +826,7 @@
   </dialog>
 
   <dialog id="question-dialog" aria-labelledby="question-title">
-    <h2 id="question-title" style="margin-top:0;">Agent Question</h2>
+    <h2 id="question-title">Agent Question</h2>
     <form method="dialog" id="question-form">
       <div id="question-fields"></div>
       <div class="dialog-actions">
@@ -565,10 +836,11 @@
   </dialog>
 
   <dialog id="artifact-dialog" aria-labelledby="artifact-title">
-    <h2 id="artifact-title" style="margin-top:0;">Artifact Feedback Requested</h2>
-    <p id="artifact-review-meta" style="color:var(--text-muted);"></p>
+    <h2 id="artifact-title">Artifact Feedback Requested</h2>
+    <p id="artifact-review-meta" style="color:var(--text-muted);overflow-wrap:anywhere;"></p>
     <form method="dialog">
-      <textarea id="artifact-feedback-input" class="field-input" rows="3" placeholder="Optional feedback (leave empty to proceed)..."></textarea>
+      <label for="artifact-feedback-input" class="sr-only">Artifact feedback</label>
+      <textarea id="artifact-feedback-input" class="field-input" rows="3" placeholder="Optional feedback (leave empty to proceed)…"></textarea>
       <div class="dialog-actions">
         <button type="submit" value="feedback">Send Feedback</button>
         <button type="submit" value="proceed" class="primary" autofocus>Proceed</button>
@@ -577,9 +849,10 @@
   </dialog>
 
   <dialog id="swarm-dialog" aria-labelledby="swarm-title">
-    <h2 id="swarm-title" style="margin-top:0;">Launch /swarm Subtasks</h2>
-    <p style="color:var(--text-muted);font-size:13px;">Enter one subtask prompt per line. Each runs in an isolated git worktree.</p>
+    <h2 id="swarm-title">Launch /swarm Subtasks</h2>
+    <p style="color:var(--text-muted);font-size:0.8125rem;">Enter one subtask prompt per line. Each runs in an isolated git worktree.</p>
     <form method="dialog">
+      <label for="swarm-tasks-input" class="sr-only">Swarm subtask prompts</label>
       <textarea id="swarm-tasks-input" class="field-input" rows="5" placeholder="Audit crate A for unwrap() calls&#10;Add unit tests for parser"></textarea>
       <div class="dialog-actions">
         <button type="submit" value="cancel">Cancel</button>
@@ -609,18 +882,47 @@
 
     const el = (id) => document.getElementById(id);
 
+    function announceStatus(msg) {
+      const region = el('live-status');
+      if (!region) return;
+      region.textContent = '';
+      requestAnimationFrame(() => { region.textContent = msg; });
+    }
+
+    function clearChatEmptyState() {
+      el('chat-empty')?.remove();
+    }
+
+    function renderChatEmptyState() {
+      const feed = el('chat-feed');
+      if (feed.children.length === 0) {
+        const p = document.createElement('p');
+        p.id = 'chat-empty';
+        p.className = 'empty-state';
+        p.textContent = 'No messages yet. Enter a task below to start a session.';
+        feed.appendChild(p);
+      }
+    }
+
     // Theme selector
     const themeSelect = el('theme-select');
     const savedTheme = localStorage.getItem('dk-theme') || 'system';
     themeSelect.value = savedTheme;
-    applyTheme(savedTheme);
+    applyTheme(savedTheme, false);
     themeSelect.addEventListener('change', () => {
       localStorage.setItem('dk-theme', themeSelect.value);
-      applyTheme(themeSelect.value);
+      applyTheme(themeSelect.value, true);
     });
-    function applyTheme(val) {
+    function applyTheme(val, suppressTransitions) {
+      if (suppressTransitions) {
+        document.documentElement.classList.add('theme-switching');
+      }
       if (val === 'system') document.documentElement.removeAttribute('data-theme');
       else document.documentElement.setAttribute('data-theme', val);
+      if (suppressTransitions) {
+        getComputedStyle(document.documentElement).color;
+        requestAnimationFrame(() => document.documentElement.classList.remove('theme-switching'));
+      }
     }
 
     async function api(path, opts = {}) {
@@ -681,10 +983,19 @@
     function renderSessions() {
       const list = el('session-list');
       list.replaceChildren();
+      if (!state.sessions.length) {
+        const p = document.createElement('p');
+        p.className = 'empty-state';
+        p.textContent = 'No sessions yet. Enter a task below to create one.';
+        list.appendChild(p);
+        return;
+      }
       for (const s of state.sessions) {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'session-item' + (s.session_id === state.sessionId ? ' active' : '');
+        const isActive = s.session_id === state.sessionId;
+        btn.className = 'session-item' + (isActive ? ' active' : '');
+        if (isActive) btn.setAttribute('aria-current', 'true');
         const title = document.createElement('div');
         title.textContent = s.goal || s.session_id;
         title.style.fontWeight = '600';
@@ -735,6 +1046,7 @@
         }
       }
       renderAux();
+      renderChatEmptyState();
     }
 
     el('research-mode').onchange = () => {
@@ -780,6 +1092,7 @@
       }
       for (const s of r.sources) card.append(document.createElement('br'), link(s, `[${s.id}] ${s.title || s.url}`));
       const save = document.createElement('button');
+      save.type = 'button';
       save.textContent = 'Download Markdown';
       save.onclick = () => {
         const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([r.report],{type:'text/markdown'}));
@@ -789,6 +1102,7 @@
     }
 
     function appendCard(kind, text) {
+      clearChatEmptyState();
       state.streamThinkEl = null;
       state.streamTextEl = null;
       const feed = el('chat-feed');
@@ -800,6 +1114,7 @@
     }
 
     function appendToolCard(header, body, isErr) {
+      clearChatEmptyState();
       state.streamThinkEl = null;
       state.streamTextEl = null;
       const feed = el('chat-feed');
@@ -816,6 +1131,7 @@
     }
 
     function appendDelta(kind, chunk) {
+      clearChatEmptyState();
       const feed = el('chat-feed');
       if (kind === 'thinking') {
         if (!state.streamThinkEl) {
@@ -923,6 +1239,13 @@
           box.appendChild(p);
         }
       } else if (state.activeTab === 'artifacts') {
+        if (!state.artifacts.length) {
+          const p = document.createElement('p');
+          p.className = 'empty-state';
+          p.textContent = 'No artifacts yet.';
+          box.appendChild(p);
+          return;
+        }
         for (const art of state.artifacts) {
           const btn = document.createElement('button');
           btn.type = 'button';
@@ -983,12 +1306,31 @@
       }
     }
 
-    document.querySelectorAll('.tab-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        state.activeTab = btn.dataset.tab;
-        renderAux();
+    const tabButtons = [...document.querySelectorAll('.tab-btn')];
+    function activateTab(btn) {
+      tabButtons.forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+        b.setAttribute('tabindex', active ? '0' : '-1');
+      });
+      el('aux-content').setAttribute('aria-labelledby', btn.id);
+      state.activeTab = btn.dataset.tab;
+      renderAux();
+    }
+    tabButtons.forEach((btn, idx) => {
+      btn.addEventListener('click', () => activateTab(btn));
+      btn.addEventListener('keydown', (e) => {
+        let nextIdx = null;
+        if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabButtons.length;
+        else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = tabButtons.length - 1;
+        if (nextIdx !== null) {
+          e.preventDefault();
+          activateTab(tabButtons[nextIdx]);
+          tabButtons[nextIdx].focus();
+        }
       });
     });
 
@@ -1000,6 +1342,7 @@
       state.subagents = [];
       state.artifacts = [];
       el('chat-feed').replaceChildren();
+      renderChatEmptyState();
       el('focus-text').textContent = 'New session — enter a task below';
       renderSessions();
       renderAux();
@@ -1134,6 +1477,7 @@
           custom.type = 'text';
           custom.className = 'field-input';
           custom.placeholder = 'Other (optional)';
+          custom.setAttribute('aria-label', `Other answer for ${q.question}`);
           custom.dataset.customFor = String(qi);
           fs.appendChild(custom);
           container.appendChild(fs);
@@ -1231,12 +1575,14 @@
         else if (p.kind === 'phase_transition') {
           el('phase-badge').textContent = p.to;
           appendCard('phase-divider', `${p.from} -> ${p.to} | model=${p.model} | thinking=${p.thinking} | swap=${p.swap_ms}ms (${p.reason})`);
+          announceStatus(`Phase changed to ${p.to}`);
         } else if (p.kind === 'tool_call') {
           appendToolCard(`tool:call ${p.name}`, JSON.stringify(p.arguments), false);
         } else if (p.kind === 'tool_result') {
           appendToolCard(`tool:${p.is_error ? 'ERR' : 'OK'} ${p.name}`, p.summary, p.is_error);
         } else if (p.kind === 'focus_updated') {
           el('focus-text').textContent = p.focus;
+          announceStatus(p.focus);
         } else if (p.kind === 'steps_updated') {
           state.steps = p.steps;
           renderAux();
@@ -1262,6 +1608,7 @@
           el('prefix-badge').textContent = viol === 0 ? 'Prefix OK' : `Prefix Violation (${viol})`;
           el('prefix-badge').className = viol === 0 ? 'badge ok mono' : 'badge err mono';
           appendCard('phase-divider', `Session ${out.session_id} finished [${out.final_phase}]: ${out.summary}`);
+          announceStatus(`Session finished in ${out.final_phase}`);
           refreshStatusAndSessions().catch(() => {});
           renderAux();
         }
@@ -1282,10 +1629,12 @@
         }).catch(() => {});
         el('conn-badge').textContent = 'Connected';
         el('conn-badge').className = 'badge ok';
+        announceStatus('Connected');
       };
       eventSource.onerror = () => {
         el('conn-badge').textContent = 'Disconnected';
         el('conn-badge').className = 'badge err';
+        announceStatus('Disconnected');
       };
       eventSource.onmessage = (msg) => {
         try {
@@ -1303,9 +1652,14 @@
       for (const p of (pending.pending || [])) {
         state.pendingQueue.push(p);
       }
+      renderAux();
+      renderChatEmptyState();
       showNextInteraction();
     }
 
+    renderSessions();
+    renderAux();
+    renderChatEmptyState();
     refreshAll().then(connectEvents).catch(() => {});
   </script>
 </body>
