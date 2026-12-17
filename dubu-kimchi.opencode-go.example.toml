@@ -1,0 +1,209 @@
+# Dubu Kimchi configuration profile for OpenCode Go
+# Orchestrator (PLAN / RECOVER): kimi-k3.1-pro
+# Worker (EXEC / research subagents / swarm): glm-5.3
+#
+# Usage:
+#   export OPENCODE_API_KEY="oc_..."   # or $env:OPENCODE_API_KEY="..." in PowerShell
+#   cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.opencode-go.example.toml preflight
+#   cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.opencode-go.example.toml limits
+
+topology = "dual_model"
+permission_mode = "workspace"
+
+[planner]
+backend = "open_ai_compat"
+base_url = "https://opencode.ai/inference/go/openai/v1"
+model = "kimi-k3.1-pro"
+api_key_env = "OPENCODE_API_KEY"
+session_id_header = "x-opencode-session"
+thinking_effort = "high"
+min_thinking_effort = "low"
+max_thinking_effort = "xhigh"
+supported_thinking_efforts = ["low", "high", "xhigh"]
+send_reasoning_effort = true
+include_stream_usage = true
+use_structural_tags = false
+native_tools = true
+max_rate_limit_retries = 3
+max_retry_delay_secs = 30
+temperature = 0.0
+send_temperature = false
+
+# Default User-Agent ("dubu-kimchi/<version>") and x-opencode-session are sent automatically.
+# Override headers if needed:
+# [planner.extra_headers]
+# User-Agent = "dubu-kimchi/0.1.0"
+
+[planner.vision]
+enabled = true
+detail = "high"
+max_images_per_request = 4
+max_image_bytes = 4194304
+estimated_tokens_per_image = 0
+
+[planner.limits]
+max_context_tokens = 1048576
+target_context_tokens = 131072
+epoch_compaction_threshold = 98304
+max_output_tokens = 12288
+max_requests_per_session = 24
+max_input_tokens_per_session = 1500000
+max_output_tokens_per_session = 160000
+max_rpm = 12
+max_concurrency = 2
+min_delay_ms = 250
+input_usd_per_1m = 2.00
+cached_input_usd_per_1m = 0.20
+output_usd_per_1m = 10.00
+
+[executor]
+backend = "open_ai_compat"
+base_url = "https://opencode.ai/inference/go/openai/v1"
+model = "glm-5.3"
+api_key_env = "OPENCODE_API_KEY"
+session_id_header = "x-opencode-session"
+thinking_effort = "low"
+min_thinking_effort = "low"
+max_thinking_effort = "high"
+supported_thinking_efforts = ["low", "high", "xhigh"]
+send_reasoning_effort = true
+include_stream_usage = true
+use_structural_tags = false
+native_tools = true
+max_rate_limit_retries = 3
+max_retry_delay_secs = 30
+temperature = 0.0
+send_temperature = true
+
+# glm-5.3 on OpenCode Go is text-only; vision = false causes ActiveEndpoint routing to
+# automatically delegate fs_read_image calls to planner (kimi-k3.1-pro) or [vision.endpoint].
+[executor.vision]
+enabled = false
+detail = "low"
+max_images_per_request = 2
+max_image_bytes = 4194304
+estimated_tokens_per_image = 0
+
+[executor.limits]
+max_context_tokens = 1000000
+target_context_tokens = 65536
+epoch_compaction_threshold = 49152
+max_output_tokens = 8192
+max_requests_per_session = 80
+max_input_tokens_per_session = 2500000
+max_output_tokens_per_session = 250000
+max_rpm = 24
+max_concurrency = 3
+min_delay_ms = 150
+input_usd_per_1m = 1.40
+cached_input_usd_per_1m = 0.26
+output_usd_per_1m = 4.40
+
+[sleep_mode]
+kind = "none"
+
+[context_budget]
+target_context_tokens = 65536
+min_output_headroom = 4096
+epoch_compaction_threshold = 49152
+observation_window_m = 10
+min_observation_window_m = 2
+max_tool_output_chars = 8000
+strip_old_thinking_on_compact = true
+compaction_mode = "hybrid"
+use_server_compaction = false
+compaction_use_executor = true
+max_turns = 48
+turn_timeout_secs = 120
+session_timeout_secs = 1800
+
+[orchestrator]
+plan_review_cadence = 20
+allow_direct_plan_answer = true
+max_plan_reviews = 8
+research_subagents_use_executor = true
+
+[swarm]
+max_concurrency = 2
+cleanup_worktrees = true
+
+[swarm.endpoint]
+backend = "open_ai_compat"
+base_url = "https://opencode.ai/inference/go/openai/v1"
+model = "glm-5.3"
+api_key_env = "OPENCODE_API_KEY"
+session_id_header = "x-opencode-session"
+thinking_effort = "low"
+min_thinking_effort = "low"
+max_thinking_effort = "low"
+supported_thinking_efforts = ["low", "high", "xhigh"]
+send_reasoning_effort = true
+include_stream_usage = true
+use_structural_tags = false
+native_tools = true
+max_rate_limit_retries = 3
+max_retry_delay_secs = 30
+temperature = 0.0
+
+[swarm.endpoint.vision]
+enabled = false
+
+[swarm.endpoint.limits]
+max_context_tokens = 1000000
+target_context_tokens = 49152
+epoch_compaction_threshold = 36864
+max_output_tokens = 4096
+max_requests_per_session = 30
+max_rpm = 16
+max_concurrency = 2
+input_usd_per_1m = 1.40
+cached_input_usd_per_1m = 0.26
+output_usd_per_1m = 4.40
+
+[vision]
+# active_endpoint | planner | executor | dedicated
+routing = "active_endpoint"
+max_images_in_context = 4
+max_image_bytes = 4194304
+default_detail = "auto"
+
+# Optional cheap dedicated vision helper (uncomment and set routing = "dedicated" above):
+# [vision.endpoint]
+# backend = "open_ai_compat"
+# base_url = "https://opencode.ai/inference/go/openai/v1"
+# model = "glm-5.3-flash"
+# api_key_env = "OPENCODE_API_KEY"
+# session_id_header = "x-opencode-session"
+# thinking_effort = "low"
+# send_reasoning_effort = true
+# include_stream_usage = true
+# native_tools = false
+# [vision.endpoint.vision]
+# enabled = true
+# detail = "high"
+# max_images_per_request = 4
+# [vision.endpoint.limits]
+# max_context_tokens = 202752
+# target_context_tokens = 32768
+# max_output_tokens = 4096
+# input_usd_per_1m = 0.15
+# cached_input_usd_per_1m = 0.03
+# output_usd_per_1m = 0.50
+
+[api_limits]
+# Live OpenCode Go ($10/mo) usage pools: kimi-k3.1-pro = $60/mo (~588 req/5h), glm-5.3 = $200/mo (~2640 req/5h).
+# Caps below are aligned with the tighter kimi-k3.1-pro $60/mo pool (20% 5h = $12, 50% weekly = $30, 100% monthly = $60).
+# For Go Plus (kimi $120/mo, glm-5.3 $400/mo), scale limits ~2x (5h=24.0, weekly=60.0, monthly=120.0).
+# For Go Teams (kimi $65/mo, glm-5.3 $205/mo), use ~5h=13.0, weekly=32.5, monthly=65.0.
+pool_name = "opencode_go"
+usage_url = "https://opencode.ai/inference/go/v1/usage"
+rolling_5h_usd_limit = 12.00
+rolling_5h_requests_limit = 400
+weekly_usd_limit = 30.00
+monthly_usd_limit = 60.00
+session_usd_limit = 4.00
+shared_max_concurrency = 3
+shared_max_rpm = 30
+warn_at_fraction = 0.80
+# fail | warn | downgrade_to_executor
+on_limit_reached = "fail"

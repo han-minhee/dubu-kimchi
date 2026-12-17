@@ -666,6 +666,7 @@ impl Services for WebServices<'_> {
                 .div_ceil(3),
             stream: false,
             thinking_override: None,
+            session_id: None,
         };
         let schema =
             (endpoint.backend == BackendKind::LlamaCpp).then(|| response_schema(instruction));

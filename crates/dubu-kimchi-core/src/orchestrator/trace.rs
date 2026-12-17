@@ -32,6 +32,10 @@ pub struct TraceStats {
     pub truncated_tool_calls: usize,
     pub compactions: usize,
     pub egress_blocked: usize,
+    #[serde(default)]
+    pub total_estimated_usd: f64,
+    #[serde(default)]
+    pub images_sent: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -8,8 +8,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use dubu_kimchi_core::bench::{BenchSuite, run_benchmark_suite};
-use dubu_kimchi_core::config::{Config, PermissionMode, ThinkingEffort};
+use dubu_kimchi_core::config::{Config, EndpointSpec, PermissionMode, ThinkingEffort};
 use dubu_kimchi_core::llm::client::LlmClient;
+use dubu_kimchi_core::llm::limits::ApiLimitTracker;
+use dubu_kimchi_core::llm::vision::load_image_attachment;
 use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
 use dubu_kimchi_core::orchestrator::swarm::{SwarmCoordinator, SwarmSpec};
 use dubu_kimchi_core::runtime::artifacts::list_sessions;
@@ -90,6 +92,8 @@ enum Commands {
         thinking: Option<String>,
         #[arg(long)]
         mode: Option<String>,
+        #[arg(long = "image")]
+        images: Vec<PathBuf>,
     },
     /// List persisted sessions in the active workspace
     Sessions {
@@ -106,8 +110,13 @@ enum Commands {
         #[arg(long)]
         mode: Option<String>,
     },
-    /// Preflight-verify planner and executor endpoints (health & active n_ctx/max_model_len)
+    /// Preflight-verify planner, executor, swarm, and vision endpoints
     Preflight {
+        #[arg(long, value_enum, default_value = "text")]
+        format: CliFormat,
+    },
+    /// Show configured API/model limits and current rolling usage ledger
+    Limits {
         #[arg(long, value_enum, default_value = "text")]
         format: CliFormat,
     },
@@ -383,9 +392,20 @@ async fn main() -> Result<()> {
             exec,
             thinking,
             mode,
+            images,
         }) => {
             apply_mode(&mut config, mode.as_deref());
             let thinking_override = thinking.as_deref().and_then(ThinkingEffort::parse);
+            let mut loaded_images = Vec::with_capacity(images.len());
+            for path in &images {
+                loaded_images.push(load_image_attachment(
+                    &workdir,
+                    &path.to_string_lossy(),
+                    config.vision.default_detail,
+                    config.vision.max_image_bytes.max(1024),
+                    false,
+                )?);
+            }
             let out_fmt: OutputFormat = format.into();
             let (approver, interaction, tx, ui_handle) =
                 setup_cli_turn_ui(config.permission_mode, out_fmt);
@@ -411,7 +431,9 @@ async fn main() -> Result<()> {
             )
             .await?;
 
-            let outcome = orch.run_task(&prompt, Some(tx)).await?;
+            let outcome = orch
+                .run_task_with_images(&prompt, loaded_images, Some(tx))
+                .await?;
             let _ = ui_handle.await;
 
             if outcome.final_phase == dubu_kimchi_core::types::Phase::Failed {
@@ -485,6 +507,16 @@ async fn main() -> Result<()> {
             let e_rep = client
                 .preflight(&config.executor, &config.context_budget)
                 .await?;
+            let s_rep = if let Some(ref sep) = config.swarm.endpoint {
+                Some(client.preflight(sep, &config.context_budget).await?)
+            } else {
+                None
+            };
+            let v_rep = if let Some(ref vep) = config.vision.endpoint {
+                Some(client.preflight(vep, &config.context_budget).await?)
+            } else {
+                None
+            };
             match format {
                 CliFormat::Json => {
                     println!(
@@ -492,22 +524,126 @@ async fn main() -> Result<()> {
                         serde_json::to_string_pretty(&serde_json::json!({
                             "planner": p_rep,
                             "executor": e_rep,
+                            "swarm": s_rep,
+                            "vision": v_rep,
+                        }))?
+                    );
+                }
+                CliFormat::Text => {
+                    print_preflight_line("planner ", &config.planner, &p_rep);
+                    print_preflight_line("executor", &config.executor, &e_rep);
+                    if let (Some(sep), Some(rep)) = (&config.swarm.endpoint, &s_rep) {
+                        print_preflight_line("swarm   ", sep, rep);
+                    }
+                    if let (Some(vep), Some(rep)) = (&config.vision.endpoint, &v_rep) {
+                        print_preflight_line("vision  ", vep, rep);
+                    }
+                }
+            }
+        }
+        Some(Commands::Limits { format }) => {
+            let tracker = ApiLimitTracker::new(config.api_limits.clone(), &workdir);
+            let snap = tracker.snapshot();
+            let mut remote_usage: Option<serde_json::Value> = None;
+            let mut remote_usage_error: Option<String> = None;
+            if let Some(ref usage_url) = config.api_limits.usage_url {
+                let api_key = config
+                    .planner
+                    .resolved_api_key()
+                    .or_else(|| config.executor.resolved_api_key());
+                if let Some(ref key) = api_key {
+                    match LlmClient::new()
+                        .fetch_remote_usage(usage_url, Some(key), &config.planner.extra_headers)
+                        .await
+                    {
+                        Ok(val) => remote_usage = Some(val),
+                        Err(err) => remote_usage_error = Some(err.to_string()),
+                    }
+                }
+            }
+            match format {
+                CliFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "api_limits": config.api_limits,
+                            "vision_policy": config.vision,
+                            "roles": {
+                                "planner": endpoint_limit_summary(&config.planner, &config.context_budget),
+                                "executor": endpoint_limit_summary(&config.executor, &config.context_budget),
+                                "swarm": config.swarm.endpoint.as_ref().map(|e| endpoint_limit_summary(e, &config.context_budget)),
+                                "vision": config.vision.endpoint.as_ref().map(|e| endpoint_limit_summary(e, &config.context_budget)),
+                            },
+                            "usage_snapshot": snap,
+                            "remote_usage": remote_usage,
+                            "remote_usage_error": remote_usage_error,
                         }))?
                     );
                 }
                 CliFormat::Text => {
                     println!(
-                        "planner : backend={} model={} ctx={:?}",
-                        p_rep.backend.as_str(),
-                        p_rep.model,
-                        p_rep.reported_context_len
+                        "API Pool: {} (action={:?}, warn_at={:.0}%)",
+                        if config.api_limits.pool_name.is_empty() {
+                            "-"
+                        } else {
+                            &config.api_limits.pool_name
+                        },
+                        config.api_limits.on_limit_reached,
+                        config.api_limits.warn_at_fraction * 100.0
                     );
                     println!(
-                        "executor: backend={} model={} ctx={:?}",
-                        e_rep.backend.as_str(),
-                        e_rep.model,
-                        e_rep.reported_context_len
+                        "  shared concurrency={:?} rpm={:?} | limits: 5h=${:?} (req={:?}) weekly=${:?} monthly=${:?} session=${:?}",
+                        config.api_limits.shared_max_concurrency,
+                        config.api_limits.shared_max_rpm,
+                        config.api_limits.rolling_5h_usd_limit,
+                        config.api_limits.rolling_5h_requests_limit,
+                        config.api_limits.weekly_usd_limit,
+                        config.api_limits.monthly_usd_limit,
+                        config.api_limits.session_usd_limit,
                     );
+                    println!(
+                        "  usage: 5h=${:.4} ({} reqs) | weekly=${:.4} | monthly=${:.4} | ledger={}",
+                        snap.rolling_5h_usd,
+                        snap.rolling_5h_requests,
+                        snap.weekly_usd,
+                        snap.monthly_usd,
+                        snap.ledger_path
+                            .as_ref()
+                            .map_or_else(|| "(disabled)".to_owned(), |p| p.display().to_string())
+                    );
+                    if let Some(ref val) = remote_usage {
+                        if let Some(u) = val.get("usage") {
+                            println!(
+                                "  remote usage: {} | {} | {}",
+                                format_remote_window("5h", u.get("rolling")),
+                                format_remote_window("weekly", u.get("weekly")),
+                                format_remote_window("monthly", u.get("monthly")),
+                            );
+                        } else {
+                            println!("  remote usage: {val}");
+                        }
+                    } else if let Some(ref err) = remote_usage_error {
+                        println!("  remote usage: unavailable ({err})");
+                    } else if let Some(ref usage_url) = config.api_limits.usage_url {
+                        println!(
+                            "  remote usage: configured ({usage_url}) — set API key env var to query live Go meter"
+                        );
+                    }
+                    println!(
+                        "Vision routing: {:?} (max_images_in_context={}, max_image_bytes={}, default_detail={})",
+                        config.vision.routing,
+                        config.vision.max_images_in_context,
+                        config.vision.max_image_bytes,
+                        config.vision.default_detail.as_str()
+                    );
+                    print_role_limits("planner ", &config.planner, &config.context_budget);
+                    print_role_limits("executor", &config.executor, &config.context_budget);
+                    if let Some(ref sep) = config.swarm.endpoint {
+                        print_role_limits("swarm   ", sep, &config.context_budget);
+                    }
+                    if let Some(ref vep) = config.vision.endpoint {
+                        print_role_limits("vision  ", vep, &config.context_budget);
+                    }
                 }
             }
         }
@@ -565,6 +701,93 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_preflight_line(
+    label: &str,
+    ep: &EndpointSpec,
+    rep: &dubu_kimchi_core::llm::client::PreflightReport,
+) {
+    let eff = ep.effective_thinking_effort(ep.thinking_effort);
+    println!(
+        "{label}: backend={} model={} ctx={:?} target_ctx={} reasoning={} vision={}({}) max_out={:?}",
+        rep.backend.as_str(),
+        rep.model,
+        rep.reported_context_len,
+        rep.target_context_tokens,
+        eff.openai_wire_str(),
+        if ep.vision.enabled { "on" } else { "off" },
+        ep.vision.detail.as_str(),
+        ep.limits.max_output_tokens,
+    );
+    for w in &rep.warnings {
+        println!("  warn: {w}");
+    }
+}
+
+fn endpoint_limit_summary(
+    ep: &EndpointSpec,
+    base_budget: &dubu_kimchi_core::config::ContextBudget,
+) -> serde_json::Value {
+    let eff_budget = ep.effective_budget(base_budget);
+    let eff_thinking = ep.effective_thinking_effort(ep.thinking_effort);
+    serde_json::json!({
+        "backend": ep.backend.as_str(),
+        "base_url": ep.base_url,
+        "model": ep.model,
+        "api_key_env": ep.api_key_env,
+        "api_key_configured": ep.resolved_api_key().is_some(),
+        "effective_thinking_effort": eff_thinking.openai_wire_str(),
+        "send_reasoning_effort": ep.send_reasoning_effort,
+        "effective_target_context_tokens": eff_budget.target_context_tokens,
+        "effective_compaction_threshold": eff_budget.epoch_compaction_threshold,
+        "limits": ep.limits,
+        "vision": ep.vision,
+    })
+}
+
+fn format_remote_window(label: &str, window: Option<&serde_json::Value>) -> String {
+    let Some(w) = window else {
+        return format!("{label}=n/a");
+    };
+    let status = w.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+    let pct = w
+        .get("percent")
+        .and_then(|v| v.as_f64())
+        .map_or_else(|| "?".to_owned(), |p| format!("{p:.1}%"));
+    let resets = w.get("resetsAt").and_then(|v| v.as_str()).unwrap_or("-");
+    format!("{label}={pct} ({status}, resets={resets})")
+}
+
+fn print_role_limits(
+    label: &str,
+    ep: &EndpointSpec,
+    base_budget: &dubu_kimchi_core::config::ContextBudget,
+) {
+    let eff_budget = ep.effective_budget(base_budget);
+    let eff_thinking = ep.effective_thinking_effort(ep.thinking_effort);
+    let key_status = if ep.resolved_api_key().is_some() {
+        "set"
+    } else if ep.api_key_env.is_some() {
+        "missing"
+    } else {
+        "none"
+    };
+    println!(
+        "  {label}: model={} key={key_status} effort={} ctx={} compact={} max_out={:?} req_cap={:?} rpm={:?} conc={:?} vision={}({}) rates=${:.2}/${:.2}/1M",
+        ep.model,
+        eff_thinking.openai_wire_str(),
+        eff_budget.target_context_tokens,
+        eff_budget.epoch_compaction_threshold,
+        ep.limits.max_output_tokens,
+        ep.limits.max_requests_per_session,
+        ep.limits.max_rpm,
+        ep.limits.max_concurrency,
+        if ep.vision.enabled { "on" } else { "off" },
+        ep.vision.detail.as_str(),
+        ep.limits.input_usd_per_1m,
+        ep.limits.output_usd_per_1m,
+    );
 }
 
 fn resolve_trace_path(workdir: &Path, target: &str) -> PathBuf {

@@ -91,6 +91,7 @@ async fn sim_sse_utf8_multibyte_chunk_splitting() {
                 estimated_prompt_tokens: 100,
                 stream: true,
                 thinking_override: None,
+                session_id: None,
             },
             None,
         )
@@ -934,6 +935,8 @@ async fn sim_head_tail_tool_truncation_and_compact_json_savings() {
         proxy_url: None,
         lsp_command: None,
         max_output_chars: 1_200,
+        max_image_bytes: 4 * 1024 * 1024,
+        default_image_detail: dubu_kimchi_core::types::ImageDetail::Auto,
         is_swarm_worker: false,
         read_only_only: false,
         hub,

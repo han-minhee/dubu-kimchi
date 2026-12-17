@@ -238,7 +238,10 @@ async fn prompt_handler(
     if let Err(e) = check_auth(&state, &headers, None) {
         return e;
     }
-    match state.send_prompt(&id, req.prompt).await {
+    match state
+        .send_prompt_with_images(&id, req.prompt, req.images)
+        .await
+    {
         Ok(session_id) => (
             StatusCode::ACCEPTED,
             Json(json!({"session_id": session_id})),

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use anyhow::{Context, Result, bail};
 use dubu_kimchi_core::config::{Config, PermissionMode, ThinkingEffort};
 use dubu_kimchi_core::context::epoch::CompactionReport;
+use dubu_kimchi_core::llm::vision::load_image_attachment;
 use dubu_kimchi_core::orchestrator::state::{
     CompactCommand, Orchestrator, OrchestratorOptions, UiEvent,
 };
@@ -290,12 +291,25 @@ impl DaemonState {
 
         if req.mode == crate::protocol::SessionMode::Research {
             anyhow::ensure!(
-                req.session_id.is_none() && !req.plan_only && req.start_phase.is_none(),
-                "research requires a new session"
+                req.session_id.is_none()
+                    && !req.plan_only
+                    && req.start_phase.is_none()
+                    && req.images.is_empty(),
+                "research requires a new session without image attachments"
             );
             return self.start_research(cfg, req);
         }
         anyhow::ensure!(!req.review_plan, "review_plan requires research mode");
+        let mut loaded_images = Vec::with_capacity(req.images.len());
+        for rel in &req.images {
+            loaded_images.push(load_image_attachment(
+                &self.workdir,
+                rel,
+                cfg.vision.default_detail,
+                cfg.vision.max_image_bytes.max(1024),
+                true,
+            )?);
+        }
         let is_resume = req.session_id.as_deref().is_some_and(|sid| {
             self.workdir
                 .join(".dubu-kimchi")
@@ -392,7 +406,9 @@ impl DaemonState {
         let sid_run = sid.clone();
         let prompt = req.prompt;
         tokio::spawn(async move {
-            let res = orch.run_task(&prompt, Some(ui_tx.clone())).await;
+            let res = orch
+                .run_task_with_images(&prompt, loaded_images, Some(ui_tx.clone()))
+                .await;
             if let Err(e) = res {
                 let _ = ui_tx.send(UiEvent::Warning(format!("Session failed: {e}")));
             }
@@ -456,6 +472,16 @@ impl DaemonState {
     }
 
     pub async fn send_prompt(self: &Arc<Self>, session_id: &str, prompt: String) -> Result<String> {
+        self.send_prompt_with_images(session_id, prompt, Vec::new())
+            .await
+    }
+
+    pub async fn send_prompt_with_images(
+        self: &Arc<Self>,
+        session_id: &str,
+        mut prompt: String,
+        images: Vec<String>,
+    ) -> Result<String> {
         {
             let mut active = self.research.lock().unwrap();
             if active.contains_key(session_id) {
@@ -477,6 +503,28 @@ impl DaemonState {
             if let Some(h) = guard.get(session_id)
                 && h.running
             {
+                if !images.is_empty() {
+                    let cfg = self
+                        .config
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let mut validated = Vec::with_capacity(images.len());
+                    for rel in &images {
+                        let att = load_image_attachment(
+                            &self.workdir,
+                            rel,
+                            cfg.vision.default_detail,
+                            cfg.vision.max_image_bytes.max(1024),
+                            true,
+                        )?;
+                        validated.push(att.path);
+                    }
+                    prompt.push_str(&format!(
+                        "\n\nAttached image(s) in worktree (inspect with `fs_read_image`): {}",
+                        validated.join(", ")
+                    ));
+                }
                 h.interrupt_tx.send(prompt)?;
                 return Ok(session_id.to_owned());
             }
@@ -488,6 +536,7 @@ impl DaemonState {
             session_id: Some(session_id.to_owned()),
             plan_only: false,
             start_phase: None,
+            images,
         })
         .await
     }

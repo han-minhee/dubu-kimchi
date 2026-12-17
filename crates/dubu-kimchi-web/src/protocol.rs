@@ -42,7 +42,7 @@ pub enum SessionMode {
     Research,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StartSessionReq {
     #[serde(default)]
     pub mode: SessionMode,
@@ -55,11 +55,15 @@ pub struct StartSessionReq {
     pub plan_only: bool,
     #[serde(default)]
     pub start_phase: Option<Phase>,
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PromptReq {
     pub prompt: String,
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

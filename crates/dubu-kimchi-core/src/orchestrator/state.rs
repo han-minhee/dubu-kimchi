@@ -10,12 +10,15 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::config::{BackendKind, CompactionMode, Config, EndpointSpec, ThinkingEffort};
+use crate::config::{
+    BackendKind, CompactionMode, Config, EndpointSpec, ThinkingEffort, VisionRouting,
+};
 use crate::context::epoch::{CompactionReport, ContextManager, RuntimeStateTail};
 use crate::context::prefix::FrozenPrefix;
 use crate::llm::client::{
     ChatRequest, ChatResponse, LlmClient, PreflightReport, StreamDelta, is_context_overflow_error,
 };
+use crate::llm::limits::{ApiLimitTracker, BudgetCheckOutcome, estimate_usage_usd};
 use crate::llm::sleep_swap::{ActiveRole, ResidencyManager};
 use crate::orchestrator::swarm::SwarmCoordinator;
 use crate::orchestrator::trace::{TraceLogger, TraceStats};
@@ -34,7 +37,9 @@ use crate::tools::registry::{
     validate_json_against_schema,
 };
 use crate::tools::skills::SkillCatalog;
-use crate::types::{ArtifactMetadata, Phase, PlanArtifact, PlanStep, render_steps_markdown};
+use crate::types::{
+    ArtifactMetadata, ImageAttachment, Phase, PlanArtifact, PlanStep, render_steps_markdown,
+};
 
 #[derive(Debug)]
 pub struct CompactCommand {
@@ -152,6 +157,7 @@ pub struct Orchestrator {
     pub tasks: TaskManager,
     pub artifacts: ArtifactStore,
     pub subagents: Arc<SubagentManager>,
+    pub limit_tracker: Arc<ApiLimitTracker>,
     pub client: LlmClient,
     pub residency: ResidencyManager,
     pub executor: ToolExecutor,
@@ -173,6 +179,7 @@ struct TurnLoopState {
     adaptive_thinking: Option<ThinkingEffort>,
     plan_review_due: bool,
     plan_review_notice_sent: bool,
+    pending_attached_images: Vec<ImageAttachment>,
     final_summary: String,
     swarm_submitted_results: Option<Value>,
 }
@@ -203,9 +210,42 @@ impl Orchestrator {
         options: OrchestratorOptions,
         hub_opt: Option<MessageHub>,
     ) -> Result<Self> {
-        Self::create_internal(config, worktree, approver, interaction, options, hub_opt, 0).await
+        Self::create_internal(
+            config,
+            worktree,
+            approver,
+            interaction,
+            options,
+            hub_opt,
+            0,
+            None,
+        )
+        .await
     }
 
+    pub(crate) async fn create_with_runtime_and_limits(
+        config: Config,
+        worktree: &Path,
+        approver: SharedApprover,
+        interaction: SharedInteraction,
+        options: OrchestratorOptions,
+        hub_opt: Option<MessageHub>,
+        limit_tracker_opt: Option<Arc<ApiLimitTracker>>,
+    ) -> Result<Self> {
+        Self::create_internal(
+            config,
+            worktree,
+            approver,
+            interaction,
+            options,
+            hub_opt,
+            0,
+            limit_tracker_opt,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn create_internal(
         config: Config,
         worktree: &Path,
@@ -214,6 +254,7 @@ impl Orchestrator {
         mut options: OrchestratorOptions,
         hub_opt: Option<MessageHub>,
         start_step_index: usize,
+        limit_tracker_opt: Option<Arc<ApiLimitTracker>>,
     ) -> Result<Self> {
         if !options.plan_only
             && options.start_phase == Phase::Plan
@@ -282,15 +323,20 @@ impl Orchestrator {
         hub.register_inbox(&agent_id);
         let tasks = TaskManager::new(session_dir.join("tasks"), hub.clone());
         let artifacts = ArtifactStore::new(&session_dir);
-        let subagents = Arc::new(SubagentManager::new(
-            config.clone(),
-            worktree.clone(),
-            repo_root.clone(),
-            session_dir.clone(),
-            hub.clone(),
-            Arc::clone(&approver),
-            Arc::clone(&interaction),
-        ));
+        let limit_tracker = limit_tracker_opt
+            .unwrap_or_else(|| ApiLimitTracker::new(config.api_limits.clone(), &worktree));
+        let subagents = Arc::new(
+            SubagentManager::new(
+                config.clone(),
+                worktree.clone(),
+                repo_root.clone(),
+                session_dir.clone(),
+                hub.clone(),
+                Arc::clone(&approver),
+                Arc::clone(&interaction),
+            )
+            .with_limit_tracker(Arc::clone(&limit_tracker)),
+        );
 
         let ctx = ContextManager::new(
             prefix,
@@ -305,7 +351,7 @@ impl Orchestrator {
 
         let egress_proxy = EgressProxy::start(config.egress.clone()).await?;
         let proxy_url = egress_proxy.proxy_url();
-        let client = LlmClient::new();
+        let client = LlmClient::with_limits(Arc::clone(&limit_tracker));
         let residency = ResidencyManager::new(
             config.topology,
             config.sleep_mode.clone(),
@@ -325,6 +371,8 @@ impl Orchestrator {
             proxy_url: Some(proxy_url),
             lsp_command: config.lsp_command.clone(),
             max_output_chars: config.context_budget.max_tool_output_chars.max(1024),
+            max_image_bytes: config.vision.max_image_bytes.max(1024),
+            default_image_detail: config.vision.default_detail,
             is_swarm_worker: options.is_swarm_worker,
             read_only_only: options.read_only_only,
             hub: hub.clone(),
@@ -357,6 +405,7 @@ impl Orchestrator {
             tasks,
             artifacts,
             subagents,
+            limit_tracker,
             client,
             residency,
             executor,
@@ -395,6 +444,7 @@ impl Orchestrator {
             options,
             None,
             snap.transcript_step_index,
+            None,
         )
         .await?;
 
@@ -440,6 +490,7 @@ impl Orchestrator {
         }
         if self.config.executor.base_url != self.config.planner.base_url
             || self.config.executor.backend != self.config.planner.backend
+            || self.config.executor.model != self.config.planner.model
         {
             let e_report = self
                 .client
@@ -456,6 +507,29 @@ impl Orchestrator {
                 let _ = tx.send(UiEvent::Preflight(e_report));
             }
         }
+        if let Some(ref v_ep) = self.config.vision.endpoint
+            && (v_ep.base_url != self.config.planner.base_url
+                || v_ep.backend != self.config.planner.backend
+                || v_ep.model != self.config.planner.model)
+            && (v_ep.base_url != self.config.executor.base_url
+                || v_ep.backend != self.config.executor.backend
+                || v_ep.model != self.config.executor.model)
+        {
+            let v_report = self
+                .client
+                .preflight(v_ep, &self.config.context_budget)
+                .await?;
+            self.trace.log(
+                "preflight",
+                self.phase,
+                Some(&v_ep.model),
+                None,
+                serde_json::to_value(&v_report)?,
+            );
+            if let Some(tx) = event_tx {
+                let _ = tx.send(UiEvent::Preflight(v_report));
+            }
+        }
         self.preflight_done = true;
         Ok(())
     }
@@ -463,6 +537,15 @@ impl Orchestrator {
     pub async fn run_task(
         &mut self,
         goal: &str,
+        event_tx: Option<mpsc::UnboundedSender<UiEvent>>,
+    ) -> Result<SessionOutcome> {
+        self.run_task_with_images(goal, Vec::new(), event_tx).await
+    }
+
+    pub async fn run_task_with_images(
+        &mut self,
+        goal: &str,
+        images: Vec<ImageAttachment>,
         event_tx: Option<mpsc::UnboundedSender<UiEvent>>,
     ) -> Result<SessionOutcome> {
         self.run_preflight(event_tx.as_ref()).await?;
@@ -476,7 +559,11 @@ impl Orchestrator {
             let initial_tail = self.build_runtime_tail().await;
             self.ctx.ensure_state_tail(&initial_tail);
         }
-        self.ctx.append_user(goal.to_owned());
+        if images.is_empty() {
+            self.ctx.append_user(goal.to_owned());
+        } else {
+            self.ctx.append_user_with_images(goal.to_owned(), images);
+        }
         self.transcript
             .record_step("USER_EXPLICIT", "USER_INPUT", None, None, None, None, goal);
         self.trace
@@ -512,11 +599,59 @@ impl Orchestrator {
                 self.ctx.ensure_state_tail(&tail);
             }
 
-            let (role, endpoint) = self.endpoint_for_phase(self.phase);
-            let thinking = state
+            let (mut role, mut endpoint) = self.endpoint_for_phase(self.phase);
+            let mut role_name = match role {
+                ActiveRole::Planner => "planner",
+                ActiveRole::Executor => "executor",
+            };
+
+            match self.limit_tracker.check_budget(role_name, &endpoint) {
+                Ok(BudgetCheckOutcome::Proceed { warnings }) => {
+                    for w in warnings {
+                        self.trace.log(
+                            "budget_warning",
+                            self.phase,
+                            Some(&endpoint.model),
+                            None,
+                            json!({"role": role_name, "warning": w}),
+                        );
+                        if let Some(ref tx) = event_tx {
+                            let _ = tx.send(UiEvent::Warning(w));
+                        }
+                    }
+                }
+                Ok(BudgetCheckOutcome::DowngradeToExecutor { reason }) => {
+                    let msg = format!(
+                        "API budget downgrade ({reason}); routing turn to executor `{}`",
+                        self.config.executor.model
+                    );
+                    self.trace.log(
+                        "budget_downgrade",
+                        self.phase,
+                        Some(&self.config.executor.model),
+                        None,
+                        json!({"from_role": role_name, "reason": reason}),
+                    );
+                    if let Some(ref tx) = event_tx {
+                        let _ = tx.send(UiEvent::Warning(msg));
+                    }
+                    role = ActiveRole::Executor;
+                    role_name = "executor";
+                    endpoint = self.config.executor.clone();
+                }
+                Err(err) => {
+                    self.phase = Phase::Failed;
+                    state.final_summary = format!("{err:#}");
+                    break;
+                }
+            }
+
+            let eff_budget = endpoint.effective_budget(&self.config.context_budget);
+            let raw_thinking = state
                 .adaptive_thinking
                 .or(self.options.thinking_override)
                 .unwrap_or(endpoint.thinking_effort);
+            let thinking = endpoint.effective_thinking_effort(raw_thinking);
 
             if let Some(swap) = self.residency.ensure_active(role).await? {
                 self.trace.stats.model_swaps += 1;
@@ -530,34 +665,55 @@ impl Orchestrator {
                 );
             }
 
+            let permit = self
+                .limit_tracker
+                .acquire_permit(
+                    role_name,
+                    &endpoint,
+                    Duration::from_secs(eff_budget.turn_timeout_secs.max(10)),
+                )
+                .await?;
             let resp = self
                 .chat_turn_with_overflow_retry(
                     &endpoint,
+                    &eff_budget,
                     thinking,
                     state.plan_review_due,
                     event_tx.as_ref(),
                 )
                 .await?;
+            drop(permit);
 
+            self.limit_tracker
+                .record_call(role_name, &endpoint, &resp.usage, resp.images_sent);
             self.trace.stats.turns += 1;
+            self.trace.stats.total_estimated_usd +=
+                estimate_usage_usd(&endpoint.limits, &resp.usage);
+            self.trace.stats.images_sent += resp.images_sent;
             self.trace.record_usage(&resp.usage);
             self.ctx
                 .record_reported_prompt_tokens(resp.usage.prompt_tokens);
+            let mut turn_detail = json!({
+                "turn": turn,
+                "role": role_name,
+                "ttft_ms": resp.ttft_ms,
+                "latency_ms": resp.latency_ms,
+                "finish_reason": resp.finish_reason,
+                "usage": resp.usage,
+                "images_sent": resp.images_sent,
+                "tool_call_count": resp.parsed.tool_calls.len(),
+                "truncated_tool_call": resp.parsed.truncated_tool_call,
+                "is_empty": resp.parsed.is_empty,
+            });
+            if !resp.rate_limit_headers.is_empty() {
+                turn_detail["rate_limit_headers"] = json!(resp.rate_limit_headers);
+            }
             self.trace.log(
                 "llm_turn",
                 self.phase,
                 Some(&endpoint.model),
                 Some(thinking.as_str()),
-                json!({
-                    "turn": turn,
-                    "ttft_ms": resp.ttft_ms,
-                    "latency_ms": resp.latency_ms,
-                    "finish_reason": resp.finish_reason,
-                    "usage": resp.usage,
-                    "tool_call_count": resp.parsed.tool_calls.len(),
-                    "truncated_tool_call": resp.parsed.truncated_tool_call,
-                    "is_empty": resp.parsed.is_empty,
-                }),
+                turn_detail,
             );
 
             let tc_json = (!resp.parsed.tool_calls.is_empty())
@@ -800,6 +956,14 @@ impl Orchestrator {
                 }
             }
 
+            if !state.pending_attached_images.is_empty() {
+                let imgs = std::mem::take(&mut state.pending_attached_images);
+                self.ctx.append_user_with_images(
+                    "Attached image(s) from `fs_read_image` for visual inspection.",
+                    imgs,
+                );
+            }
+
             self.save_snapshot();
 
             if matches!(self.phase, Phase::Done | Phase::Failed) {
@@ -1008,6 +1172,7 @@ impl Orchestrator {
     async fn chat_turn_with_overflow_retry(
         &mut self,
         endpoint: &EndpointSpec,
+        budget: &crate::config::ContextBudget,
         thinking: ThinkingEffort,
         plan_review_due: bool,
         event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
@@ -1042,10 +1207,11 @@ impl Orchestrator {
                         endpoint,
                         messages: &messages,
                         allowed_tools: &allowed_tools,
-                        budget: &self.config.context_budget,
+                        budget,
                         estimated_prompt_tokens: est_tokens,
                         stream: self.options.stream,
                         thinking_override: Some(thinking),
+                        session_id: Some(self.session_id.as_str()),
                     },
                     Some(delta_tx),
                 )
@@ -1173,6 +1339,161 @@ impl Orchestrator {
                     let _ = tx.send(UiEvent::FocusUpdated(focus));
                 }
             }
+            ToolControlSignal::AttachImage {
+                attachment,
+                question,
+            } => {
+                let (active_role, active_ep) = self.endpoint_for_phase(self.phase);
+                enum VisionAction<'a> {
+                    AttachDirect,
+                    InspectWith(&'a str, &'a EndpointSpec),
+                    Unavailable,
+                }
+                let action = match self.config.vision.routing {
+                    VisionRouting::ActiveEndpoint => {
+                        if active_ep.vision.enabled {
+                            VisionAction::AttachDirect
+                        } else if let Some(ref v_ep) = self.config.vision.endpoint
+                            && v_ep.vision.enabled
+                        {
+                            VisionAction::InspectWith("vision", v_ep)
+                        } else if self.config.planner.vision.enabled {
+                            VisionAction::InspectWith("planner", &self.config.planner)
+                        } else if self.config.executor.vision.enabled {
+                            VisionAction::InspectWith("executor", &self.config.executor)
+                        } else {
+                            VisionAction::Unavailable
+                        }
+                    }
+                    VisionRouting::Planner => {
+                        if active_role == ActiveRole::Planner && self.config.planner.vision.enabled
+                        {
+                            VisionAction::AttachDirect
+                        } else if self.config.planner.vision.enabled {
+                            VisionAction::InspectWith("planner", &self.config.planner)
+                        } else {
+                            VisionAction::Unavailable
+                        }
+                    }
+                    VisionRouting::Executor => {
+                        if active_role == ActiveRole::Executor
+                            && self.config.executor.vision.enabled
+                        {
+                            VisionAction::AttachDirect
+                        } else if self.config.executor.vision.enabled {
+                            VisionAction::InspectWith("executor", &self.config.executor)
+                        } else {
+                            VisionAction::Unavailable
+                        }
+                    }
+                    VisionRouting::Dedicated => match self.config.vision.endpoint {
+                        Some(ref v_ep) if v_ep.vision.enabled => {
+                            VisionAction::InspectWith("vision", v_ep)
+                        }
+                        _ => VisionAction::Unavailable,
+                    },
+                };
+
+                match action {
+                    VisionAction::AttachDirect => {
+                        let projected =
+                            self.ctx.active_image_count() + state.pending_attached_images.len() + 1;
+                        if projected > self.config.vision.max_images_in_context
+                            && let Some(tx) = event_tx
+                        {
+                            let _ = tx.send(UiEvent::Warning(format!(
+                                "Context now holds {projected} active images (max_images_in_context={}); older images will be masked on compaction",
+                                self.config.vision.max_images_in_context
+                            )));
+                        }
+                        state.pending_attached_images.push(attachment);
+                    }
+                    VisionAction::InspectWith(v_role, v_ep) => {
+                        let v_ep_owned = v_ep.clone();
+                        match self.limit_tracker.check_budget(v_role, &v_ep_owned) {
+                            Ok(BudgetCheckOutcome::Proceed { warnings }) => {
+                                for w in warnings {
+                                    if let Some(tx) = event_tx {
+                                        let _ = tx.send(UiEvent::Warning(w));
+                                    }
+                                }
+                                let timeout = Duration::from_secs(
+                                    v_ep_owned
+                                        .effective_budget(&self.config.context_budget)
+                                        .turn_timeout_secs
+                                        .max(10),
+                                );
+                                match self
+                                    .limit_tracker
+                                    .acquire_permit(v_role, &v_ep_owned, timeout)
+                                    .await
+                                {
+                                    Ok(permit) => {
+                                        let res = self
+                                            .client
+                                            .inspect_image(
+                                                &v_ep_owned,
+                                                &self.config.context_budget,
+                                                &attachment,
+                                                question.as_deref(),
+                                                Some(self.session_id.as_str()),
+                                            )
+                                            .await;
+                                        drop(permit);
+                                        match res {
+                                            Ok(v_resp) => {
+                                                self.limit_tracker.record_call(
+                                                    v_role,
+                                                    &v_ep_owned,
+                                                    &v_resp.usage,
+                                                    v_resp.images_sent,
+                                                );
+                                                self.trace.record_usage(&v_resp.usage);
+                                                self.trace.stats.total_estimated_usd +=
+                                                    estimate_usage_usd(
+                                                        &v_ep_owned.limits,
+                                                        &v_resp.usage,
+                                                    );
+                                                self.trace.stats.images_sent += v_resp.images_sent;
+                                                observation_text.push_str(&format!(
+                                                    "\n[vision analysis ({})]\n{}",
+                                                    v_ep_owned.model,
+                                                    v_resp.parsed.content.trim()
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                *is_err = true;
+                                                *observation_text = format!(
+                                                    "delegated vision inspection failed on {}: {e}",
+                                                    v_ep_owned.model
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        *is_err = true;
+                                        *observation_text =
+                                            format!("delegated vision rate-limit error: {e}");
+                                    }
+                                }
+                            }
+                            Ok(BudgetCheckOutcome::DowngradeToExecutor { reason }) => {
+                                *is_err = true;
+                                *observation_text = format!("delegated vision skipped ({reason})");
+                            }
+                            Err(e) => {
+                                *is_err = true;
+                                *observation_text =
+                                    format!("delegated vision budget exceeded: {e}");
+                            }
+                        }
+                    }
+                    VisionAction::Unavailable => {
+                        *is_err = true;
+                        *observation_text = "No vision-enabled endpoint is configured. Enable `[planner.vision]`, `[executor.vision]`, or `[vision.endpoint]` with `enabled = true`.".to_owned();
+                    }
+                }
+            }
             ToolControlSignal::ArtifactWritten {
                 path,
                 metadata,
@@ -1243,7 +1564,8 @@ impl Orchestrator {
                     self.config.clone(),
                     self.repo_root.clone(),
                     self.executor.approver.clone(),
-                );
+                )
+                .with_limit_tracker(Arc::clone(&self.limit_tracker));
                 match Box::pin(coord.run_tasks(tasks, event_tx.cloned())).await {
                     Ok(report) => {
                         *is_err = report.has_failures();
@@ -1327,7 +1649,9 @@ impl Orchestrator {
         }
 
         let tail = self.build_runtime_tail().await;
-        let budget = self.config.context_budget.clone();
+        let (_active_role, active_ep) = self.endpoint_for_phase(self.phase);
+        let budget = active_ep.effective_budget(&self.config.context_budget);
+        self.ctx.compaction_threshold = budget.epoch_compaction_threshold;
         let est_before = self.ctx.estimated_tokens();
 
         let mask_report = if !manual {
@@ -1378,7 +1702,16 @@ impl Orchestrator {
                 .ctx
                 .prepare_checkpoint_input(keep_recent, max_input_chars)
             {
-                let (_role, endpoint) = self.endpoint_for_phase(self.phase);
+                let (comp_role, endpoint) = if budget.compaction_use_executor {
+                    ("executor", self.config.executor.clone())
+                } else {
+                    let (r, ep) = self.endpoint_for_phase(self.phase);
+                    let rn = match r {
+                        ActiveRole::Planner => "planner",
+                        ActiveRole::Executor => "executor",
+                    };
+                    (rn, ep)
+                };
                 let mut applied: Option<CompactionReport> = None;
 
                 if endpoint.backend == BackendKind::Dubu && budget.use_server_compaction {
@@ -1410,12 +1743,32 @@ impl Orchestrator {
                 }
 
                 if applied.is_none() {
-                    match self
-                        .client
-                        .summarize_for_compaction(&endpoint, &budget, &cand, instructions)
-                        .await
-                    {
-                        Ok(summary) => {
+                    let comp_timeout = Duration::from_secs(budget.turn_timeout_secs.max(15));
+                    let permit_res = self
+                        .limit_tracker
+                        .acquire_permit(comp_role, &endpoint, comp_timeout)
+                        .await;
+                    let sum_res = match permit_res {
+                        Ok(_permit) => {
+                            self.client
+                                .summarize_for_compaction_with_usage(
+                                    &endpoint,
+                                    &budget,
+                                    &cand,
+                                    instructions,
+                                    Some(self.session_id.as_str()),
+                                )
+                                .await
+                        }
+                        Err(err) => Err(err),
+                    };
+                    match sum_res {
+                        Ok((summary, usage)) => {
+                            self.limit_tracker
+                                .record_call(comp_role, &endpoint, &usage, 0);
+                            self.trace.record_usage(&usage);
+                            self.trace.stats.total_estimated_usd +=
+                                estimate_usage_usd(&endpoint.limits, &usage);
                             applied = Some(self.ctx.apply_checkpoint_summary(
                                 cand.split_idx,
                                 &summary,

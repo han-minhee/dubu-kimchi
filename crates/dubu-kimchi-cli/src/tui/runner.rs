@@ -55,6 +55,7 @@ impl BackendDriver {
             plan_only: research.is_none() && plan_only,
             session_id: None,
             start_phase: None,
+            images: Vec::new(),
         };
         match self {
             Self::Local(d) => d.start_or_resume_session(req).await,

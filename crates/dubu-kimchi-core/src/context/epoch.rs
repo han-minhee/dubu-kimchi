@@ -3,8 +3,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::context::prefix::FrozenPrefix;
+use crate::llm::vision::estimate_image_tokens;
 use crate::path_util::display_path_slash;
-use crate::types::{ChatMessage, Phase, PlanStep, ToolInvocation, render_steps_markdown};
+use crate::types::{
+    ChatMessage, ImageAttachment, Phase, PlanStep, ToolInvocation, render_steps_markdown,
+};
 
 #[derive(Debug, Clone)]
 pub struct RuntimeStateTail {
@@ -188,6 +191,20 @@ impl ContextManager {
         self.push_record(ChatMessage::user(content), false, None, None, false);
     }
 
+    pub fn append_user_with_images(
+        &mut self,
+        content: impl Into<String>,
+        attachments: Vec<ImageAttachment>,
+    ) {
+        self.push_record(
+            ChatMessage::user_with_images(content, attachments),
+            false,
+            None,
+            None,
+            false,
+        );
+    }
+
     pub fn append_assistant(&mut self, content: impl Into<String>) {
         self.push_record(ChatMessage::assistant(content), false, None, None, false);
     }
@@ -270,13 +287,32 @@ impl ContextManager {
         chars
     }
 
-    /// Rough conservative token estimate (~3 chars/token initially, EMA-calibrated from usage).
+    /// Rough conservative token estimate (~3 chars/token initially, EMA-calibrated from usage),
+    /// plus estimated tokens for any live base64 image attachments.
     #[must_use]
     pub fn char_estimated_tokens(&self) -> usize {
         let chars = self.raw_char_count();
-        chars
+        let text_tokens = chars
             .saturating_mul(100)
-            .div_ceil(self.chars_per_token_x100.max(100))
+            .div_ceil(self.chars_per_token_x100.max(100));
+        let image_tokens: usize = self
+            .turns
+            .iter()
+            .flat_map(|t| t.message.attachments.iter())
+            .filter(|att| att.data_base64.is_some())
+            .map(|att| estimate_image_tokens(att, 0))
+            .sum();
+        text_tokens.saturating_add(image_tokens)
+    }
+
+    /// Count active (unmasked) image attachments currently retained in context.
+    #[must_use]
+    pub fn active_image_count(&self) -> usize {
+        self.turns
+            .iter()
+            .flat_map(|t| t.message.attachments.iter())
+            .filter(|att| att.data_base64.is_some())
+            .count()
     }
 
     /// Conservative token estimate taking the max of char estimate and reported server usage.
@@ -336,6 +372,10 @@ impl ContextManager {
         let pre_window_reclaimable = pre_window_tails >= 2
             || self.turns.iter().take(cutoff).any(|t| {
                 (t.is_tool_observation && !t.masked && t.message.content.len() >= 160)
+                    || t.message
+                        .attachments
+                        .iter()
+                        .any(|att| att.data_base64.is_some())
                     || (self.strip_old_thinking_on_compact
                         && t.message.role == "assistant"
                         && strip_think_blocks(&t.message.content).is_some())
@@ -450,12 +490,38 @@ impl ContextManager {
                     turn.masked = true;
                     turn.spilled_path = Some(spill_path);
                     masked_turns += 1;
-                } else if self.strip_old_thinking_on_compact
-                    && turn.message.role == "assistant"
-                    && let Some(stripped) = strip_think_blocks(&turn.message.content)
-                {
-                    turn.message.content = stripped;
-                    stripped_thinking_turns += 1;
+                } else {
+                    if !turn.message.attachments.is_empty() {
+                        let mut masked_imgs = Vec::new();
+                        for att in &mut turn.message.attachments {
+                            if att.data_base64.take().is_some() {
+                                let dims = match (att.width, att.height) {
+                                    (Some(w), Some(h)) => format!("{w}x{h}"),
+                                    _ => "unknown".to_owned(),
+                                };
+                                let short_sha: String = att.sha256.chars().take(8).collect();
+                                masked_imgs.push(format!(
+                                    "[masked image path={} {dims} sha256={short_sha}; call fs_read_image to re-inspect]",
+                                    att.path
+                                ));
+                                masked_turns += 1;
+                            }
+                        }
+                        if !masked_imgs.is_empty() {
+                            if !turn.message.content.is_empty() {
+                                turn.message.content.push('\n');
+                            }
+                            turn.message.content.push_str(&masked_imgs.join("\n"));
+                            turn.masked = true;
+                        }
+                    }
+                    if self.strip_old_thinking_on_compact
+                        && turn.message.role == "assistant"
+                        && let Some(stripped) = strip_think_blocks(&turn.message.content)
+                    {
+                        turn.message.content = stripped;
+                        stripped_thinking_turns += 1;
+                    }
                 }
             }
 
@@ -568,6 +634,16 @@ impl ContextManager {
                 let preview: String = body.chars().take(500).collect();
                 body = format!("{preview}... [truncated {} chars]", body.len());
             }
+            for att in &turn.message.attachments {
+                let dims = match (att.width, att.height) {
+                    (Some(w), Some(h)) => format!("{w}x{h}"),
+                    _ => "unknown".to_owned(),
+                };
+                body.push_str(&format!(
+                    "\n[image path={} mime={} {} bytes={}]",
+                    att.path, att.mime_type, dims, att.bytes
+                ));
+            }
             let line = format!(
                 "[turn {} role={}{}]\n{}\n\n",
                 turn.index,
@@ -651,9 +727,16 @@ impl ContextManager {
                 folded_turns += 1;
             }
             archive_text.push_str(&format!(
-                "=== turn {} role={} tool={:?} target={:?} ===\n{}\n\n",
+                "=== turn {} role={} tool={:?} target={:?} ===\n{}\n",
                 t.index, t.message.role, t.tool_name, t.target_hint, t.message.content
             ));
+            for att in &t.message.attachments {
+                archive_text.push_str(&format!(
+                    "[image path={} mime={} bytes={} sha256={}]\n",
+                    att.path, att.mime_type, att.bytes, att.sha256
+                ));
+            }
+            archive_text.push('\n');
         }
         let _ = std::fs::write(&archive_path, archive_text);
 

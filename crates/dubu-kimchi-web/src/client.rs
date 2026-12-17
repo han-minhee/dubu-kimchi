@@ -67,6 +67,7 @@ impl RemoteClient {
                 &format!("/api/sessions/{session_id}/prompt"),
                 &PromptReq {
                     prompt: prompt.to_owned(),
+                    images: Vec::new(),
                 },
             )
             .await?;

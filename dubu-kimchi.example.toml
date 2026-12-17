@@ -92,3 +92,6 @@ cleanup_worktrees = true
 # max_pages = 20
 # max_passage_chars = 4000
 # review_windows_tokens = [512, 1536]
+
+# For hosted OpenCode Go dual-model orchestration, shared 5h/weekly/monthly API limits,
+# per-model `[*.limits]`, and multimodal `[vision]` routing, see `dubu-kimchi.opencode-go.example.toml`.

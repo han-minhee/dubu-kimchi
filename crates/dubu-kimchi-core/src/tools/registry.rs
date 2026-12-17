@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::context::sanitize::sanitize_untrusted_text;
+use crate::llm::vision::{estimate_image_tokens, load_image_attachment};
 use crate::runtime::artifacts::ArtifactStore;
 use crate::runtime::interaction::{ArtifactFeedbackDecision, SharedInteraction};
 use crate::runtime::messaging::MessageHub;
@@ -25,8 +26,8 @@ use crate::tools::outline::extract_outline;
 use crate::tools::search::{fs_glob, fs_grep, fs_read};
 use crate::tools::skills::SkillCatalog;
 use crate::types::{
-    ArtifactMetadata, Phase, PlanArtifact, PlanStep, QuestionSpec, RiskTier, ToolInvocation,
-    ToolSpec,
+    ArtifactMetadata, ImageAttachment, ImageDetail, Phase, PlanArtifact, PlanStep, QuestionSpec,
+    RiskTier, ToolInvocation, ToolSpec,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +45,10 @@ pub enum ToolControlSignal {
     EnterPlanMode(String),
     UpdateSteps(Vec<PlanStep>),
     UpdateFocus(String),
+    AttachImage {
+        attachment: ImageAttachment,
+        question: Option<String>,
+    },
     ArtifactWritten {
         path: PathBuf,
         metadata: ArtifactMetadata,
@@ -119,6 +124,20 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             obj_schema(
                 &["path"],
                 json!({"path": str_prop, "start_line": pos_int_prop, "end_line": pos_int_prop}),
+            ),
+            RiskTier::Tier1ReadOnly,
+            ALL_PHASES,
+        ),
+        tool_spec(
+            "fs_read_image",
+            "Read a PNG, JPEG, WebP, or GIF image inside the worktree for multimodal visual inspection.",
+            obj_schema(
+                &["path"],
+                json!({
+                    "path": str_prop,
+                    "detail": {"type": "string", "enum": ["auto", "low", "high"]},
+                    "question": str_prop
+                }),
             ),
             RiskTier::Tier1ReadOnly,
             ALL_PHASES,
@@ -518,6 +537,8 @@ pub struct ToolExecutor {
     pub proxy_url: Option<String>,
     pub lsp_command: Option<Vec<String>>,
     pub max_output_chars: usize,
+    pub max_image_bytes: usize,
+    pub default_image_detail: ImageDetail,
     pub is_swarm_worker: bool,
     pub read_only_only: bool,
     pub hub: MessageHub,
@@ -574,6 +595,7 @@ impl ToolExecutor {
 
         match call.name.as_str() {
             "fs_read" => self.exec_fs_read(&call.arguments),
+            "fs_read_image" => self.exec_fs_read_image(&call.arguments),
             "fs_glob" => self.exec_fs_glob(&call.arguments),
             "fs_grep" => self.exec_fs_grep(&call.arguments).await,
             "code_outline" => self.exec_code_outline(&call.arguments),
@@ -675,6 +697,54 @@ impl ToolExecutor {
                 ok_res(self.bound_output(out), hint)
             }
             Err(e) => err_res(format!("fs_read error: {e}"), Some(path.to_owned())),
+        }
+    }
+
+    fn exec_fs_read_image(&self, args: &Value) -> ToolExecutionResult {
+        let Some(path) = args.get("path").and_then(Value::as_str) else {
+            return err_res("fs_read_image requires string `path`", None);
+        };
+        let detail = args
+            .get("detail")
+            .and_then(Value::as_str)
+            .and_then(ImageDetail::parse)
+            .unwrap_or(self.default_image_detail);
+        let question = args
+            .get("question")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_owned);
+        let max_bytes = self.max_image_bytes.max(1024);
+
+        match load_image_attachment(&self.worktree, path, detail, max_bytes, true) {
+            Ok(att) => {
+                let dims = match (att.width, att.height) {
+                    (Some(w), Some(h)) => format!("{w}x{h}"),
+                    _ => "unknown".to_owned(),
+                };
+                let est_tokens = estimate_image_tokens(&att, 0);
+                let out = format!(
+                    "image attached: path={} mime={} dimensions={} bytes={} detail={} est_tokens={} sha256={}",
+                    att.path,
+                    att.mime_type,
+                    dims,
+                    att.bytes,
+                    att.detail.as_str(),
+                    est_tokens,
+                    att.sha256
+                );
+                let hint = Some(att.path.clone());
+                control_res(
+                    out,
+                    hint,
+                    ToolControlSignal::AttachImage {
+                        attachment: att,
+                        question,
+                    },
+                )
+            }
+            Err(e) => err_res(format!("fs_read_image error: {e}"), Some(path.to_owned())),
         }
     }
 
@@ -1586,7 +1656,7 @@ mod tests {
         let prefix = FrozenPrefix::build(&[], &builtin_tool_specs());
         assert_eq!(
             prefix.sha256,
-            "45ccb21c1c536a3a00cc7d3644e45005a4f3d08d706b5c6c0cd80458c1723208"
+            "d6985247ce272215778de01ad65d24a91ded5c449ee62f0d607f0bb069d65ec0"
         );
     }
 

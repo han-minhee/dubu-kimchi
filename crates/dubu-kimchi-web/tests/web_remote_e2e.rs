@@ -212,6 +212,7 @@ async fn web_ui_auth_cookies_and_remote_interactive_session() {
             session_id: None,
             plan_only: false,
             start_phase: None,
+            images: Vec::new(),
         })
         .await
         .expect("start session");

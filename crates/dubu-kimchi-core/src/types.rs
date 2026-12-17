@@ -48,6 +48,51 @@ pub struct ToolInvocation {
     pub arguments: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageDetail {
+    #[default]
+    Auto,
+    Low,
+    High,
+}
+
+impl ImageDetail {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Low => "low",
+            Self::High => "high",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "low" => Some(Self::Low),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub path: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    pub bytes: usize,
+    pub sha256: String,
+    #[serde(default)]
+    pub detail: ImageDetail,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -59,6 +104,8 @@ pub struct ChatMessage {
     /// Parameters of the executed invocation, stored with its observation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_arguments: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ImageAttachment>,
 }
 
 impl ChatMessage {
@@ -70,6 +117,7 @@ impl ChatMessage {
             name: None,
             tool_call_id: None,
             tool_arguments: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -81,6 +129,19 @@ impl ChatMessage {
             name: None,
             tool_call_id: None,
             tool_arguments: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn user_with_images(content: impl Into<String>, attachments: Vec<ImageAttachment>) -> Self {
+        Self {
+            role: "user".to_owned(),
+            content: content.into(),
+            name: None,
+            tool_call_id: None,
+            tool_arguments: None,
+            attachments,
         }
     }
 
@@ -92,6 +153,7 @@ impl ChatMessage {
             name: None,
             tool_call_id: None,
             tool_arguments: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -107,6 +169,7 @@ impl ChatMessage {
             name: Some(name.into()),
             tool_call_id: Some(tool_call_id.into()),
             tool_arguments: None,
+            attachments: Vec::new(),
         }
     }
 }

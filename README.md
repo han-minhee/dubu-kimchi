@@ -41,6 +41,20 @@ OpenAI function `tools` schemas to providers that require them, and configure
 `max_rate_limit_retries` / `max_retry_delay_secs` to bound automatic retries on
 transient `429` / `5xx` responses (while failing fast on hard quota errors).
 
+## OpenCode Go, API Limits, and Vision
+
+Use [dubu-kimchi.opencode-go.example.toml](dubu-kimchi.opencode-go.example.toml) to run `kimi-k3.1-pro` (`send_temperature = false`) as the `PLAN`/`RECOVER` orchestrator and `glm-5.3` (text-only) as the `EXEC`, research-subagent, and `/swarm` worker over `https://opencode.ai/inference/go/openai/v1` with `x-opencode-session` and custom `User-Agent` headers:
+
+```bash
+export OPENCODE_API_KEY="oc_..."
+cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.opencode-go.example.toml preflight
+cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.opencode-go.example.toml limits
+cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.opencode-go.example.toml run --image ui.png "Inspect the layout issue and fix it"
+```
+
+- **Shared Pool & Per-Model Limits (`[api_limits]`, `[*.limits]`)**: Tracks session and rolling 5-hour / Monday-00:00-UTC weekly / monthly USD & request budgets in `.dubu-kimchi/api-usage-ledger.jsonl`, queries optional live remote meters via `api_limits.usage_url` (`https://opencode.ai/inference/go/v1/usage`) in `dubu-kimchi limits`, enforces shared and per-role concurrency / RPM / `min_delay_ms` pacing, clamps thinking effort (`supported_thinking_efforts`, e.g., GLM-5.3's `low` / `high` / `max`), caps `max_output_tokens` and `target_context_tokens`, and routes compaction (`compaction_use_executor = true`) and read-only research subagents (`research_subagents_use_executor = true`) to the cheaper worker model. `on_limit_reached` supports `fail`, `warn`, or `downgrade_to_executor`.
+- **Multimodal Vision (`[vision]`, `[*.vision]`, `fs_read_image`)**: Supports PNG, JPEG, GIF, and WebP images via `--image`, Web `images`, and the `fs_read_image` tool with size limits (`max_image_bytes`), per-request image caps (`max_images_per_request`), automatic epoch compaction masking of old images, and `routing` (`active_endpoint`, `planner`, `executor`, `dedicated`) so text-only workers like `glm-5.3` automatically delegate visual inspection to `kimi-k3.1-pro` (or an optional dedicated `glm-5.3-flash` helper).
+
 ## Deep Research
 
 Configure your SearXNG instance in `dubu-kimchi.toml`. Enable `json` in its `search.formats` and put system curl 7.70 or newer on PATH. Kimchi sends queries to this instance and reads public HTTP(S) HTML and plain-text pages. The configured planner receives extracted passages and writes the report.

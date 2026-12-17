@@ -31,8 +31,17 @@ pub fn fs_read(
     end_line: Option<usize>,
 ) -> Result<ReadResult> {
     let target = ensure_within_worktree(worktree, Path::new(rel_path))?;
-    let raw = std::fs::read_to_string(&target)
-        .with_context(|| format!("failed to read {}", target.display()))?;
+    let raw = match std::fs::read_to_string(&target) {
+        Ok(text) => text,
+        Err(err) => {
+            if let Some(mime) = crate::llm::vision::sniff_image_mime(&target) {
+                anyhow::bail!(
+                    "{rel_path} is a {mime} image; use `fs_read_image` to inspect it visually"
+                );
+            }
+            return Err(err).with_context(|| format!("failed to read {}", target.display()));
+        }
+    };
     let sanitized = sanitize_untrusted_text(&raw);
     let file_sha256 = sha256_hex(&sanitized.clean);
     let total_lines = sanitized.clean.lines().count().max(1);

@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::config::Config;
+use crate::config::{Config, ServingTopology};
+use crate::llm::limits::ApiLimitTracker;
 use crate::orchestrator::state::{Orchestrator, OrchestratorOptions};
 use crate::runtime::interaction::SharedInteraction;
 use crate::runtime::messaging::{AgentMessage, MessageHub, MessagePriority, now_ms};
@@ -135,6 +136,7 @@ pub struct SubagentManager {
     hub: MessageHub,
     approver: SharedApprover,
     interaction: SharedInteraction,
+    limit_tracker: Arc<ApiLimitTracker>,
     types: Mutex<BTreeMap<String, SubagentTypeDef>>,
     agents: Arc<Mutex<BTreeMap<String, SubagentEntry>>>,
     pub board: SwarmBoard,
@@ -173,6 +175,7 @@ impl SubagentManager {
             },
         );
 
+        let limit_tracker = ApiLimitTracker::new(config.api_limits.clone(), &worktree);
         Self {
             config,
             worktree,
@@ -180,10 +183,17 @@ impl SubagentManager {
             hub,
             approver,
             interaction,
+            limit_tracker,
             types: Mutex::new(types),
             agents: Arc::new(Mutex::new(BTreeMap::new())),
             board: SwarmBoard::new(session_dir.join("swarm_board.jsonl")),
         }
+    }
+
+    #[must_use]
+    pub fn with_limit_tracker(mut self, limit_tracker: Arc<ApiLimitTracker>) -> Self {
+        self.limit_tracker = limit_tracker;
+        self
     }
 
     pub fn define_type(&self, def: SubagentTypeDef) {
@@ -258,10 +268,15 @@ impl SubagentManager {
             &format!("@{} [{}]: {}", conversation_id, req.role, req.prompt),
         );
 
-        let cfg = self.config.clone();
+        let mut cfg = self.config.clone();
+        if !type_def.enable_write_tools && cfg.orchestrator.research_subagents_use_executor {
+            cfg.planner = cfg.executor.clone();
+            cfg.topology = ServingTopology::SingleModelAdaptive;
+        }
         let approver = Arc::clone(&self.approver);
         let interaction = Arc::clone(&self.interaction);
         let hub = self.hub.clone();
+        let limit_tracker = Arc::clone(&self.limit_tracker);
         let agents = Arc::clone(&self.agents);
         let board = self.board.clone();
         let cid = conversation_id.clone();
@@ -278,7 +293,7 @@ impl SubagentManager {
         );
 
         tokio::spawn(async move {
-            let orch_res = Orchestrator::create_with_runtime(
+            let orch_res = Orchestrator::create_with_runtime_and_limits(
                 cfg,
                 &sub_wt,
                 approver,
@@ -294,6 +309,7 @@ impl SubagentManager {
                     session_id: Some(cid.clone()),
                 },
                 Some(hub.clone()),
+                Some(limit_tracker),
             )
             .await;
 

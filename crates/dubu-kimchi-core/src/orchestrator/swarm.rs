@@ -10,8 +10,10 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::config::{Config, ServingTopology, SleepModeConfig};
+use crate::llm::limits::ApiLimitTracker;
 use crate::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
 use crate::orchestrator::trace::TraceStats;
+use crate::runtime::interaction::HeadlessInteraction;
 use crate::sandbox::policy::SharedApprover;
 use crate::tools::git::{create_worktree, remove_clean_worktree, worktree_diff_stat};
 use crate::tools::registry::SwarmTaskInput;
@@ -56,6 +58,7 @@ pub struct SwarmCoordinator {
     config: Config,
     repo_root: PathBuf,
     approver: SharedApprover,
+    limit_tracker: Option<Arc<ApiLimitTracker>>,
 }
 
 impl SwarmCoordinator {
@@ -65,7 +68,14 @@ impl SwarmCoordinator {
             config,
             repo_root,
             approver,
+            limit_tracker: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_limit_tracker(mut self, limit_tracker: Arc<ApiLimitTracker>) -> Self {
+        self.limit_tracker = Some(limit_tracker);
+        self
     }
 
     pub async fn run_spec(
@@ -132,6 +142,10 @@ impl SwarmCoordinator {
             worker_config.sleep_mode = SleepModeConfig::None;
         }
 
+        let shared_limits = self.limit_tracker.clone().unwrap_or_else(|| {
+            ApiLimitTracker::new(self.config.api_limits.clone(), &self.repo_root)
+        });
+
         for (task, safe_id) in jobs {
             let permit = Arc::clone(&sem).acquire_owned().await?;
             let cfg = worker_config.clone();
@@ -139,6 +153,7 @@ impl SwarmCoordinator {
             let approver = Arc::clone(&self.approver);
             let tx = event_tx.clone();
             let base = base.clone();
+            let worker_limits = Arc::clone(&shared_limits);
             let session_id = format!("swarm-{swarm_id}-{safe_id}");
             let initial = SwarmWorkerOutcome {
                 task_id: task.id.clone(),
@@ -169,10 +184,11 @@ impl SwarmCoordinator {
                         task.prompt,
                         serde_json::to_string_pretty(&task.output_schema)?
                     );
-                    let mut orch = Orchestrator::create(
+                    let mut orch = Orchestrator::create_with_runtime_and_limits(
                         cfg,
                         &worker.worktree_path,
                         approver,
+                        Arc::new(HeadlessInteraction),
                         OrchestratorOptions {
                             stream: false,
                             start_phase: Phase::Exec,
@@ -181,6 +197,8 @@ impl SwarmCoordinator {
                             session_id: Some(session_id),
                             ..OrchestratorOptions::default()
                         },
+                        None,
+                        Some(worker_limits),
                     )
                     .await
                     .context("Initialize swarm worker")?;
