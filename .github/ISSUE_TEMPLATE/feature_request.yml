@@ -1,0 +1,11 @@
+name: Feature request
+description: Propose a TUI, Web, research, swarm, or backend improvement
+title: "[Feature] "
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem and proposed change
+      description: Describe the workflow gap, expected CLI/config/UI shape, and constraints.
+    validations:
+      required: true

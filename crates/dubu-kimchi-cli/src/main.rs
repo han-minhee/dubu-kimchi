@@ -818,3 +818,53 @@ fn open_browser(url: &str) {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+    use std::path::Path;
+
+    #[test]
+    fn llms_txt_links_and_cli_subcommands_stay_in_sync() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let llms_text = std::fs::read_to_string(root.join("llms.txt")).unwrap();
+        for sub in Cli::command().get_subcommands() {
+            let name = sub.get_name();
+            if name == "help" {
+                continue;
+            }
+            assert!(
+                llms_text.contains(name),
+                "dubu-kimchi subcommand `{name}` missing from llms.txt"
+            );
+        }
+        for doc_name in ["llms.txt", "AGENTS.md"] {
+            let doc_text = std::fs::read_to_string(root.join(doc_name)).unwrap();
+            let mut rest = doc_text.as_str();
+            while let Some(open) = rest.find("](") {
+                let after = &rest[open + 2..];
+                let Some(close) = after.find(')') else {
+                    break;
+                };
+                let target = after[..close].split_whitespace().next().unwrap_or("");
+                if !target.is_empty()
+                    && !target.starts_with("http://")
+                    && !target.starts_with("https://")
+                    && !target.starts_with("mailto:")
+                    && !target.starts_with('#')
+                {
+                    let rel = target.split('#').next().unwrap_or(target);
+                    assert!(
+                        root.join(rel).exists(),
+                        "{doc_name} has broken relative link: {target}"
+                    );
+                }
+                rest = &after[close + 1..];
+            }
+        }
+    }
+}
