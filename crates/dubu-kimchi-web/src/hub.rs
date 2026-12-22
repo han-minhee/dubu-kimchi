@@ -21,6 +21,7 @@ use dubu_kimchi_core::runtime::tasks::{BackgroundTaskInfo, TaskManager};
 use dubu_kimchi_core::tools::git::{git_branch, git_repo_root, git_status_lines};
 use dubu_kimchi_core::tools::registry::SwarmTaskInput;
 use dubu_kimchi_core::types::Phase;
+use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
@@ -96,7 +97,7 @@ impl DaemonState {
         let Some(ref expected) = self.auth_token else {
             return true;
         };
-        constant_time_eq(expected.as_bytes(), candidate.as_bytes())
+        bool::from(expected.as_bytes().ct_eq(candidate.as_bytes()))
     }
 
     pub async fn status(&self) -> ServerStatus {
@@ -120,7 +121,13 @@ impl DaemonState {
             .map(|(id, _)| id.clone())
             .collect();
 
-        active_sessions.extend(self.research.lock().unwrap().keys().cloned());
+        active_sessions.extend(
+            self.research
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keys()
+                .cloned(),
+        );
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             workdir: self.workdir.clone(),
@@ -429,7 +436,10 @@ impl DaemonState {
         let session = ResearchSession::create(&self.workdir, &req.prompt, &cfg)?;
         let id = session.id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.research.lock().unwrap().insert(id.clone(), tx);
+        self.research
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.clone(), tx);
         let state = self.clone();
         let sid = id.clone();
         let interaction = Arc::new(BrokerInteraction {
@@ -452,7 +462,11 @@ impl DaemonState {
             if let Err(e) = result {
                 tracing::debug!("research {sid} ended: {e}");
             }
-            state.research.lock().unwrap().remove(&sid);
+            state
+                .research
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&sid);
             for info in state
                 .broker
                 .list_pending()
@@ -483,7 +497,10 @@ impl DaemonState {
         images: Vec<String>,
     ) -> Result<String> {
         {
-            let mut active = self.research.lock().unwrap();
+            let mut active = self
+                .research
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if active.contains_key(session_id) {
                 anyhow::ensure!(
                     prompt.trim() == "/stop",
@@ -655,15 +672,4 @@ impl DaemonState {
     pub fn list_pending_interactions(&self) -> Vec<PendingInteractionInfo> {
         self.broker.list_pending()
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }

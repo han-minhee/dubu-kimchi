@@ -1,7 +1,6 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -69,6 +68,8 @@ impl ResidencyManager {
             ActiveRole::Executor => (&self.planner, &self.executor),
         };
 
+        let outgoing_key = outgoing.resolved_api_key();
+        let incoming_key = incoming.resolved_api_key();
         let started = Instant::now();
         let timeout = Duration::from_secs(30);
         let mechanism = match &self.sleep_mode {
@@ -85,7 +86,7 @@ impl ResidencyManager {
                     );
                     let (status, _) = self
                         .client
-                        .post_json(&sleep_url, &json!({}), outgoing.api_key.as_deref(), timeout)
+                        .post_json(&sleep_url, &json!({}), outgoing_key.as_deref(), timeout)
                         .await?;
                     if !status.is_success() {
                         bail!(
@@ -99,7 +100,7 @@ impl ResidencyManager {
                     .client
                     .get_json(
                         &format!("{in_base}/is_sleeping"),
-                        incoming.api_key.as_deref(),
+                        incoming_key.as_deref(),
                         timeout,
                     )
                     .await?;
@@ -114,7 +115,7 @@ impl ResidencyManager {
                         .post_json(
                             &format!("{in_base}/wake_up"),
                             &json!({}),
-                            incoming.api_key.as_deref(),
+                            incoming_key.as_deref(),
                             timeout,
                         )
                         .await?;
@@ -130,36 +131,13 @@ impl ResidencyManager {
                         &outgoing.base_url,
                         &format!("admin/v1/models/{}/unload", outgoing.model),
                     );
-                    let (mut status, _) = self
+                    let (status, _) = self
                         .client
-                        .post_json(
-                            &unload_url,
-                            &json!({}),
-                            outgoing.api_key.as_deref(),
-                            timeout,
-                        )
+                        .post_json(&unload_url, &json!({}), outgoing_key.as_deref(), timeout)
                         .await?;
-                    let mut probed = "/admin/v1/models/{id}/unload";
-                    if matches!(
-                        status,
-                        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-                    ) {
-                        let legacy_url = endpoint_root_url(&outgoing.base_url, "models/unload");
-                        let (fb_status, _) = self
-                            .client
-                            .post_json(
-                                &legacy_url,
-                                &json!({"model": outgoing.model}),
-                                outgoing.api_key.as_deref(),
-                                timeout,
-                            )
-                            .await?;
-                        status = fb_status;
-                        probed = "/models/unload";
-                    }
                     if !status.is_success() {
                         bail!(
-                            "dubu {probed} failed for {} with HTTP {status}",
+                            "dubu /admin/v1/models/{{id}}/unload failed for {} with HTTP {status}",
                             outgoing.model
                         );
                     }
@@ -168,31 +146,13 @@ impl ResidencyManager {
                     &incoming.base_url,
                     &format!("admin/v1/models/{}/load", incoming.model),
                 );
-                let (mut load_status, _) = self
+                let (load_status, _) = self
                     .client
-                    .post_json(&load_url, &json!({}), incoming.api_key.as_deref(), timeout)
+                    .post_json(&load_url, &json!({}), incoming_key.as_deref(), timeout)
                     .await?;
-                let mut probed = "/admin/v1/models/{id}/load";
-                if matches!(
-                    load_status,
-                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-                ) {
-                    let legacy_url = endpoint_root_url(&incoming.base_url, "models/load");
-                    let (fb_status, _) = self
-                        .client
-                        .post_json(
-                            &legacy_url,
-                            &json!({"model": incoming.model}),
-                            incoming.api_key.as_deref(),
-                            timeout,
-                        )
-                        .await?;
-                    load_status = fb_status;
-                    probed = "/models/load";
-                }
                 if !load_status.is_success() {
                     bail!(
-                        "dubu {probed} failed for {} with HTTP {load_status}",
+                        "dubu /admin/v1/models/{{id}}/load failed for {} with HTTP {load_status}",
                         incoming.model
                     );
                 }

@@ -152,8 +152,6 @@ pub async fn start_mock_server(state: Arc<MockLlmState>) -> MockServerHandle {
         .route("/wake_up", post(vllm_wake_handler))
         .route("/is_sleeping", get(vllm_is_sleeping_handler))
         .route("/models", get(v1_models_handler))
-        .route("/models/load", post(dubu_load_handler))
-        .route("/models/unload", post(dubu_unload_handler))
         .route("/admin/v1/models/{id}/load", post(dubu_admin_load_handler))
         .route(
             "/admin/v1/models/{id}/unload",

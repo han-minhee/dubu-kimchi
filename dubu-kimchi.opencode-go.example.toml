@@ -7,11 +7,11 @@
 #   cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.opencode-go.example.toml preflight
 #   cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.opencode-go.example.toml limits
 
-topology = "dual_model"
+topology = "sleep_swapped_dual"
 permission_mode = "workspace"
 
 [planner]
-backend = "open_ai_compat"
+backend = "openai_compat"
 base_url = "https://opencode.ai/inference/go/openai/v1"
 model = "kimi-k3.1-pro"
 api_key_env = "OPENCODE_API_KEY"
@@ -57,7 +57,7 @@ cached_input_usd_per_1m = 0.20
 output_usd_per_1m = 10.00
 
 [executor]
-backend = "open_ai_compat"
+backend = "openai_compat"
 base_url = "https://opencode.ai/inference/go/openai/v1"
 model = "glm-5.3"
 api_key_env = "OPENCODE_API_KEY"
@@ -128,7 +128,7 @@ max_concurrency = 2
 cleanup_worktrees = true
 
 [swarm.endpoint]
-backend = "open_ai_compat"
+backend = "openai_compat"
 base_url = "https://opencode.ai/inference/go/openai/v1"
 model = "glm-5.3"
 api_key_env = "OPENCODE_API_KEY"
@@ -169,7 +169,7 @@ default_detail = "auto"
 
 # Optional cheap dedicated vision helper (uncomment and set routing = "dedicated" above):
 # [vision.endpoint]
-# backend = "open_ai_compat"
+# backend = "openai_compat"
 # base_url = "https://opencode.ai/inference/go/openai/v1"
 # model = "glm-5.3-flash"
 # api_key_env = "OPENCODE_API_KEY"

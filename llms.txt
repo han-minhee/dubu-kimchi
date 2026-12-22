@@ -4,8 +4,8 @@ Dubu Kimchi is a Rust coding-agent harness for local and OpenAI-compatible model
 
 - [Deep research configuration, evidence review windows, commands, and session API](README.md#deep-research)
 - [Project guide](README.md)
-- [Swarm configuration and result handling](README.md#parallel-workers)
-- [OpenAI-compatible tool history](README.md#openai-compatible-tool-history)
+- [Swarm configuration and result handling](README.md#architecture)
+- [OpenAI-compatible tool history](README.md#architecture)
 - [Example configuration](dubu-kimchi.example.toml)
 - [OpenCode Go dual-model, API limits, and vision configuration](dubu-kimchi.opencode-go.example.toml)
 - [OpenCode Go, API limits, and vision guide](README.md#opencode-go-api-limits-and-vision)

@@ -3,13 +3,13 @@ topology = "sleep_swapped_dual"
 permission_mode = "headless_deny_tier3"
 
 [planner]
-backend = "open_ai_compat"
+backend = "openai_compat"
 base_url = "http://127.0.0.1:7853"
 model = "recursive/flint-v1.1:free"
 use_structural_tags = false
 
 [executor]
-backend = "open_ai_compat"
+backend = "openai_compat"
 base_url = "http://127.0.0.1:7853"
 model = "particle-ai/particle-1:free"
 use_structural_tags = false
@@ -27,7 +27,7 @@ turn_timeout_secs = 90
 max_concurrency = 1
 
 [swarm.endpoint]
-backend = "open_ai_compat"
+backend = "openai_compat"
 base_url = "http://127.0.0.1:7853"
 model = "google/gemma-4-31b-it:free"
 use_structural_tags = false

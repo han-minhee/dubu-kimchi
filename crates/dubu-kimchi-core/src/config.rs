@@ -10,11 +10,11 @@ use crate::types::ImageDetail;
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
     Vllm,
-    #[serde(alias = "llama_cpp")]
+    #[serde(rename = "llamacpp")]
     LlamaCpp,
     Ollama,
     Dubu,
-    #[serde(alias = "openai_compat", alias = "openai")]
+    #[serde(rename = "openai_compat")]
     OpenAiCompat,
 }
 
@@ -33,10 +33,10 @@ impl BackendKind {
     fn from_env_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "vllm" => Some(Self::Vllm),
-            "llamacpp" | "llama_cpp" | "llama.cpp" => Some(Self::LlamaCpp),
+            "llamacpp" => Some(Self::LlamaCpp),
             "ollama" => Some(Self::Ollama),
-            "dubu" | "dubu-server" => Some(Self::Dubu),
-            "openai_compat" | "openai" => Some(Self::OpenAiCompat),
+            "dubu" => Some(Self::Dubu),
+            "openai_compat" => Some(Self::OpenAiCompat),
             _ => None,
         }
     }
@@ -46,7 +46,6 @@ impl BackendKind {
 #[serde(rename_all = "snake_case")]
 pub enum ServingTopology {
     SingleModelAdaptive,
-    #[serde(alias = "dual_model", alias = "hosted_dual")]
     SleepSwappedDual,
 }
 
@@ -57,7 +56,7 @@ pub enum ThinkingEffort {
     Low,
     Medium,
     High,
-    #[serde(rename = "xhigh", alias = "x_high", alias = "max")]
+    #[serde(rename = "xhigh")]
     XHigh,
 }
 
@@ -689,10 +688,10 @@ impl Config {
     pub fn apply_env_overrides(&mut self) {
         if let Ok(val) = std::env::var("DUBU_KIMCHI_TOPOLOGY") {
             match val.trim().to_ascii_lowercase().as_str() {
-                "single" | "single_model_adaptive" => {
+                "single_model_adaptive" => {
                     self.topology = ServingTopology::SingleModelAdaptive;
                 }
-                "dual" | "sleep_swapped_dual" | "dual_model" | "hosted_dual" => {
+                "sleep_swapped_dual" => {
                     self.topology = ServingTopology::SleepSwappedDual;
                 }
                 _ => {}
@@ -877,5 +876,22 @@ observation_window_m = 12
         let p_budget = cfg.planner.effective_budget(&cfg.context_budget);
         assert_eq!(p_budget.target_context_tokens, 131_072);
         assert_eq!(p_budget.epoch_compaction_threshold, 98_304);
+    }
+
+    #[test]
+    fn all_example_tomls_deserialize_without_aliases() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in [
+            "dubu-kimchi.example.toml",
+            "dubu-kimchi.opencode-go.example.toml",
+            "dubu-kimchi.openrouter.example.toml",
+        ] {
+            let path = root.join(name);
+            let raw = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {name}: {e}"));
+            let cfg: Config =
+                toml::from_str(&raw).unwrap_or_else(|e| panic!("failed to parse {name}: {e}"));
+            assert!(!cfg.planner.model.is_empty(), "{name}: empty planner model");
+        }
     }
 }

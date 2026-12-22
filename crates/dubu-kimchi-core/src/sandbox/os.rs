@@ -21,8 +21,10 @@ pub struct CommandOutput {
 #[cfg(windows)]
 pub struct ProcessJobGuard(windows_sys::Win32::Foundation::HANDLE);
 
+// SAFETY: Windows Job Object `HANDLE`s are kernel handles safe to send/share across threads.
 #[cfg(windows)]
 unsafe impl Send for ProcessJobGuard {}
+// SAFETY: Operations on the job handle (`TerminateJobObject`, `CloseHandle` on drop) are thread-safe.
 #[cfg(windows)]
 unsafe impl Sync for ProcessJobGuard {}
 
@@ -30,6 +32,7 @@ unsafe impl Sync for ProcessJobGuard {}
 impl ProcessJobGuard {
     pub fn terminate_now(&self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` is a non-null Job Object handle owned by this guard until drop.
             unsafe {
                 windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
             }
@@ -41,6 +44,7 @@ impl ProcessJobGuard {
 impl Drop for ProcessJobGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` is a non-null Job Object handle owned exclusively by this guard.
             unsafe {
                 windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
                 windows_sys::Win32::Foundation::CloseHandle(self.0);
@@ -104,7 +108,7 @@ impl SandboxedRunner {
             Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => {
-                drop(managed.job_guard.take());
+                managed.job_guard = None;
                 let _ = managed.child.kill().await;
                 (-1, true)
             }
@@ -161,12 +165,15 @@ pub async fn spawn_managed_command(
             .with_context(|| format!("failed to spawn sandboxed cmd `{cmd}`"))?;
 
         let job_guard = if let Some(proc_handle) = child.raw_handle() {
+            // SAFETY: Creating an unnamed default-security Job Object with null pointers is valid.
             let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if !job.is_null() {
+                // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a plain-old-data Win32 struct.
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
                 info.BasicLimitInformation.LimitFlags =
                     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
                 info.BasicLimitInformation.ActiveProcessLimit = 64;
+                // SAFETY: `job` is non-null and `info` has exact struct size for the call.
                 let ok_set = unsafe {
                     SetInformationJobObject(
                         job,
@@ -176,11 +183,13 @@ pub async fn spawn_managed_command(
                     )
                 };
                 let ok_assign = if ok_set != 0 {
+                    // SAFETY: `job` is a valid Job Object and `proc_handle` is a live child process handle.
                     unsafe { AssignProcessToJobObject(job, proc_handle as HANDLE) }
                 } else {
                     0
                 };
                 if ok_assign == 0 {
+                    // SAFETY: Assignment failed; close the unowned `job` handle once.
                     unsafe { CloseHandle(job) };
                     None
                 } else {
@@ -229,11 +238,11 @@ pub async fn spawn_managed_command(
             .stderr(Stdio::piped());
         apply_proxy_env(&mut command, proxy_url);
         let child = command.spawn()?;
-        return Ok(ManagedChild {
+        Ok(ManagedChild {
             child,
             job_guard: None,
             sandbox_backend: "linux_unboxed_fallback".to_owned(),
-        });
+        })
     }
 
     #[cfg(target_os = "macos")]

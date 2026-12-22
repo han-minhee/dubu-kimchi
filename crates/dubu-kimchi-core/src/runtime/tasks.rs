@@ -222,6 +222,7 @@ impl TaskManager {
             if let Some(h) = err_handle {
                 let _ = h.await;
             }
+            #[allow(clippy::drop_non_drop)]
             drop(job_guard);
 
             let new_state = if killed {
