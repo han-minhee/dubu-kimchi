@@ -130,6 +130,17 @@ pub fn endpoint_v1_url(base_url: &str, suffix: &str) -> String {
 }
 
 #[must_use]
+pub fn endpoint_root_url(base_url: &str, suffix: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let root = base
+        .strip_suffix("/v1")
+        .map(|s| s.trim_end_matches('/'))
+        .unwrap_or(base);
+    let suffix = suffix.trim_start_matches('/');
+    format!("{root}/{suffix}")
+}
+
+#[must_use]
 pub(crate) fn is_https_url(url: &str) -> bool {
     url.trim_start()
         .to_ascii_lowercase()
@@ -275,12 +286,36 @@ impl LlmClient {
 
         match endpoint.backend {
             BackendKind::Vllm | BackendKind::Dubu => {
-                let (h_status, _) = self
-                    .get_json(&format!("{base}/health"), api_key, timeout)
-                    .await
-                    .with_context(|| format!("preflight /health failed for {base}"))?;
-                if !h_status.is_success() {
-                    bail!("preflight /health returned HTTP {h_status} for {base}");
+                if endpoint.backend == BackendKind::Dubu {
+                    let healthz_url = endpoint_root_url(base, "healthz");
+                    let (mut h_status, _) = self
+                        .get_json(&healthz_url, api_key, timeout)
+                        .await
+                        .with_context(|| format!("preflight /healthz failed for {base}"))?;
+                    let mut probed = "/healthz";
+                    if matches!(
+                        h_status,
+                        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                    ) {
+                        let legacy_url = endpoint_root_url(base, "health");
+                        let (fb_status, _) = self
+                            .get_json(&legacy_url, api_key, timeout)
+                            .await
+                            .with_context(|| format!("preflight /health failed for {base}"))?;
+                        h_status = fb_status;
+                        probed = "/health";
+                    }
+                    if !h_status.is_success() {
+                        bail!("preflight {probed} returned HTTP {h_status} for {base}");
+                    }
+                } else {
+                    let (h_status, _) = self
+                        .get_json(&format!("{base}/health"), api_key, timeout)
+                        .await
+                        .with_context(|| format!("preflight /health failed for {base}"))?;
+                    if !h_status.is_success() {
+                        bail!("preflight /health returned HTTP {h_status} for {base}");
+                    }
                 }
 
                 let (m_status, models_val) = self
@@ -508,7 +543,7 @@ impl LlmClient {
         target_tokens: usize,
         instructions: Option<&str>,
     ) -> Result<ServerCompactResponse> {
-        let url = endpoint_v1_url(&endpoint.base_url, "compact");
+        let mut url = endpoint_root_url(&endpoint.base_url, "admin/v1/kv/compact");
         let timeout = Duration::from_secs(budget.turn_timeout_secs.max(15));
         let (formatted_msgs, _) = format_messages_for_endpoint(messages, endpoint);
         let payload = json!({
@@ -521,9 +556,21 @@ impl LlmClient {
             "max_summary_tokens": budget.max_summary_tokens,
         });
         let resolved_key = endpoint.resolved_api_key();
-        let (status, val) = self
+        let (mut status, mut val) = self
             .post_json(&url, &payload, resolved_key.as_deref(), timeout)
             .await?;
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            let legacy_url = endpoint_v1_url(&endpoint.base_url, "compact");
+            let (fb_status, fb_val) = self
+                .post_json(&legacy_url, &payload, resolved_key.as_deref(), timeout)
+                .await?;
+            url = legacy_url;
+            status = fb_status;
+            val = fb_val;
+        }
         if !status.is_success() {
             bail!("server compact endpoint {url} returned HTTP {status}: {val}");
         }
@@ -2262,6 +2309,26 @@ mod tests {
                 .filter(|(k, _)| k.eq_ignore_ascii_case("x-opencode-session"))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn endpoint_root_url_normalizes_v1_and_slashes() {
+        assert_eq!(
+            endpoint_root_url("http://127.0.0.1:8080", "healthz"),
+            "http://127.0.0.1:8080/healthz"
+        );
+        assert_eq!(
+            endpoint_root_url("http://127.0.0.1:8080/", "/healthz"),
+            "http://127.0.0.1:8080/healthz"
+        );
+        assert_eq!(
+            endpoint_root_url("http://127.0.0.1:8080/v1", "admin/v1/kv/compact"),
+            "http://127.0.0.1:8080/admin/v1/kv/compact"
+        );
+        assert_eq!(
+            endpoint_root_url("http://127.0.0.1:8080/proxy/v1/", "/admin/v1/models/m/load"),
+            "http://127.0.0.1:8080/proxy/admin/v1/models/m/load"
         );
     }
 }

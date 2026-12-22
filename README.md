@@ -7,7 +7,7 @@ Pure-Rust, Antigravity-class coding agent harness optimized for local LLMs (`vLL
 - **Deterministic State Machine**: `PLAN` (read-only inspection) -> `EXEC` (Hashline edits, sandboxed execution, `/swarm` dispatch) -> `RECOVER` (automatic escalation on consecutive edit rejections, test failures, or empty/truncated stalls).
 - **Serving Topologies**:
   - `single_model_adaptive`: keeps one hybrid MoE / reasoning model resident, switching thinking effort across `PLAN`/`EXEC`/`RECOVER` while preserving Token-0 KV prefix cache.
-  - `sleep_swapped_dual`: swaps planner and executor models via vLLM Sleep Mode (`/sleep`, `/wake_up`) or `dubu-server` residency endpoints (`/models/unload`, `/models/load`).
+  - `sleep_swapped_dual`: swaps planner and executor models via vLLM Sleep Mode (`/sleep`, `/wake_up`) or `dubu-server` residency endpoints (`/admin/v1/models/{id}/unload`, `/admin/v1/models/{id}/load`).
 - **Five Local-Efficiency Pillars**:
   1. **Hashline + Structure-Aware Editing**: `line:hash4|` anchors with deterministic indentation recovery, AdaEdit symbol `block_edit`, and small-file `full_rewrite`.
   2. **KV-Cache-First Epoch Observation Masking**: frozen SHA-256-verified prefix, append-only intra-epoch turns, trailing `M`-turn verbatim window, disk-backed observation spillover, and tail-injected `AGENTS.md` / `todo.md` / worktree context.

@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -143,6 +143,7 @@ pub async fn init_temp_git_repo(dir: &Path) {
 pub async fn start_mock_server(state: Arc<MockLlmState>) -> MockServerHandle {
     let app = Router::new()
         .route("/health", get(health_handler))
+        .route("/healthz", get(health_handler))
         .route("/v1/models", get(v1_models_handler))
         .route("/props", get(llamacpp_props_handler))
         .route("/api/ps", get(ollama_ps_handler))
@@ -153,6 +154,11 @@ pub async fn start_mock_server(state: Arc<MockLlmState>) -> MockServerHandle {
         .route("/models", get(v1_models_handler))
         .route("/models/load", post(dubu_load_handler))
         .route("/models/unload", post(dubu_unload_handler))
+        .route("/admin/v1/models/{id}/load", post(dubu_admin_load_handler))
+        .route(
+            "/admin/v1/models/{id}/unload",
+            post(dubu_admin_unload_handler),
+        )
         .route("/v1/chat/completions", post(chat_completions_handler))
         .with_state(Arc::clone(&state));
 
@@ -286,6 +292,30 @@ async fn dubu_unload_handler(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(m);
+    Json(json!({"success": true}))
+}
+
+async fn dubu_admin_load_handler(
+    State(state): State<Arc<MockLlmState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    state
+        .dubu_loads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(id);
+    Json(json!({"success": true}))
+}
+
+async fn dubu_admin_unload_handler(
+    State(state): State<Arc<MockLlmState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    state
+        .dubu_unloads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(id);
     Json(json!({"success": true}))
 }
 

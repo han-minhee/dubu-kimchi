@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::config::{EndpointSpec, ServingTopology, SleepModeConfig};
-use crate::llm::client::LlmClient;
+use crate::llm::client::{LlmClient, endpoint_root_url};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwapTelemetry {
@@ -22,7 +23,8 @@ pub enum ActiveRole {
 }
 
 /// Manages model residency transitions across `SingleModelAdaptive` and `SleepSwappedDual`
-/// topologies (vLLM Sleep Mode Level 1/2 and `dubu-server` `/models/unload` + `/models/load`).
+/// topologies (vLLM Sleep Mode Level 1/2 and `dubu-server` `/admin/v1/models/{id}/unload` +
+/// `/admin/v1/models/{id}/load`).
 pub struct ResidencyManager {
     topology: ServingTopology,
     sleep_mode: SleepModeConfig,
@@ -124,37 +126,73 @@ impl ResidencyManager {
             }
             SleepModeConfig::DubuResidency => {
                 if prev_role.is_some() && outgoing.model != incoming.model {
-                    let unload_url =
-                        format!("{}/models/unload", outgoing.base_url.trim_end_matches('/'));
-                    let (status, _) = self
+                    let unload_url = endpoint_root_url(
+                        &outgoing.base_url,
+                        &format!("admin/v1/models/{}/unload", outgoing.model),
+                    );
+                    let (mut status, _) = self
                         .client
                         .post_json(
                             &unload_url,
-                            &json!({"model": outgoing.model}),
+                            &json!({}),
                             outgoing.api_key.as_deref(),
                             timeout,
                         )
                         .await?;
+                    let mut probed = "/admin/v1/models/{id}/unload";
+                    if matches!(
+                        status,
+                        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                    ) {
+                        let legacy_url = endpoint_root_url(&outgoing.base_url, "models/unload");
+                        let (fb_status, _) = self
+                            .client
+                            .post_json(
+                                &legacy_url,
+                                &json!({"model": outgoing.model}),
+                                outgoing.api_key.as_deref(),
+                                timeout,
+                            )
+                            .await?;
+                        status = fb_status;
+                        probed = "/models/unload";
+                    }
                     if !status.is_success() {
                         bail!(
-                            "dubu /models/unload failed for {} with HTTP {status}",
+                            "dubu {probed} failed for {} with HTTP {status}",
                             outgoing.model
                         );
                     }
                 }
-                let load_url = format!("{}/models/load", incoming.base_url.trim_end_matches('/'));
-                let (load_status, _) = self
+                let load_url = endpoint_root_url(
+                    &incoming.base_url,
+                    &format!("admin/v1/models/{}/load", incoming.model),
+                );
+                let (mut load_status, _) = self
                     .client
-                    .post_json(
-                        &load_url,
-                        &json!({"model": incoming.model}),
-                        incoming.api_key.as_deref(),
-                        timeout,
-                    )
+                    .post_json(&load_url, &json!({}), incoming.api_key.as_deref(), timeout)
                     .await?;
+                let mut probed = "/admin/v1/models/{id}/load";
+                if matches!(
+                    load_status,
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                ) {
+                    let legacy_url = endpoint_root_url(&incoming.base_url, "models/load");
+                    let (fb_status, _) = self
+                        .client
+                        .post_json(
+                            &legacy_url,
+                            &json!({"model": incoming.model}),
+                            incoming.api_key.as_deref(),
+                            timeout,
+                        )
+                        .await?;
+                    load_status = fb_status;
+                    probed = "/models/load";
+                }
                 if !load_status.is_success() {
                     bail!(
-                        "dubu /models/load failed for {} with HTTP {load_status}",
+                        "dubu {probed} failed for {} with HTTP {load_status}",
                         incoming.model
                     );
                 }

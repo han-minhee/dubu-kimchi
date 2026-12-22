@@ -355,7 +355,7 @@ async fn dubu_backend_server_compaction_and_404_fallback() {
     let shared = Arc::new(Mutex::new(DubuMock::default()));
 
     let app = Router::new()
-        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
         .route(
             "/v1/models",
             get(|| async {
@@ -370,7 +370,7 @@ async fn dubu_backend_server_compaction_and_404_fallback() {
             }),
         )
         .route(
-            "/v1/compact",
+            "/admin/v1/kv/compact",
             post(|State(st): State<Arc<Mutex<DubuMock>>>, Json(_body): Json<Value>| async move {
                 let mut g = st.lock().unwrap();
                 g.compact_calls += 1;
@@ -491,7 +491,10 @@ async fn dubu_backend_server_compaction_and_404_fallback() {
 
     {
         let g = shared.lock().unwrap();
-        assert!(g.compact_calls >= 1, "expected /v1/compact to be called");
+        assert!(
+            g.compact_calls >= 1,
+            "expected /admin/v1/kv/compact to be called"
+        );
         assert_eq!(
             g.chat_reqs[0]["kv_compaction"]["mode"],
             "attention_matching"
@@ -508,7 +511,7 @@ async fn dubu_backend_server_compaction_and_404_fallback() {
         assert!(has_server_ckpt, "expected server_compact checkpoint");
     }
 
-    // Also test graceful fallback to LLM summarization when /v1/compact returns 404.
+    // Also test graceful fallback to LLM summarization when /admin/v1/kv/compact returns 404.
     {
         let mut g = shared.lock().unwrap();
         g.fail_compact_404 = true;
