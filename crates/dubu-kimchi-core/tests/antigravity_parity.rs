@@ -385,7 +385,7 @@ async fn schedule_timer_early_cancel_and_status_kill() {
         dubu_kimchi_core::runtime::tasks::SpawnCommandResult::Backgrounded { task_id, .. } => {
             task_id
         }
-        _ => panic!("expected backgrounded"),
+        other => panic!("expected backgrounded, got {other:?}"),
     };
     tm.kill(&task_id).expect("kill");
     tokio::time::sleep(Duration::from_millis(80)).await;

@@ -211,7 +211,7 @@ pub async fn spawn_managed_command(
 
     #[cfg(target_os = "linux")]
     {
-        if which_exists("bwrap").await {
+        if bwrap_usable().await {
             let args = build_linux_bwrap_args(cmd, worktree, proxy_url.is_some());
             let mut command = Command::new("bwrap");
             command
@@ -306,11 +306,11 @@ pub fn build_linux_bwrap_args(
         "--ro-bind".to_owned(),
         "/".to_owned(),
         "/".to_owned(),
+        "--tmpfs".to_owned(),
+        "/tmp".to_owned(),
         "--bind".to_owned(),
         wt.clone(),
         wt.clone(),
-        "--tmpfs".to_owned(),
-        "/tmp".to_owned(),
         "--proc".to_owned(),
         "/proc".to_owned(),
         "--dev".to_owned(),
@@ -346,6 +346,42 @@ pub fn build_macos_seatbelt_profile(worktree: &Path, allow_loopback_proxy: bool)
          (allow file-write* (subpath \"{wt}\") (subpath \"/private/tmp\") (subpath \"/tmp\"))\n\
          {net_rule}\n"
     )
+}
+
+#[cfg(target_os = "linux")]
+async fn bwrap_usable() -> bool {
+    static USABLE: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *USABLE
+        .get_or_init(|| async {
+            if !which_exists("bwrap").await {
+                return false;
+            }
+            Command::new("bwrap")
+                .args([
+                    "--unshare-user",
+                    "--unshare-ipc",
+                    "--unshare-pid",
+                    "--unshare-uts",
+                    "--unshare-cgroup",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--tmpfs",
+                    "/tmp",
+                    "--proc",
+                    "/proc",
+                    "--dev",
+                    "/dev",
+                    "--",
+                    "/bin/true",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success())
+        })
+        .await
 }
 
 #[cfg(target_os = "linux")]
