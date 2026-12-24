@@ -41,9 +41,7 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
             break;
         }
         if let Some((q, review)) = dubu_kimchi_core::research::slash_command(input) {
-            if let Err(e) =
-                crate::run_research(&config, &workdir, q, review, crate::CliFormat::Text).await
-            {
+            if let Err(e) = crate::run_research(&config, &workdir, q, review, false).await {
                 eprintln!("{e:#}");
             }
             continue;
@@ -98,11 +96,7 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
             match SessionSnapshot::load(&workdir, sid) {
                 Ok(snap) => {
                     if let Some(state) = snap.research {
-                        crate::print_saved_research(
-                            &snap.session_id,
-                            &state,
-                            crate::CliFormat::Text,
-                        );
+                        crate::print_saved_research(&snap.session_id, &state, false);
                         continue;
                     }
                     current_session_id = Some(snap.session_id.clone());

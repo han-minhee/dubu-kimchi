@@ -19,21 +19,23 @@ Pure-Rust, Antigravity-class coding agent harness optimized for local LLMs (`vLL
 ## Quick Start
 
 ```bash
-cp dubu-kimchi.example.toml dubu-kimchi.toml
-cargo run -p dubu-kimchi-cli -- preflight --config dubu-kimchi.toml
+# Responsive TUI (auto-defaults to local dubu serve at http://127.0.0.1:13828)
+cargo run -p dubu-kimchi-cli
 
-# Full 3-pane Antigravity-style TUI (local)
-cargo run -p dubu-kimchi-cli -- tui --config dubu-kimchi.toml
+# Line-based streaming REPL
+cargo run -p dubu-kimchi-cli -- --plain
 
-# Remote Web UI + API daemon (also supports `serve` alias)
-cargo run -p dubu-kimchi-cli -- web --bind 127.0.0.1:7842 --open
+# Override any setting with -s/--set or a TOML file (-c/--config)
+cargo run -p dubu-kimchi-cli -- -c dubu-kimchi.toml doctor
+
+# Remote Web UI + API daemon
+cargo run -p dubu-kimchi-cli -- serve --bind 127.0.0.1:7842 --open
 
 # Attach TUI remotely to a running Web UI daemon
-cargo run -p dubu-kimchi-cli -- tui --remote http://127.0.0.1:7842 --token <token>
+cargo run -p dubu-kimchi-cli -- --remote http://127.0.0.1:7842 --token <token>
 
-# Classic streaming line REPL or headless NDJSON run
-cargo run -p dubu-kimchi-cli -- repl --config dubu-kimchi.toml
-cargo run -p dubu-kimchi-cli -- run "Add unit tests for parser" --format json
+# Headless NDJSON single task
+cargo run -p dubu-kimchi-cli -- --json run "Add unit tests for parser"
 ```
 
 Set `native_tools = true` on an `open_ai_compat` endpoint to forward canonical
@@ -47,9 +49,9 @@ Use [dubu-kimchi.opencode-go.example.toml](dubu-kimchi.opencode-go.example.toml)
 
 ```bash
 export OPENCODE_API_KEY="oc_..."
-cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.opencode-go.example.toml preflight
-cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.opencode-go.example.toml limits
-cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.opencode-go.example.toml run --image ui.png "Inspect the layout issue and fix it"
+cargo run -p dubu-kimchi-cli -- -c dubu-kimchi.opencode-go.example.toml doctor --preflight-only
+cargo run -p dubu-kimchi-cli -- -c dubu-kimchi.opencode-go.example.toml doctor --limits-only
+cargo run -p dubu-kimchi-cli -- -c dubu-kimchi.opencode-go.example.toml run --image ui.png "Inspect the layout issue and fix it"
 ```
 
 - **Shared Pool & Per-Model Limits (`[api_limits]`, `[*.limits]`)**: Tracks session and rolling 5-hour / Monday-00:00-UTC weekly / monthly USD & request budgets in `.dubu-kimchi/api-usage-ledger.jsonl`, queries optional live remote meters via `api_limits.usage_url` (`https://opencode.ai/inference/go/v1/usage`) in `dubu-kimchi limits`, enforces shared and per-role concurrency / RPM / `min_delay_ms` pacing, clamps thinking effort (`supported_thinking_efforts`, e.g., GLM-5.3's `low` / `high` / `max`), caps `max_output_tokens` and `target_context_tokens`, and routes compaction (`compaction_use_executor = true`) and read-only research subagents (`research_subagents_use_executor = true`) to the cheaper worker model. `on_limit_reached` supports `fail`, `warn`, or `downgrade_to_executor`.
@@ -72,7 +74,7 @@ review_windows_tokens = [512, 1536]
 ```bash
 dubu-kimchi research "How do sodium-ion and lithium-ion batteries compare for stationary storage?"
 dubu-kimchi research --review-plan "Which findings have been independently replicated?"
-dubu-kimchi research --format json "What changed in the latest trials?"
+dubu-kimchi --json research "What changed in the latest trials?"
 ```
 
 Select **Deep Research** in the browser, or enter `/research [--review-plan] <question>` in the local TUI, remote TUI, or REPL. Research starts immediately by default. With plan review enabled, approve the proposed queries, replace them with queries separated by `|`, or stop. The CLI review option requires a terminal.
@@ -81,7 +83,7 @@ For llama.cpp, set the planner backend to `llama_cpp` to constrain research resp
 
 After searching, the runner reviews the sources once per entry in `review_windows_tokens`. Each entry caps the estimated source text tokens for that pass, subject to the planner's context budget. A pass carries forward compact, cited findings and ranks new excerpts using the prior pass's open questions. The final report checks those notes against the sources. Session detail records completed reviews. Set `review_windows_tokens = []` for a single synthesis call.
 
-The runner reserves part of the query and page budgets for later rounds. When it finds gaps, it schedules focused follow-up searches. It stops when the question is covered, a configured limit is reached, or the session times out. PDFs and pages requiring JavaScript are skipped. The browser shows source links and offers a Markdown download. Find the saved report at `.dubu-kimchi/sessions/<id>/artifacts/research-report.md`. Reopen the result with `dubu-kimchi resume <id>` or `/resume <id>` in the REPL. Session details include the plan, queries, source passages, and progress.
+The runner reserves part of the query and page budgets for later rounds. When it finds gaps, it schedules focused follow-up searches. It stops when the question is covered, a configured limit is reached, or the session times out. PDFs and pages requiring JavaScript are skipped. The browser shows source links and offers a Markdown download. Find the saved report at `.dubu-kimchi/sessions/<id>/artifacts/research-report.md`. Reopen the result with `dubu-kimchi sessions resume <id>` or `/resume <id>` in the REPL. Session details include the plan, queries, source passages, and progress.
 
 Browser and remote TUI clients can disconnect and reopen a daemon-owned session. Use **Stop research** in the browser, `/stop` in the TUI, or Ctrl+C during a CLI or REPL run. Stopping preserves the evidence gathered so far.
 
@@ -106,8 +108,8 @@ In another terminal, run the CLI against a scratch directory with a
 synthetic `marker.txt`. Use the same config file for the adapter and CLI.
 
 ```sh
-cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.openrouter.example.toml preflight
-cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.openrouter.example.toml --workdir <scratch-dir> run "In PLAN, read marker.txt and submit its token in the plan. In EXEC, call task_complete with that token."
+cargo run -p dubu-kimchi-cli -- -c dubu-kimchi.openrouter.example.toml doctor --preflight-only
+cargo run -p dubu-kimchi-cli -- -c dubu-kimchi.openrouter.example.toml --workdir <scratch-dir> run "In PLAN, read marker.txt and submit its token in the plan. In EXEC, call task_complete with that token."
 ```
 
 Inspect the `PLAN -> EXEC` event and the final summary for the marker.
@@ -124,14 +126,15 @@ output_schema = { type = "object", required = ["marker"], properties = { marker 
 ```
 
 ```sh
-cargo run -p dubu-kimchi-cli -- --config dubu-kimchi.openrouter.example.toml --workdir <scratch-git-repo> swarm --spec smoke-swarm.toml
+cargo run -p dubu-kimchi-cli -- -c dubu-kimchi.openrouter.example.toml --workdir <scratch-git-repo> swarm smoke-swarm.toml
 ```
 
 ### TUI Keybindings
 
-- `Tab`: Cycle focus (`Prompt` -> `Sessions` -> `Chat` -> `Auxiliary`)
-- `F2`..`F6`: Switch Auxiliary pane tabs (`Steps`, `Tasks`, `Subagents`, `Artifacts`, `Trace`)
-- `Ctrl+N`: New session | `Ctrl+T`: Toggle `<think>` blocks | `Ctrl+E`: Cycle thinking effort | `Ctrl+P`: Cycle permission mode | `F1`: Help | `Ctrl+Q`: Quit
+- `Tab`: Cycle focus across visible panes (`Prompt`, `Sessions`, `Chat`, `Inspector`)
+- `Ctrl+B` / `Ctrl+I`: Toggle Sessions sidebar / Inspector pane
+- `Alt+1`..`Alt+3` (or `[` / `]` outside Prompt): Switch Inspector tabs (`Plan`, `Activity`, `Stats`)
+- `Ctrl+N`: New session | `Ctrl+T`: Toggle `<think>` blocks | `Ctrl+E`: Cycle thinking effort | `Ctrl+P`: Cycle permission mode | `Ctrl+H` / `?`: Help | `Ctrl+Q`: Quit
 
 Verify the workspace:
 

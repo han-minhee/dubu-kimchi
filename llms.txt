@@ -13,20 +13,18 @@ Dubu Kimchi is a Rust coding-agent harness for local and OpenAI-compatible model
 
 ## CLI Commands
 
+Global flags: `-c/--config`, `-w/--workdir`, `-s/--set KEY=VALUE`, `--mode <safe|workspace|headless>`, `--json`.
+Bare `dubu-kimchi` launches the responsive TUI (`--remote`, `--token`); `--plain` launches the line-based REPL.
+
 | Command | Purpose |
 | --- | --- |
-| `tui` | Launch the 3-pane TUI (default when no subcommand is given) |
-| `web` | Start the remote Web UI and API server (alias: `serve`) |
-| `repl` | Launch the interactive streaming REPL |
-| `research` | Research a question using the configured SearXNG instance |
 | `run` | Execute a single autonomous task |
-| `sessions` | List persisted sessions in the active workspace |
-| `resume` | Resume a persisted session by ID |
-| `preflight` | Verify planner, executor, swarm, and vision endpoints |
-| `limits` | Show API/model limits and rolling usage ledger |
+| `research` | Research a question using the configured SearXNG instance |
+| `serve` | Start the remote Web UI and API server |
+| `sessions` | List (default), `resume`, or inspect `trace` for persisted sessions |
+| `doctor` | Verify endpoints (preflight) and inspect API/model limits and usage |
 | `swarm` | Run parallel subtasks in isolated git worktrees from a TOML spec |
 | `bench` | Run a controlled benchmark suite alternating profiles |
-| `trace` | Inspect a session's JSONL audit trace |
 
 ## Crates
 
@@ -34,5 +32,4 @@ Dubu Kimchi is a Rust coding-agent harness for local and OpenAI-compatible model
 | --- | --- |
 | `dubu-kimchi-core` | Config, LLM/vision clients, orchestrator, swarm, sandbox, tools, and research |
 | `dubu-kimchi-web` | Remote Web UI, HTTP/WebSocket API, and daemon state |
-| `dubu-kimchi-tui` | 3-pane `ratatui` terminal UI |
-| `dubu-kimchi-cli` | `dubu-kimchi` CLI entrypoint and output renderers |
+| `dubu-kimchi-cli` | `dubu-kimchi` CLI, responsive `ratatui` TUI, REPL, and output renderers |

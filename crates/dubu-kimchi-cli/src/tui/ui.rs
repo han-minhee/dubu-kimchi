@@ -20,18 +20,42 @@ pub fn draw(frame: &mut Frame, app: &TuiApp) {
 
     draw_header(frame, root[0], app);
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(22),
-            Constraint::Percentage(48),
-            Constraint::Percentage(30),
-        ])
-        .split(root[1]);
-
-    draw_sidebar(frame, cols[0], app);
-    draw_center(frame, cols[1], app);
-    draw_aux(frame, cols[2], app);
+    let show_sidebar = app.effective_show_sidebar(root[1].width);
+    let show_aux = app.effective_show_aux(root[1].width);
+    match (show_sidebar, show_aux) {
+        (true, true) => {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(22),
+                    Constraint::Percentage(48),
+                    Constraint::Percentage(30),
+                ])
+                .split(root[1]);
+            draw_sidebar(frame, cols[0], app);
+            draw_center(frame, cols[1], app);
+            draw_aux(frame, cols[2], app);
+        }
+        (true, false) => {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(24), Constraint::Percentage(76)])
+                .split(root[1]);
+            draw_sidebar(frame, cols[0], app);
+            draw_center(frame, cols[1], app);
+        }
+        (false, true) => {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
+                .split(root[1]);
+            draw_center(frame, cols[0], app);
+            draw_aux(frame, cols[1], app);
+        }
+        (false, false) => {
+            draw_center(frame, root[1], app);
+        }
+    }
     draw_footer(frame, root[2], app);
 
     draw_modal(frame, app);
@@ -230,14 +254,22 @@ fn draw_center(frame: &mut Frame, area: Rect, app: &TuiApp) {
         );
     frame.render_widget(chat, chunks[0]);
 
-    let comp = Paragraph::new(app.composer.as_str())
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(pane_border(app.focus_pane == PaneFocus::Composer))
-                .title("Prompt (Enter to send | Tab switch pane)"),
-        );
+    let comp_text = if app.focus_pane == PaneFocus::Composer {
+        let byte_idx = app.composer_cursor_byte();
+        format!(
+            "{}▏{}",
+            &app.composer[..byte_idx],
+            &app.composer[byte_idx..]
+        )
+    } else {
+        app.composer.clone()
+    };
+    let comp = Paragraph::new(comp_text).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(pane_border(app.focus_pane == PaneFocus::Composer))
+            .title("Prompt (Enter send | Tab pane | Ctrl+B sessions | Ctrl+I inspector)"),
+    );
     frame.render_widget(comp, chunks[1]);
 }
 
@@ -248,19 +280,11 @@ fn draw_aux(frame: &mut Frame, area: Rect, app: &TuiApp) {
         .split(area);
 
     let tab_titles = [
-        AuxTab::Steps.label(),
-        AuxTab::Tasks.label(),
-        AuxTab::Subagents.label(),
-        AuxTab::Artifacts.label(),
-        AuxTab::Trace.label(),
+        AuxTab::Plan.label(),
+        AuxTab::Activity.label(),
+        AuxTab::Stats.label(),
     ];
-    let selected_idx = match app.aux_tab {
-        AuxTab::Steps => 0,
-        AuxTab::Tasks => 1,
-        AuxTab::Subagents => 2,
-        AuxTab::Artifacts => 3,
-        AuxTab::Trace => 4,
-    };
+    let selected_idx = app.aux_tab.index();
     let tabs = Tabs::new(tab_titles)
         .select(selected_idx)
         .highlight_style(
@@ -272,66 +296,52 @@ fn draw_aux(frame: &mut Frame, area: Rect, app: &TuiApp) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(pane_border(app.focus_pane == PaneFocus::Aux))
-                .title("Auxiliary (F2..F6)"),
+                .title("Inspector (Alt+1..3 / [ ])"),
         );
     frame.render_widget(tabs, chunks[0]);
 
     let mut content: Vec<Line> = Vec::new();
     match app.aux_tab {
-        AuxTab::Steps => {
+        AuxTab::Plan => {
+            content.push(Line::from(Span::styled(
+                "Steps",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
             if app.steps.is_empty() {
-                content.push(Line::from("No steps yet."));
+                content.push(Line::from("  No steps yet."));
             } else {
                 for (i, s) in app.steps.iter().enumerate() {
                     content.push(Line::from(format!(
-                        "[{}] {}. {}",
+                        "  [{}] {}. {}",
                         s.checkbox(),
                         i + 1,
                         s.title
                     )));
                 }
             }
-        }
-        AuxTab::Tasks => {
-            if app.tasks.is_empty() {
-                content.push(Line::from("No background tasks."));
+            content.push(Line::from(""));
+            content.push(Line::from(Span::styled(
+                "Artifacts",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            if app.artifacts.is_empty() {
+                content.push(Line::from("  No artifacts yet."));
             } else {
-                for (i, t) in app.tasks.iter().enumerate() {
-                    let mark = if i == app.selected_task_idx { ">" } else { " " };
+                for (i, a) in app.artifacts.iter().enumerate() {
+                    let mark = if i == app.selected_artifact_idx {
+                        ">"
+                    } else {
+                        " "
+                    };
                     content.push(Line::from(format!(
-                        "{} {} [{:?}] {}",
-                        mark, t.task_id, t.state, t.summary
+                        " {mark} {} ({})",
+                        a.name, a.metadata.summary
                     )));
                 }
-                content.push(Line::from(""));
-                content.push(Line::from("Press 'k' in Aux pane to kill selected task."));
-            }
-        }
-        AuxTab::Subagents => {
-            for s in &app.subagents {
-                content.push(Line::from(format!(
-                    "{} | {} ({}) [{:?}]",
-                    s.conversation_id, s.role, s.type_name, s.state
-                )));
-            }
-            for b in app.board.iter().rev().take(10).rev() {
-                content.push(Line::from(format!("[{}] {}", b.sender, b.text)));
-            }
-            if app.subagents.is_empty() && app.board.is_empty() {
-                content.push(Line::from("No subagents or /swarm messages."));
-            }
-        }
-        AuxTab::Artifacts => {
-            for (i, a) in app.artifacts.iter().enumerate() {
-                let mark = if i == app.selected_artifact_idx {
-                    ">"
-                } else {
-                    " "
-                };
-                content.push(Line::from(format!(
-                    "{} {} ({})",
-                    mark, a.name, a.metadata.summary
-                )));
             }
             if !app.artifact_preview.is_empty() {
                 content.push(Line::from("---"));
@@ -340,7 +350,45 @@ fn draw_aux(frame: &mut Frame, area: Rect, app: &TuiApp) {
                 }
             }
         }
-        AuxTab::Trace => {
+        AuxTab::Activity => {
+            content.push(Line::from(Span::styled(
+                "Tasks (k to kill)",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            if app.tasks.is_empty() {
+                content.push(Line::from("  No background tasks."));
+            } else {
+                for (i, t) in app.tasks.iter().enumerate() {
+                    let mark = if i == app.selected_task_idx { ">" } else { " " };
+                    content.push(Line::from(format!(
+                        " {mark} {} [{:?}] {}",
+                        t.task_id, t.state, t.summary
+                    )));
+                }
+            }
+            content.push(Line::from(""));
+            content.push(Line::from(Span::styled(
+                "Subagents & Swarm",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for s in &app.subagents {
+                content.push(Line::from(format!(
+                    "  {} | {} ({}) [{:?}]",
+                    s.conversation_id, s.role, s.type_name, s.state
+                )));
+            }
+            for b in app.board.iter().rev().take(10).rev() {
+                content.push(Line::from(format!("  [{}] {}", b.sender, b.text)));
+            }
+            if app.subagents.is_empty() && app.board.is_empty() {
+                content.push(Line::from("  No subagents or /swarm messages."));
+            }
+        }
+        AuxTab::Stats => {
             content.push(Line::from(format!("Turns           : {}", app.stats.turns)));
             content.push(Line::from(format!(
                 "Phase Switches  : {}",
@@ -385,7 +433,7 @@ fn draw_aux(frame: &mut Frame, area: Rect, app: &TuiApp) {
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &TuiApp) {
     let text = format!(
-        "F1:Help | Tab:Pane | F2-F6:Aux Tabs | Ctrl+N:New | Ctrl+T:Thinking | Ctrl+E:Effort | Ctrl+P:Mode | Ctrl+Q:Quit | Pending:{}",
+        "Ctrl+H:Help | Tab:Pane | Ctrl+B:Sessions | Ctrl+I:Inspector | Alt+1..3:Tab | Ctrl+N:New | Ctrl+T:Think | Ctrl+E:Effort | Ctrl+Q:Quit | Pending:{}",
         app.pending_interactions.len()
     );
     let p = Paragraph::new(text).style(Style::default().fg(Color::DarkGray));
@@ -396,19 +444,19 @@ fn draw_modal(frame: &mut Frame, app: &TuiApp) {
     match &app.active_modal {
         ActiveModal::None => {}
         ActiveModal::Help => {
-            let area = centered_rect(65, 55, frame.area());
+            let area = centered_rect(65, 58, frame.area());
             frame.render_widget(Clear, area);
             let text = "Keybindings:\n\
-                        Tab        : Cycle focus (Composer -> Sidebar -> Chat -> Aux)\n\
-                        F2..F6     : Switch Aux tab (Steps, Tasks, Subagents, Artifacts, Trace)\n\
-                        Ctrl+N     : Start a fresh session\n\
-                        Ctrl+T     : Toggle <think> reasoning display\n\
-                        Ctrl+E     : Cycle thinking effort\n\
-                        Ctrl+P     : Cycle permission mode\n\
-                        PgUp/PgDn  : Scroll chat\n\
-                        /research [--review-plan] <question>   Research the web (/stop to cancel)\n\
-                        /compact   : Compact active session context (optional focus or --fast)\n\
-                        Ctrl+Q/C   : Quit\n\n\
+                        Tab          : Cycle focus across visible panes\n\
+                        Ctrl+B / I   : Toggle Sessions sidebar / Inspector pane\n\
+                        Alt+1..3     : Switch Inspector tab (Plan, Activity, Stats)\n\
+                        [ / ]        : Cycle Inspector tab (outside Prompt)\n\
+                        Ctrl+N       : Start a fresh session\n\
+                        Ctrl+T       : Toggle <think> reasoning display\n\
+                        Ctrl+E / P   : Cycle thinking effort / permission mode\n\
+                        PgUp/PgDn    : Scroll chat (or mouse wheel)\n\
+                        /new /status /mode /thinking /compact /research /stop\n\
+                        Ctrl+H / ?   : Help  |  Ctrl+Q/C : Quit\n\n\
                         Press Esc or Enter to close.";
             let p = Paragraph::new(text)
                 .block(Block::default().borders(Borders::ALL).title("Help"))

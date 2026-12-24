@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand};
 use dubu_kimchi_core::bench::{BenchSuite, run_benchmark_suite};
 use dubu_kimchi_core::config::{Config, EndpointSpec, PermissionMode, ThinkingEffort};
 use dubu_kimchi_core::llm::client::LlmClient;
@@ -33,30 +33,82 @@ use crate::render::{OutputFormat, spawn_ui_renderer};
     about = "Pure-Rust Antigravity-class local-LLM coding agent harness"
 )]
 struct Cli {
-    #[arg(long, global = true)]
+    /// Path to dubu-kimchi.toml configuration file
+    #[arg(short = 'c', long, global = true)]
     config: Option<PathBuf>,
 
-    #[arg(long, global = true)]
+    /// Workspace directory (defaults to current directory)
+    #[arg(short = 'w', long, global = true)]
     workdir: Option<PathBuf>,
+
+    /// Repeatable config override (`key=value`, e.g. `planner.model=qwen3-0.6b`)
+    #[arg(short = 's', long = "set", global = true, action = ArgAction::Append, value_name = "KEY=VALUE")]
+    sets: Vec<String>,
+
+    /// Permission mode override: safe, workspace, or headless
+    #[arg(long, global = true)]
+    mode: Option<String>,
+
+    /// Emit machine-readable JSON output where supported
+    #[arg(long, global = true, default_value_t = false)]
+    json: bool,
+
+    /// Remote Web UI daemon URL to attach the TUI to (default mode only)
+    #[arg(long)]
+    remote: Option<String>,
+
+    /// Access token for `--remote` (or DUBU_KIMCHI_WEB_TOKEN)
+    #[arg(long)]
+    token: Option<String>,
+
+    /// Launch interactive line-based streaming REPL instead of the full-screen TUI
+    #[arg(long, default_value_t = false, conflicts_with = "remote")]
+    plain: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
-enum Commands {
-    /// Launch full 3-pane Antigravity-style TUI (default when no subcommand is provided)
-    Tui {
-        #[arg(long)]
-        remote: Option<String>,
-        #[arg(long)]
-        token: Option<String>,
-        #[arg(long)]
-        mode: Option<String>,
+enum SessionsAction {
+    /// List persisted sessions in the active workspace
+    List,
+    /// Resume a persisted session by ID
+    Resume {
+        session_id: String,
+        #[arg(default_value = "Continue from the saved session state.")]
+        prompt: String,
     },
-    /// Start the remote Web UI & API server (alias: serve)
-    #[command(visible_alias = "serve")]
-    Web {
+    /// Inspect a session's JSONL audit trace
+    Trace {
+        target: String,
+        #[arg(long, default_value_t = 30)]
+        tail: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Execute a single autonomous task
+    Run {
+        prompt: String,
+        #[arg(long)]
+        plan_only: bool,
+        #[arg(long)]
+        exec: bool,
+        #[arg(long)]
+        thinking: Option<String>,
+        #[arg(long = "image")]
+        images: Vec<PathBuf>,
+    },
+    /// Research a question using the configured SearXNG instance
+    Research {
+        question: String,
+        #[arg(long)]
+        review_plan: bool,
+    },
+    /// Start the remote Web UI and API server
+    Serve {
         #[arg(long, default_value = "127.0.0.1:7842")]
         bind: String,
         #[arg(long)]
@@ -66,79 +118,29 @@ enum Commands {
         #[arg(long)]
         open: bool,
     },
-    /// Launch interactive line-based streaming REPL
-    Repl {
-        #[arg(long)]
-        mode: Option<String>,
-    },
-    /// Research a question using the configured SearXNG instance
-    Research {
-        question: String,
-        #[arg(long)]
-        review_plan: bool,
-        #[arg(long, value_enum, default_value = "text")]
-        format: CliFormat,
-    },
-    /// Execute a single autonomous task
-    Run {
-        prompt: String,
-        #[arg(long, value_enum, default_value = "text")]
-        format: CliFormat,
-        #[arg(long)]
-        plan_only: bool,
-        #[arg(long)]
-        exec: bool,
-        #[arg(long)]
-        thinking: Option<String>,
-        #[arg(long)]
-        mode: Option<String>,
-        #[arg(long = "image")]
-        images: Vec<PathBuf>,
-    },
-    /// List persisted sessions in the active workspace
+    /// List, resume, or inspect persisted sessions (default: list)
     Sessions {
-        #[arg(long, value_enum, default_value = "text")]
-        format: CliFormat,
+        #[command(subcommand)]
+        action: Option<SessionsAction>,
     },
-    /// Resume a persisted session by ID
-    Resume {
-        session_id: String,
-        #[arg(default_value = "Continue from the saved session state.")]
-        prompt: String,
-        #[arg(long, value_enum, default_value = "text")]
-        format: CliFormat,
-        #[arg(long)]
-        mode: Option<String>,
-    },
-    /// Preflight-verify planner, executor, swarm, and vision endpoints
-    Preflight {
-        #[arg(long, value_enum, default_value = "text")]
-        format: CliFormat,
-    },
-    /// Show configured API/model limits and current rolling usage ledger
-    Limits {
-        #[arg(long, value_enum, default_value = "text")]
-        format: CliFormat,
+    /// Verify endpoints (preflight) and inspect API/model limits and rolling usage
+    Doctor {
+        #[arg(long, default_value_t = false, conflicts_with = "limits_only")]
+        preflight_only: bool,
+        #[arg(long, default_value_t = false, conflicts_with = "preflight_only")]
+        limits_only: bool,
     },
     /// Run parallel subtasks in isolated git worktrees from a TOML spec
     Swarm {
-        #[arg(long)]
+        /// Path to swarm TOML specification
         spec: PathBuf,
-        #[arg(long, value_enum, default_value = "text")]
-        format: CliFormat,
     },
-    /// Run a Stage 6 controlled benchmark suite alternating profiles
+    /// Run a controlled benchmark suite alternating profiles
     Bench {
-        #[arg(long)]
+        /// Path to benchmark suite TOML specification
         suite: PathBuf,
-        #[arg(long)]
+        #[arg(short = 'o', long)]
         out: Option<PathBuf>,
-    },
-    /// Inspect a session's JSONL audit trace
-    Trace {
-        target: String,
-        #[arg(long, default_value_t = 30)]
-        tail: usize,
     },
 }
 
@@ -192,53 +194,39 @@ pub(crate) fn parse_compact_command(input: &str) -> Option<(Option<String>, bool
     Some(((!note.is_empty()).then_some(note), deterministic))
 }
 
-fn apply_mode(config: &mut Config, mode: Option<&str>) {
-    if let Some(m) = mode.and_then(PermissionMode::parse) {
-        config.permission_mode = m;
-    }
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum CliFormat {
-    Text,
-    Json,
-}
-
-impl From<CliFormat> for OutputFormat {
-    fn from(value: CliFormat) -> Self {
-        match value {
-            CliFormat::Text => Self::Text,
-            CliFormat::Json => Self::Json,
-        }
+fn output_format(as_json: bool) -> OutputFormat {
+    if as_json {
+        OutputFormat::Json
+    } else {
+        OutputFormat::Text
     }
 }
 
 fn print_saved_research(
     id: &str,
     state: &dubu_kimchi_core::research::ResearchState,
-    format: CliFormat,
+    as_json: bool,
 ) {
-    match format {
-        CliFormat::Json => println!(
+    if as_json {
+        println!(
             "{}",
             serde_json::json!({"kind":"research","session_id":id,"data":state})
-        ),
-        CliFormat::Text => {
-            println!(
-                "[{}] {} ({} pages)",
-                state.status,
-                state.activity,
-                state.sources.len()
-            );
-            if let Some(report) = &state.report {
-                println!("{report}");
-            } else {
-                for query in &state.plan {
-                    println!("- {query}");
-                }
-                for source in &state.sources {
-                    println!("[{}] {}", source.id, source.url);
-                }
+        );
+    } else {
+        println!(
+            "[{}] {} ({} pages)",
+            state.status,
+            state.activity,
+            state.sources.len()
+        );
+        if let Some(report) = &state.report {
+            println!("{report}");
+        } else {
+            for query in &state.plan {
+                println!("- {query}");
+            }
+            for source in &state.sources {
+                println!("[{}] {}", source.id, source.url);
             }
         }
     }
@@ -249,7 +237,7 @@ async fn run_research(
     workdir: &Path,
     question: &str,
     review: bool,
-    format: CliFormat,
+    as_json: bool,
 ) -> Result<()> {
     use std::io::IsTerminal;
     anyhow::ensure!(
@@ -270,12 +258,13 @@ async fn run_research(
             review,
             Arc::new(InteractiveCliInteraction),
             rx,
-            |state| match format {
-                CliFormat::Json => println!(
-                    "{}",
-                    serde_json::json!({"kind":"research","session_id":id,"data":state})
-                ),
-                CliFormat::Text => {
+            |state| {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"kind":"research","session_id":id,"data":state})
+                    );
+                } else {
                     eprintln!(
                         "[{}] {} ({} pages)",
                         state.status,
@@ -291,7 +280,7 @@ async fn run_research(
         .await;
     signal.abort();
     let report = result?;
-    if matches!(format, CliFormat::Text) {
+    if !as_json {
         println!("{report}");
         eprintln!("Saved session {id}");
     }
@@ -321,21 +310,28 @@ async fn main() -> Result<()> {
             .then_some(default_cfg_path.as_path())
     });
     let mut config = Config::load(cfg_path)?;
+    for expr in &cli.sets {
+        config.apply_set(expr)?;
+    }
+    if let Some(m) = cli.mode.as_deref() {
+        let mode = PermissionMode::parse(m)
+            .with_context(|| format!("invalid --mode '{m}' (expected safe|workspace|headless)"))?;
+        config.permission_mode = mode;
+    }
 
+    let as_json = cli.json;
     match cli.command {
         None => {
-            tui::runner::run_tui(config, workdir, None, None).await?;
+            if cli.plain {
+                repl::run_repl(config, workdir).await?;
+            } else {
+                let resolved_tok = cli
+                    .token
+                    .or_else(|| std::env::var("DUBU_KIMCHI_WEB_TOKEN").ok());
+                tui::runner::run_tui(config, workdir, cli.remote, resolved_tok).await?;
+            }
         }
-        Some(Commands::Tui {
-            remote,
-            token,
-            mode,
-        }) => {
-            apply_mode(&mut config, mode.as_deref());
-            let resolved_tok = token.or_else(|| std::env::var("DUBU_KIMCHI_WEB_TOKEN").ok());
-            tui::runner::run_tui(config, workdir, remote, resolved_tok).await?;
-        }
-        Some(Commands::Web {
+        Some(Commands::Serve {
             bind,
             token,
             no_auth,
@@ -364,37 +360,29 @@ async fn main() -> Result<()> {
             println!("Dubu Kimchi Web UI listening on {display_url}");
             if let Some(ref tok) = auth_token {
                 println!("Access token : {tok}");
-                println!("Remote TUI   : dubu-kimchi tui --remote {display_url} --token {tok}");
+                println!("Remote TUI   : dubu-kimchi --remote {display_url} --token {tok}");
             } else {
                 println!("Auth disabled (--no-auth)");
-                println!("Remote TUI   : dubu-kimchi tui --remote {display_url}");
+                println!("Remote TUI   : dubu-kimchi --remote {display_url}");
             }
             if open {
                 open_browser(&display_url);
             }
             serve(state, &bind).await?;
         }
-        Some(Commands::Repl { mode }) => {
-            apply_mode(&mut config, mode.as_deref());
-            repl::run_repl(config, workdir).await?;
-        }
         Some(Commands::Research {
             question,
             review_plan,
-            format,
         }) => {
-            run_research(&config, &workdir, &question, review_plan, format).await?;
+            run_research(&config, &workdir, &question, review_plan, as_json).await?;
         }
         Some(Commands::Run {
             prompt,
-            format,
             plan_only,
             exec,
             thinking,
-            mode,
             images,
         }) => {
-            apply_mode(&mut config, mode.as_deref());
             let thinking_override = thinking.as_deref().and_then(ThinkingEffort::parse);
             let mut loaded_images = Vec::with_capacity(images.len());
             for path in &images {
@@ -406,7 +394,7 @@ async fn main() -> Result<()> {
                     false,
                 )?);
             }
-            let out_fmt: OutputFormat = format.into();
+            let out_fmt = output_format(as_json);
             let (approver, interaction, tx, ui_handle) =
                 setup_cli_turn_ui(config.permission_mode, out_fmt);
 
@@ -440,147 +428,134 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Some(Commands::Sessions { format }) => {
-            let sessions = list_sessions(&workdir)?;
-            match format {
-                CliFormat::Json => println!("{}", serde_json::to_string_pretty(&sessions)?),
-                CliFormat::Text => {
-                    if sessions.is_empty() {
-                        println!("No saved sessions under {}", workdir.display());
-                    } else {
-                        for s in sessions {
-                            println!(
-                                "{} [{}] steps={}/{} focus={} goal={}",
-                                s.session_id,
-                                s.phase.as_str(),
-                                s.steps_done,
-                                s.steps_total,
-                                s.focus.as_deref().unwrap_or("-"),
-                                s.goal
-                            );
+        Some(Commands::Sessions { action }) => match action.unwrap_or(SessionsAction::List) {
+            SessionsAction::List => {
+                let sessions = list_sessions(&workdir)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&sessions)?);
+                } else if sessions.is_empty() {
+                    println!("No saved sessions under {}", workdir.display());
+                } else {
+                    for s in sessions {
+                        println!(
+                            "{} [{}] steps={}/{} focus={} goal={}",
+                            s.session_id,
+                            s.phase.as_str(),
+                            s.steps_done,
+                            s.steps_total,
+                            s.focus.as_deref().unwrap_or("-"),
+                            s.goal
+                        );
+                    }
+                }
+            }
+            SessionsAction::Resume { session_id, prompt } => {
+                let snapshot = dubu_kimchi_core::runtime::artifacts::SessionSnapshot::load(
+                    &workdir,
+                    &session_id,
+                )?;
+                if let Some(state) = snapshot.research {
+                    print_saved_research(&session_id, &state, as_json);
+                    return Ok(());
+                }
+                let out_fmt = output_format(as_json);
+                let (approver, interaction, tx, ui_handle) =
+                    setup_cli_turn_ui(config.permission_mode, out_fmt);
+
+                let mut orch = Orchestrator::resume(
+                    config,
+                    &workdir,
+                    &session_id,
+                    approver,
+                    interaction,
+                    OrchestratorOptions {
+                        stream: out_fmt == OutputFormat::Text,
+                        ..OrchestratorOptions::default()
+                    },
+                )
+                .await?;
+                let outcome = orch.run_task(&prompt, Some(tx)).await?;
+                let _ = ui_handle.await;
+
+                if outcome.final_phase == dubu_kimchi_core::types::Phase::Failed {
+                    std::process::exit(1);
+                }
+            }
+            SessionsAction::Trace { target, tail } => {
+                let path = resolve_trace_path(&workdir, &target);
+                repl::print_trace_tail(&path, tail);
+            }
+        },
+        Some(Commands::Doctor {
+            preflight_only,
+            limits_only,
+        }) => {
+            let run_preflight = !limits_only;
+            let run_limits = !preflight_only;
+            let client = LlmClient::new();
+
+            let preflight_json = if run_preflight {
+                let p_rep = client
+                    .preflight(&config.planner, &config.context_budget)
+                    .await?;
+                let e_rep = client
+                    .preflight(&config.executor, &config.context_budget)
+                    .await?;
+                let s_rep = if let Some(ref sep) = config.swarm.endpoint {
+                    Some(client.preflight(sep, &config.context_budget).await?)
+                } else {
+                    None
+                };
+                let v_rep = if let Some(ref vep) = config.vision.endpoint {
+                    Some(client.preflight(vep, &config.context_budget).await?)
+                } else {
+                    None
+                };
+                if !as_json {
+                    println!("Preflight");
+                    print_preflight_line("  planner ", &config.planner, &p_rep);
+                    print_preflight_line("  executor", &config.executor, &e_rep);
+                    if let (Some(sep), Some(rep)) = (&config.swarm.endpoint, &s_rep) {
+                        print_preflight_line("  swarm   ", sep, rep);
+                    }
+                    if let (Some(vep), Some(rep)) = (&config.vision.endpoint, &v_rep) {
+                        print_preflight_line("  vision  ", vep, rep);
+                    }
+                }
+                Some(serde_json::json!({
+                    "planner": p_rep,
+                    "executor": e_rep,
+                    "swarm": s_rep,
+                    "vision": v_rep,
+                }))
+            } else {
+                None
+            };
+
+            let limits_json = if run_limits {
+                let tracker = ApiLimitTracker::new(config.api_limits.clone(), &workdir);
+                let snap = tracker.snapshot();
+                let mut remote_usage: Option<serde_json::Value> = None;
+                let mut remote_usage_error: Option<String> = None;
+                if let Some(ref usage_url) = config.api_limits.usage_url {
+                    let api_key = config
+                        .planner
+                        .resolved_api_key()
+                        .or_else(|| config.executor.resolved_api_key());
+                    if let Some(ref key) = api_key {
+                        match client
+                            .fetch_remote_usage(usage_url, Some(key), &config.planner.extra_headers)
+                            .await
+                        {
+                            Ok(val) => remote_usage = Some(val),
+                            Err(err) => remote_usage_error = Some(err.to_string()),
                         }
                     }
                 }
-            }
-        }
-        Some(Commands::Resume {
-            session_id,
-            prompt,
-            format,
-            mode,
-        }) => {
-            let snapshot =
-                dubu_kimchi_core::runtime::artifacts::SessionSnapshot::load(&workdir, &session_id)?;
-            if let Some(state) = snapshot.research {
-                print_saved_research(&session_id, &state, format);
-                return Ok(());
-            }
-            apply_mode(&mut config, mode.as_deref());
-            let out_fmt: OutputFormat = format.into();
-            let (approver, interaction, tx, ui_handle) =
-                setup_cli_turn_ui(config.permission_mode, out_fmt);
-
-            let mut orch = Orchestrator::resume(
-                config,
-                &workdir,
-                &session_id,
-                approver,
-                interaction,
-                OrchestratorOptions {
-                    stream: out_fmt == OutputFormat::Text,
-                    ..OrchestratorOptions::default()
-                },
-            )
-            .await?;
-            let outcome = orch.run_task(&prompt, Some(tx)).await?;
-            let _ = ui_handle.await;
-
-            if outcome.final_phase == dubu_kimchi_core::types::Phase::Failed {
-                std::process::exit(1);
-            }
-        }
-        Some(Commands::Preflight { format }) => {
-            let client = LlmClient::new();
-            let p_rep = client
-                .preflight(&config.planner, &config.context_budget)
-                .await?;
-            let e_rep = client
-                .preflight(&config.executor, &config.context_budget)
-                .await?;
-            let s_rep = if let Some(ref sep) = config.swarm.endpoint {
-                Some(client.preflight(sep, &config.context_budget).await?)
-            } else {
-                None
-            };
-            let v_rep = if let Some(ref vep) = config.vision.endpoint {
-                Some(client.preflight(vep, &config.context_budget).await?)
-            } else {
-                None
-            };
-            match format {
-                CliFormat::Json => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "planner": p_rep,
-                            "executor": e_rep,
-                            "swarm": s_rep,
-                            "vision": v_rep,
-                        }))?
-                    );
-                }
-                CliFormat::Text => {
-                    print_preflight_line("planner ", &config.planner, &p_rep);
-                    print_preflight_line("executor", &config.executor, &e_rep);
-                    if let (Some(sep), Some(rep)) = (&config.swarm.endpoint, &s_rep) {
-                        print_preflight_line("swarm   ", sep, rep);
+                if !as_json {
+                    if run_preflight {
+                        println!();
                     }
-                    if let (Some(vep), Some(rep)) = (&config.vision.endpoint, &v_rep) {
-                        print_preflight_line("vision  ", vep, rep);
-                    }
-                }
-            }
-        }
-        Some(Commands::Limits { format }) => {
-            let tracker = ApiLimitTracker::new(config.api_limits.clone(), &workdir);
-            let snap = tracker.snapshot();
-            let mut remote_usage: Option<serde_json::Value> = None;
-            let mut remote_usage_error: Option<String> = None;
-            if let Some(ref usage_url) = config.api_limits.usage_url {
-                let api_key = config
-                    .planner
-                    .resolved_api_key()
-                    .or_else(|| config.executor.resolved_api_key());
-                if let Some(ref key) = api_key {
-                    match LlmClient::new()
-                        .fetch_remote_usage(usage_url, Some(key), &config.planner.extra_headers)
-                        .await
-                    {
-                        Ok(val) => remote_usage = Some(val),
-                        Err(err) => remote_usage_error = Some(err.to_string()),
-                    }
-                }
-            }
-            match format {
-                CliFormat::Json => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "api_limits": config.api_limits,
-                            "vision_policy": config.vision,
-                            "roles": {
-                                "planner": endpoint_limit_summary(&config.planner, &config.context_budget),
-                                "executor": endpoint_limit_summary(&config.executor, &config.context_budget),
-                                "swarm": config.swarm.endpoint.as_ref().map(|e| endpoint_limit_summary(e, &config.context_budget)),
-                                "vision": config.vision.endpoint.as_ref().map(|e| endpoint_limit_summary(e, &config.context_budget)),
-                            },
-                            "usage_snapshot": snap,
-                            "remote_usage": remote_usage,
-                            "remote_usage_error": remote_usage_error,
-                        }))?
-                    );
-                }
-                CliFormat::Text => {
                     println!(
                         "API Pool: {} (action={:?}, warn_at={:.0}%)",
                         if config.api_limits.pool_name.is_empty() {
@@ -645,9 +620,34 @@ async fn main() -> Result<()> {
                         print_role_limits("vision  ", vep, &config.context_budget);
                     }
                 }
+                Some(serde_json::json!({
+                    "api_limits": config.api_limits,
+                    "vision_policy": config.vision,
+                    "roles": {
+                        "planner": endpoint_limit_summary(&config.planner, &config.context_budget),
+                        "executor": endpoint_limit_summary(&config.executor, &config.context_budget),
+                        "swarm": config.swarm.endpoint.as_ref().map(|e| endpoint_limit_summary(e, &config.context_budget)),
+                        "vision": config.vision.endpoint.as_ref().map(|e| endpoint_limit_summary(e, &config.context_budget)),
+                    },
+                    "usage_snapshot": snap,
+                    "remote_usage": remote_usage,
+                    "remote_usage_error": remote_usage_error,
+                }))
+            } else {
+                None
+            };
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "preflight": preflight_json,
+                        "limits": limits_json,
+                    }))?
+                );
             }
         }
-        Some(Commands::Swarm { spec, format }) => {
+        Some(Commands::Swarm { spec }) => {
             let raw = std::fs::read_to_string(&spec)
                 .with_context(|| format!("failed to read swarm spec {}", spec.display()))?;
             let parsed: SwarmSpec = toml::from_str(&raw)
@@ -657,24 +657,23 @@ async fn main() -> Result<()> {
             let coord = SwarmCoordinator::new(config, repo_root, approver);
             let report = coord.run_spec(parsed, None).await?;
             let failed = report.has_failures();
-            match format {
-                CliFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-                CliFormat::Text => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Swarm {} complete (prefix_sha={})",
+                    report.swarm_id, report.prefix_sha256
+                );
+                for w in report.workers {
                     println!(
-                        "Swarm {} complete (prefix_sha={})",
-                        report.swarm_id, report.prefix_sha256
+                        "  - {} [{}] branch={} summary={}",
+                        w.task_id,
+                        w.final_phase.as_str(),
+                        w.branch,
+                        w.summary
                     );
-                    for w in report.workers {
-                        println!(
-                            "  - {} [{}] branch={} summary={}",
-                            w.task_id,
-                            w.final_phase.as_str(),
-                            w.branch,
-                            w.summary
-                        );
-                        if w.worktree_path.is_dir() {
-                            println!("    worktree={}", w.worktree_path.display());
-                        }
+                    if w.worktree_path.is_dir() {
+                        println!("    worktree={}", w.worktree_path.display());
                     }
                 }
             }
@@ -693,10 +692,6 @@ async fn main() -> Result<()> {
                 std::fs::write(&out_path, serde_json::to_string_pretty(&report)?)?;
             }
             println!("{}", report.to_markdown());
-        }
-        Some(Commands::Trace { target, tail }) => {
-            let path = resolve_trace_path(&workdir, &target);
-            repl::print_trace_tail(&path, tail);
         }
     }
 
@@ -822,8 +817,38 @@ fn open_browser(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::Cli;
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
     use std::path::Path;
+
+    #[test]
+    fn simplified_cli_surface_and_retired_commands() {
+        assert!(Cli::try_parse_from(["dubu-kimchi"]).is_ok());
+        assert!(Cli::try_parse_from(["dubu-kimchi", "--plain"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["dubu-kimchi", "-s", "planner.model=qwen3-0.6b", "doctor"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["dubu-kimchi", "sessions", "resume", "s1"]).is_ok());
+        assert!(Cli::try_parse_from(["dubu-kimchi", "sessions", "trace", "s1"]).is_ok());
+        assert!(Cli::try_parse_from(["dubu-kimchi", "swarm", "swarm.toml"]).is_ok());
+        assert!(Cli::try_parse_from(["dubu-kimchi", "bench", "suite.toml"]).is_ok());
+
+        for retired in [
+            "tui",
+            "web",
+            "repl",
+            "resume",
+            "preflight",
+            "limits",
+            "trace",
+        ] {
+            assert!(
+                Cli::try_parse_from(["dubu-kimchi", retired]).is_err(),
+                "retired command `{retired}` should not parse"
+            );
+        }
+        assert_eq!(Cli::command().get_subcommands().count(), 7);
+    }
 
     #[test]
     fn llms_txt_links_and_cli_subcommands_stay_in_sync() {

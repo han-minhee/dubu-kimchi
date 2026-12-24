@@ -175,9 +175,9 @@ pub struct EndpointSpec {
 impl Default for EndpointSpec {
     fn default() -> Self {
         Self {
-            backend: BackendKind::Vllm,
-            base_url: "http://127.0.0.1:8000".to_owned(),
-            model: "Qwen/Qwen3.5-35B-A3B".to_owned(),
+            backend: BackendKind::Dubu,
+            base_url: "http://127.0.0.1:13828".to_owned(),
+            model: "default".to_owned(),
             api_key: None,
             api_key_env: None,
             extra_headers: BTreeMap::new(),
@@ -683,6 +683,74 @@ impl Config {
         };
         cfg.apply_env_overrides();
         Ok(cfg)
+    }
+
+    /// Apply a dotted `key=value` CLI override (e.g. `-s planner.model=qwen3-0.6b`).
+    pub fn apply_set(&mut self, expr: &str) -> Result<()> {
+        let (raw_key, raw_val) = expr
+            .split_once('=')
+            .with_context(|| format!("invalid --set expression '{expr}' (expected key=value)"))?;
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        match key {
+            "topology" => match val.to_ascii_lowercase().as_str() {
+                "single_model_adaptive" | "single" => {
+                    self.topology = ServingTopology::SingleModelAdaptive;
+                }
+                "sleep_swapped_dual" | "dual" => {
+                    self.topology = ServingTopology::SleepSwappedDual;
+                }
+                other => anyhow::bail!("invalid topology '{other}'"),
+            },
+            "permission_mode" | "mode" => {
+                self.permission_mode = PermissionMode::parse(val)
+                    .with_context(|| format!("invalid permission_mode '{val}'"))?;
+            }
+            "planner.backend" => {
+                self.planner.backend = BackendKind::from_env_str(val)
+                    .with_context(|| format!("invalid backend '{val}'"))?;
+            }
+            "planner.base_url" | "planner.url" => self.planner.base_url = val.to_owned(),
+            "planner.model" => self.planner.model = val.to_owned(),
+            "planner.thinking_effort" | "planner.thinking" => {
+                self.planner.thinking_effort = ThinkingEffort::parse(val)
+                    .with_context(|| format!("invalid thinking effort '{val}'"))?;
+            }
+            "planner.api_key" => {
+                self.planner.api_key = (!val.is_empty()).then(|| val.to_owned());
+            }
+            "executor.backend" => {
+                self.executor.backend = BackendKind::from_env_str(val)
+                    .with_context(|| format!("invalid backend '{val}'"))?;
+            }
+            "executor.base_url" | "executor.url" => self.executor.base_url = val.to_owned(),
+            "executor.model" => self.executor.model = val.to_owned(),
+            "executor.thinking_effort" | "executor.thinking" => {
+                self.executor.thinking_effort = ThinkingEffort::parse(val)
+                    .with_context(|| format!("invalid thinking effort '{val}'"))?;
+            }
+            "executor.api_key" => {
+                self.executor.api_key = (!val.is_empty()).then(|| val.to_owned());
+            }
+            "context_budget.target_context_tokens" | "context_tokens" => {
+                self.context_budget.target_context_tokens = val
+                    .parse::<usize>()
+                    .with_context(|| format!("invalid integer '{val}' for {key}"))?;
+            }
+            "orchestrator.skip_initial_plan" => {
+                self.orchestrator.skip_initial_plan = val
+                    .parse::<bool>()
+                    .with_context(|| format!("invalid bool '{val}' for {key}"))?;
+            }
+            "research.searxng_url" => self.research.searxng_url = val.to_owned(),
+            "skip_preflight" => {
+                self.skip_preflight = val
+                    .parse::<bool>()
+                    .with_context(|| format!("invalid bool '{val}' for {key}"))?;
+            }
+            other => anyhow::bail!("unknown config key '{other}'"),
+        }
+        Ok(())
     }
 
     pub fn apply_env_overrides(&mut self) {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::{Event, EventStream};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -69,7 +69,7 @@ struct TerminalGuard;
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
     }
 }
 
@@ -133,7 +133,7 @@ pub async fn run_tui(
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let _guard = TerminalGuard;
 
     let backend = CrosstermBackend::new(stdout);
@@ -142,6 +142,9 @@ pub async fn run_tui(
     let mut tick = tokio::time::interval(Duration::from_millis(250));
 
     loop {
+        if let Ok(size) = terminal.size() {
+            app.last_width = size.width;
+        }
         terminal.draw(|f| draw(f, &app))?;
 
         tokio::select! {
@@ -160,8 +163,15 @@ pub async fn run_tui(
                 }
             }
             maybe_key = events.next() => {
-                let Some(Ok(Event::Key(key))) = maybe_key else { continue };
-                if let Some(action) = app.handle_key(key) {
+                let action = match maybe_key {
+                    Some(Ok(Event::Key(key))) => app.handle_key(key),
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        app.handle_mouse(mouse);
+                        None
+                    }
+                    _ => continue,
+                };
+                if let Some(action) = action {
                     match action {
                         TuiAction::Quit => break,
                         TuiAction::NewSession => {}
@@ -260,6 +270,31 @@ pub async fn run_tui(
                             let req = SettingsReq {
                                 thinking_effort: None,
                                 permission_mode: Some(next.to_owned()),
+                            };
+                            match &driver {
+                                BackendDriver::Local(d) => { let _ = d.update_settings(req); }
+                                BackendDriver::Remote(c) => { let _ = c.update_settings(&req).await; }
+                            }
+                        }
+                        TuiAction::SetThinking(eff) => {
+                            let req = SettingsReq {
+                                thinking_effort: Some(eff.as_str().to_owned()),
+                                permission_mode: None,
+                            };
+                            match &driver {
+                                BackendDriver::Local(d) => { let _ = d.update_settings(req); }
+                                BackendDriver::Remote(c) => { let _ = c.update_settings(&req).await; }
+                            }
+                        }
+                        TuiAction::SetPermissionMode(mode) => {
+                            let mode_s = match mode {
+                                PermissionMode::Safe => "safe",
+                                PermissionMode::Workspace => "workspace",
+                                PermissionMode::HeadlessDenyTier3 => "headless_deny_tier3",
+                            };
+                            let req = SettingsReq {
+                                thinking_effort: None,
+                                permission_mode: Some(mode_s.to_owned()),
                             };
                             match &driver {
                                 BackendDriver::Local(d) => { let _ = d.update_settings(req); }

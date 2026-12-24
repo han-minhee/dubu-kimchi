@@ -22,35 +22,60 @@ pub enum PaneFocus {
 
 impl PaneFocus {
     #[must_use]
-    pub fn next(self) -> Self {
-        match self {
-            Self::Composer => Self::Sidebar,
-            Self::Sidebar => Self::Chat,
-            Self::Chat => Self::Aux,
-            Self::Aux => Self::Composer,
+    pub fn next_visible(self, show_sidebar: bool, show_aux: bool) -> Self {
+        let mut order = Vec::with_capacity(4);
+        order.push(Self::Composer);
+        if show_sidebar {
+            order.push(Self::Sidebar);
+        }
+        order.push(Self::Chat);
+        if show_aux {
+            order.push(Self::Aux);
+        }
+        if let Some(pos) = order.iter().position(|&p| p == self) {
+            order[(pos + 1) % order.len()]
+        } else {
+            Self::Composer
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuxTab {
-    Steps,
-    Tasks,
-    Subagents,
-    Artifacts,
-    Trace,
+    Plan,
+    Activity,
+    Stats,
 }
 
 impl AuxTab {
+    pub const ALL: [Self; 3] = [Self::Plan, Self::Activity, Self::Stats];
+
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Steps => "1:Steps",
-            Self::Tasks => "2:Tasks",
-            Self::Subagents => "3:Subagents",
-            Self::Artifacts => "4:Artifacts",
-            Self::Trace => "5:Trace",
+            Self::Plan => "1:Plan",
+            Self::Activity => "2:Activity",
+            Self::Stats => "3:Stats",
         }
+    }
+
+    #[must_use]
+    pub fn index(self) -> usize {
+        match self {
+            Self::Plan => 0,
+            Self::Activity => 1,
+            Self::Stats => 2,
+        }
+    }
+
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    #[must_use]
+    pub fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 }
 
@@ -115,10 +140,18 @@ pub enum TuiAction {
     },
     CycleThinking,
     CyclePermissionMode,
+    SetThinking(ThinkingEffort),
+    SetPermissionMode(PermissionMode),
     LoadArtifact {
         session_id: String,
         name: String,
     },
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
 }
 
 pub struct TuiApp {
@@ -126,6 +159,9 @@ pub struct TuiApp {
     pub connected: bool,
     pub focus_pane: PaneFocus,
     pub aux_tab: AuxTab,
+    pub show_sidebar: Option<bool>,
+    pub show_aux: Option<bool>,
+    pub last_width: u16,
     pub show_thinking: bool,
     pub plan_only: bool,
     pub status: Option<ServerStatus>,
@@ -141,6 +177,7 @@ pub struct TuiApp {
     pub chat_scroll: u16,
     pub auto_scroll: bool,
     pub composer: String,
+    pub composer_cursor: usize,
     pub steps: Vec<PlanStep>,
     pub tasks: Vec<BackgroundTaskInfo>,
     pub selected_task_idx: usize,
@@ -161,7 +198,10 @@ impl TuiApp {
             mode_label: mode_label.into(),
             connected: true,
             focus_pane: PaneFocus::Composer,
-            aux_tab: AuxTab::Steps,
+            aux_tab: AuxTab::Plan,
+            show_sidebar: None,
+            show_aux: None,
+            last_width: 120,
             show_thinking: true,
             plan_only: false,
             status: None,
@@ -177,6 +217,7 @@ impl TuiApp {
             chat_scroll: 0,
             auto_scroll: true,
             composer: String::new(),
+            composer_cursor: 0,
             steps: Vec::new(),
             tasks: Vec::new(),
             selected_task_idx: 0,
@@ -188,6 +229,40 @@ impl TuiApp {
             stats: TraceStats::default(),
             pending_interactions: VecDeque::new(),
             active_modal: ActiveModal::None,
+        }
+    }
+
+    #[must_use]
+    pub fn effective_show_sidebar(&self, width: u16) -> bool {
+        self.show_sidebar.unwrap_or(width >= 110)
+    }
+
+    #[must_use]
+    pub fn effective_show_aux(&self, width: u16) -> bool {
+        let has_content = !self.steps.is_empty()
+            || !self.tasks.is_empty()
+            || !self.subagents.is_empty()
+            || !self.artifacts.is_empty()
+            || !self.board.is_empty();
+        self.show_aux.unwrap_or(width >= 120 && has_content)
+    }
+
+    #[must_use]
+    pub fn composer_cursor_byte(&self) -> usize {
+        char_to_byte_idx(&self.composer, self.composer_cursor)
+    }
+
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
+        use crossterm::event::MouseEventKind;
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.auto_scroll = false;
+                self.chat_scroll = self.chat_scroll.saturating_sub(3);
+            }
+            MouseEventKind::ScrollDown => {
+                self.chat_scroll = self.chat_scroll.saturating_add(3);
+            }
+            _ => {}
         }
     }
 
@@ -632,28 +707,57 @@ impl TuiApp {
                 self.active_modal = ActiveModal::Help;
                 return None;
             }
-            KeyCode::F(2) => {
-                self.aux_tab = AuxTab::Steps;
+            KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.active_modal = ActiveModal::Help;
                 return None;
             }
-            KeyCode::F(3) => {
-                self.aux_tab = AuxTab::Tasks;
+            KeyCode::Char('?') if self.focus_pane != PaneFocus::Composer => {
+                self.active_modal = ActiveModal::Help;
                 return None;
             }
-            KeyCode::F(4) => {
-                self.aux_tab = AuxTab::Subagents;
+            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let next = !self.effective_show_sidebar(self.last_width);
+                self.show_sidebar = Some(next);
+                if !next && self.focus_pane == PaneFocus::Sidebar {
+                    self.focus_pane = PaneFocus::Composer;
+                }
                 return None;
             }
-            KeyCode::F(5) => {
-                self.aux_tab = AuxTab::Artifacts;
+            KeyCode::Char('i') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let next = !self.effective_show_aux(self.last_width);
+                self.show_aux = Some(next);
+                if !next && self.focus_pane == PaneFocus::Aux {
+                    self.focus_pane = PaneFocus::Composer;
+                }
                 return None;
             }
-            KeyCode::F(6) => {
-                self.aux_tab = AuxTab::Trace;
+            KeyCode::Char('[') if self.focus_pane != PaneFocus::Composer => {
+                self.aux_tab = self.aux_tab.prev();
+                return None;
+            }
+            KeyCode::Char(']') if self.focus_pane != PaneFocus::Composer => {
+                self.aux_tab = self.aux_tab.next();
+                return None;
+            }
+            KeyCode::Char('1') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.aux_tab = AuxTab::Plan;
+                self.show_aux = Some(true);
+                return None;
+            }
+            KeyCode::Char('2') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.aux_tab = AuxTab::Activity;
+                self.show_aux = Some(true);
+                return None;
+            }
+            KeyCode::Char('3') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.aux_tab = AuxTab::Stats;
+                self.show_aux = Some(true);
                 return None;
             }
             KeyCode::Tab => {
-                self.focus_pane = self.focus_pane.next();
+                let sb = self.effective_show_sidebar(self.last_width);
+                let ax = self.effective_show_aux(self.last_width);
+                self.focus_pane = self.focus_pane.next_visible(sb, ax);
                 return None;
             }
             KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -687,12 +791,90 @@ impl TuiApp {
 
         match self.focus_pane {
             PaneFocus::Composer => match key.code {
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.composer.clear();
+                    self.composer_cursor = 0;
+                }
+                KeyCode::Left => {
+                    self.composer_cursor = self.composer_cursor.saturating_sub(1);
+                }
+                KeyCode::Right => {
+                    let len = self.composer.chars().count();
+                    self.composer_cursor = (self.composer_cursor + 1).min(len);
+                }
+                KeyCode::Home => {
+                    self.composer_cursor = 0;
+                }
+                KeyCode::End => {
+                    self.composer_cursor = self.composer.chars().count();
+                }
+                KeyCode::Delete => {
+                    let len = self.composer.chars().count();
+                    if self.composer_cursor < len {
+                        let start = char_to_byte_idx(&self.composer, self.composer_cursor);
+                        let end = char_to_byte_idx(&self.composer, self.composer_cursor + 1);
+                        self.composer.drain(start..end);
+                    }
+                }
                 KeyCode::Enter => {
                     let prompt = self.composer.trim().to_owned();
                     if prompt.is_empty() {
                         return None;
                     }
                     self.composer.clear();
+                    self.composer_cursor = 0;
+                    if prompt == "/help" {
+                        self.active_modal = ActiveModal::Help;
+                        return None;
+                    }
+                    if prompt == "/new" {
+                        self.active_session_id = None;
+                        self.chat.clear();
+                        self.steps.clear();
+                        self.live_focus = None;
+                        return Some(TuiAction::NewSession);
+                    }
+                    if prompt == "/status" {
+                        let branch = self.status.as_ref().map_or("-", |s| s.git_branch.as_str());
+                        self.chat.push(ChatItem {
+                            kind: ChatItemKind::System,
+                            header: "Status".to_owned(),
+                            body: format!(
+                                "model={} think={} mode={:?} branch={} session={}",
+                                self.active_model,
+                                self.thinking_effort.as_str(),
+                                self.permission_mode,
+                                branch,
+                                self.active_session_id.as_deref().unwrap_or("-")
+                            ),
+                        });
+                        self.auto_scroll = true;
+                        return None;
+                    }
+                    if let Some(arg) = prompt.strip_prefix("/thinking ") {
+                        if let Some(eff) = ThinkingEffort::parse(arg) {
+                            return Some(TuiAction::SetThinking(eff));
+                        }
+                        self.chat.push(ChatItem {
+                            kind: ChatItemKind::System,
+                            header: "Thinking".to_owned(),
+                            body: format!("Unknown level '{arg}' (off|low|medium|high|xhigh)."),
+                        });
+                        self.auto_scroll = true;
+                        return None;
+                    }
+                    if let Some(arg) = prompt.strip_prefix("/mode ") {
+                        if let Some(m) = PermissionMode::parse(arg) {
+                            return Some(TuiAction::SetPermissionMode(m));
+                        }
+                        self.chat.push(ChatItem {
+                            kind: ChatItemKind::System,
+                            header: "Mode".to_owned(),
+                            body: format!("Unknown mode '{arg}' (safe|workspace|headless)."),
+                        });
+                        self.auto_scroll = true;
+                        return None;
+                    }
                     if let Some((instructions, deterministic)) =
                         crate::parse_compact_command(&prompt)
                     {
@@ -724,10 +906,17 @@ impl TuiApp {
                     });
                 }
                 KeyCode::Backspace => {
-                    self.composer.pop();
+                    if self.composer_cursor > 0 {
+                        let start = char_to_byte_idx(&self.composer, self.composer_cursor - 1);
+                        let end = char_to_byte_idx(&self.composer, self.composer_cursor);
+                        self.composer.drain(start..end);
+                        self.composer_cursor -= 1;
+                    }
                 }
-                KeyCode::Char(c) => {
-                    self.composer.push(c);
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let byte_idx = char_to_byte_idx(&self.composer, self.composer_cursor);
+                    self.composer.insert(byte_idx, c);
+                    self.composer_cursor += 1;
                 }
                 _ => {}
             },
@@ -748,25 +937,34 @@ impl TuiApp {
                 _ => {}
             },
             PaneFocus::Aux => match key.code {
+                KeyCode::Char('1') => {
+                    self.aux_tab = AuxTab::Plan;
+                }
+                KeyCode::Char('2') => {
+                    self.aux_tab = AuxTab::Activity;
+                }
+                KeyCode::Char('3') => {
+                    self.aux_tab = AuxTab::Stats;
+                }
                 KeyCode::Up => match self.aux_tab {
-                    AuxTab::Tasks => {
+                    AuxTab::Activity => {
                         self.selected_task_idx = self.selected_task_idx.saturating_sub(1);
                     }
-                    AuxTab::Artifacts => {
+                    AuxTab::Plan => {
                         self.selected_artifact_idx = self.selected_artifact_idx.saturating_sub(1);
                     }
-                    _ => {}
+                    AuxTab::Stats => {}
                 },
                 KeyCode::Down => match self.aux_tab {
-                    AuxTab::Tasks if self.selected_task_idx + 1 < self.tasks.len() => {
+                    AuxTab::Activity if self.selected_task_idx + 1 < self.tasks.len() => {
                         self.selected_task_idx += 1;
                     }
-                    AuxTab::Artifacts if self.selected_artifact_idx + 1 < self.artifacts.len() => {
+                    AuxTab::Plan if self.selected_artifact_idx + 1 < self.artifacts.len() => {
                         self.selected_artifact_idx += 1;
                     }
                     _ => {}
                 },
-                KeyCode::Char('k') if self.aux_tab == AuxTab::Tasks => {
+                KeyCode::Char('k') if self.aux_tab == AuxTab::Activity => {
                     if let (Some(sid), Some(t)) = (
                         &self.active_session_id,
                         self.tasks.get(self.selected_task_idx),
@@ -777,7 +975,7 @@ impl TuiApp {
                         });
                     }
                 }
-                KeyCode::Enter if self.aux_tab == AuxTab::Artifacts => {
+                KeyCode::Enter if self.aux_tab == AuxTab::Plan => {
                     if let (Some(sid), Some(a)) = (
                         &self.active_session_id,
                         self.artifacts.get(self.selected_artifact_idx),
@@ -829,6 +1027,31 @@ mod tests {
             }
         }
         assert_eq!(app.composer, "/research compare trials");
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        assert_eq!(app.composer, "!/research compare trials");
+    }
+
+    #[test]
+    fn responsive_layout_and_aux_tabs_adapt_to_width() {
+        let mut app = TuiApp::new("LOCAL");
+        assert!(!app.effective_show_sidebar(100));
+        assert!(app.effective_show_sidebar(120));
+        assert!(!app.effective_show_aux(140));
+        app.steps.push(PlanStep {
+            title: "Read".to_owned(),
+            status: "pending".to_owned(),
+            target_files: Vec::new(),
+        });
+        assert!(app.effective_show_aux(140));
+        app.last_width = 100;
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.show_sidebar, Some(true));
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL));
+        assert_eq!(app.show_aux, Some(true));
+        assert_eq!(app.aux_tab, AuxTab::Plan);
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT));
+        assert_eq!(app.aux_tab, AuxTab::Activity);
     }
 
     #[test]
