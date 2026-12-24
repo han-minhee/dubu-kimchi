@@ -11,7 +11,6 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use dubu_kimchi_core::tools::git::git_output;
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -108,14 +107,30 @@ impl Drop for MockServerHandle {
     }
 }
 
+pub async fn test_git_output(worktree: &Path, args: &[&str]) -> String {
+    let out = tokio::process::Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .args(args)
+        .current_dir(worktree)
+        .output()
+        .await
+        .unwrap_or_else(|e| panic!("failed to run git {args:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
 pub async fn init_temp_git_repo_with_files(dir: &Path, files: &[(&str, &str)]) {
-    git_output(dir, &["init", "-b", "main"]).await.unwrap();
-    git_output(dir, &["config", "user.email", "test@dubu-kimchi.local"])
-        .await
-        .unwrap();
-    git_output(dir, &["config", "user.name", "Dubu Kimchi Test"])
-        .await
-        .unwrap();
+    test_git_output(dir, &["init", "-b", "main"]).await;
+    test_git_output(dir, &["config", "user.email", "test@dubu-kimchi.local"]).await;
+    test_git_output(dir, &["config", "user.name", "Dubu Kimchi Test"]).await;
     for (rel_path, content) in files {
         let full = dir.join(rel_path);
         if let Some(parent) = full.parent() {
@@ -123,10 +138,8 @@ pub async fn init_temp_git_repo_with_files(dir: &Path, files: &[(&str, &str)]) {
         }
         std::fs::write(full, content).unwrap();
     }
-    git_output(dir, &["add", "."]).await.unwrap();
-    git_output(dir, &["commit", "-m", "chore: initial commit"])
-        .await
-        .unwrap();
+    test_git_output(dir, &["add", "."]).await;
+    test_git_output(dir, &["commit", "-m", "chore: initial commit"]).await;
 }
 
 pub async fn init_temp_git_repo(dir: &Path) {

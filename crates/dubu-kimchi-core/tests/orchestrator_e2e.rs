@@ -2,7 +2,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{MockLlmState, MockReply, init_temp_git_repo, start_mock_server};
+use common::{MockLlmState, MockReply, init_temp_git_repo, start_mock_server, test_git_output};
 use dubu_kimchi_core::bench::{BenchProfile, BenchSuite, BenchTask, run_benchmark_suite};
 use dubu_kimchi_core::config::{
     BackendKind, Config, PermissionMode, ServingTopology, SleepModeConfig,
@@ -12,7 +12,6 @@ use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions};
 use dubu_kimchi_core::orchestrator::swarm::{SwarmCoordinator, SwarmSpec};
 use dubu_kimchi_core::orchestrator::trace::TraceEntry;
 use dubu_kimchi_core::sandbox::policy::StaticTestApprover;
-use dubu_kimchi_core::tools::git::git_output;
 use dubu_kimchi_core::tools::hashline::line_hash4;
 use dubu_kimchi_core::tools::registry::SwarmTaskInput;
 use dubu_kimchi_core::types::Phase;
@@ -185,6 +184,8 @@ async fn orchestrator_plan_exec_done_with_sse_and_prefix_invariance() {
 
     let server = start_mock_server(Arc::clone(&state)).await;
     let mut cfg = Config::default();
+    cfg.planner.backend = BackendKind::Vllm;
+    cfg.executor.backend = BackendKind::Vllm;
     cfg.planner.base_url = server.base_url.clone();
     cfg.executor.base_url = server.base_url.clone();
 
@@ -464,12 +465,8 @@ async fn swarm_keeps_edited_worktrees_and_complete_results_after_provider_error(
     let dir = tempdir().expect("tempdir");
     init_temp_git_repo(dir.path()).await;
     std::fs::write(dir.path().join(".gitignore"), "/.dubu-kimchi/\n").unwrap();
-    git_output(dir.path(), &["add", ".gitignore"])
-        .await
-        .unwrap();
-    git_output(dir.path(), &["commit", "-m", "chore: ignore session files"])
-        .await
-        .unwrap();
+    test_git_output(dir.path(), &["add", ".gitignore"]).await;
+    test_git_output(dir.path(), &["commit", "-m", "chore: ignore session files"]).await;
 
     let state = MockLlmState::new(32768);
     let tool = |name, arguments| MockReply::Text {

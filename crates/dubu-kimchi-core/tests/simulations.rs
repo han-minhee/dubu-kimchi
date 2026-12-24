@@ -2,7 +2,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{MockLlmState, MockReply, init_temp_git_repo, start_mock_server};
+use common::{MockLlmState, MockReply, init_temp_git_repo, start_mock_server, test_git_output};
 use dubu_kimchi_core::config::{
     BackendKind, Config, ContextBudget, EgressPolicy, EndpointSpec, ServingTopology,
     SleepModeConfig, ThinkingEffort,
@@ -21,7 +21,6 @@ use dubu_kimchi_core::runtime::tasks::TaskManager;
 use dubu_kimchi_core::sandbox::egress::EgressProxy;
 use dubu_kimchi_core::sandbox::os::SandboxedRunner;
 use dubu_kimchi_core::sandbox::policy::StaticTestApprover;
-use dubu_kimchi_core::tools::git::git_output;
 use dubu_kimchi_core::tools::hashline::{apply_block_edit, line_hash4};
 use dubu_kimchi_core::tools::outline::extract_outline;
 use dubu_kimchi_core::tools::registry::{SwarmTaskInput, ToolExecutor, builtin_tool_specs};
@@ -979,15 +978,12 @@ async fn sim_head_tail_tool_truncation_and_compact_json_savings() {
     init_temp_git_repo(&executor.worktree).await;
     let big_file = executor.worktree.join("big.txt");
     std::fs::write(&big_file, "initial\n").unwrap();
-    git_output(&executor.worktree, &["add", "big.txt"])
-        .await
-        .unwrap();
-    git_output(
+    test_git_output(&executor.worktree, &["add", "big.txt"]).await;
+    test_git_output(
         &executor.worktree,
         &["commit", "-m", "test: add large text fixture"],
     )
-    .await
-    .unwrap();
+    .await;
     let mut big_content = String::from("HEAD_START_MARKER\n");
     for i in 0..200 {
         big_content.push_str(&format!("line_{i:04}_{}\n", "M".repeat(20)));

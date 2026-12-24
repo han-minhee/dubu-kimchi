@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{MockLlmState, MockReply, init_temp_git_repo, start_mock_server};
-use dubu_kimchi_core::config::Config;
+use dubu_kimchi_core::config::{BackendKind, Config};
 use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
 use dubu_kimchi_core::runtime::artifacts::list_sessions;
 use dubu_kimchi_core::runtime::interaction::{
@@ -74,6 +74,8 @@ async fn plan_execute_periodic_review_and_handback_cycle() {
 
     let server = start_mock_server(Arc::clone(&state)).await;
     let mut cfg = Config::default();
+    cfg.planner.backend = BackendKind::Vllm;
+    cfg.executor.backend = BackendKind::Vllm;
     cfg.planner.base_url = server.base_url.clone();
     cfg.executor.base_url = server.base_url.clone();
     cfg.orchestrator.plan_review_cadence = 2;

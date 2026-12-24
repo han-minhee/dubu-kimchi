@@ -11,7 +11,6 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use dubu_kimchi_core::config::Config;
 use dubu_kimchi_core::runtime::interaction::{InteractionKind, InteractionResponse};
-use dubu_kimchi_core::tools::git::git_output;
 use dubu_kimchi_core::types::QuestionAnswer;
 use dubu_kimchi_web::api::build_router;
 use dubu_kimchi_web::client::RemoteClient;
@@ -24,25 +23,40 @@ use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
+async fn test_git_output(worktree: &std::path::Path, args: &[&str]) -> String {
+    let out = tokio::process::Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .args(args)
+        .current_dir(worktree)
+        .output()
+        .await
+        .unwrap_or_else(|e| panic!("failed to run git {args:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
 async fn init_git_repo(dir: &std::path::Path) {
-    git_output(dir, &["init", "-b", "main"]).await.unwrap();
-    git_output(dir, &["config", "user.email", "test@dubu-kimchi.local"])
-        .await
-        .unwrap();
-    git_output(dir, &["config", "user.name", "Dubu Kimchi Test"])
-        .await
-        .unwrap();
+    test_git_output(dir, &["init", "-b", "main"]).await;
+    test_git_output(dir, &["config", "user.email", "test@dubu-kimchi.local"]).await;
+    test_git_output(dir, &["config", "user.name", "Dubu Kimchi Test"]).await;
     std::fs::write(dir.join("README.md"), "# Test\n").unwrap();
-    git_output(dir, &["add", "README.md"]).await.unwrap();
-    git_output(dir, &["commit", "-m", "chore: init"])
-        .await
-        .unwrap();
+    test_git_output(dir, &["add", "README.md"]).await;
+    test_git_output(dir, &["commit", "-m", "chore: init"]).await;
 }
 
 async fn start_mock_llm(replies: Vec<String>) -> String {
     let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
         .route(
             "/v1/models",
             get(|| async {
