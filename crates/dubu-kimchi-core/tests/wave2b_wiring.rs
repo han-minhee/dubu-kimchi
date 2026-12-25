@@ -16,11 +16,14 @@ use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions, U
 use dubu_kimchi_core::orchestrator::swarm::{SwarmCoordinator, SwarmSpec};
 use dubu_kimchi_core::runtime::artifacts::SessionSnapshot;
 use dubu_kimchi_core::runtime::checkpoints::RewindMode;
+#[cfg(unix)]
 use dubu_kimchi_core::runtime::hooks::{HookEvent, HookSpec};
 use dubu_kimchi_core::runtime::interaction::{
     ArtifactFeedbackDecision, HeadlessInteraction, ScriptedTestInteraction,
 };
-use dubu_kimchi_core::sandbox::policy::{PermissionRulesConfig, StaticTestApprover};
+#[cfg(unix)]
+use dubu_kimchi_core::sandbox::policy::PermissionRulesConfig;
+use dubu_kimchi_core::sandbox::policy::StaticTestApprover;
 use dubu_kimchi_core::tools::registry::{SwarmTaskInput, builtin_tool_specs};
 use dubu_kimchi_core::types::{ChatMessage, ImageAttachment, ImageDetail, Phase, ToolInvocation};
 use serde_json::{Value, json};
