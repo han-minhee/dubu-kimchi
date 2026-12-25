@@ -691,14 +691,19 @@ async fn handle_ws_socket(state: Arc<DaemonState>, socket: WebSocket) {
         let val = match serde_json::from_str::<Value>(&txt) {
             Ok(v) => v,
             Err(e) => {
-                let _ = err_tx.send(json!({"event": "error", "message": e.to_string()}).to_string());
+                let _ =
+                    err_tx.send(json!({"event": "error", "message": e.to_string()}).to_string());
                 continue;
             }
         };
         let action_err = match val.get("action").and_then(Value::as_str) {
             Some("start_session") => {
                 match serde_json::from_value::<StartSessionReq>(val["payload"].clone()) {
-                    Ok(req) => state.start_or_resume_session(req).await.err().map(|e| e.to_string()),
+                    Ok(req) => state
+                        .start_or_resume_session(req)
+                        .await
+                        .err()
+                        .map(|e| e.to_string()),
                     Err(e) => Some(e.to_string()),
                 }
             }
@@ -725,7 +730,10 @@ async fn handle_ws_socket(state: Arc<DaemonState>, socket: WebSocket) {
             Some("resolve_interaction") => {
                 if let Some(pid) = val["prompt_id"].as_str() {
                     match serde_json::from_value::<InteractionResponse>(val["response"].clone()) {
-                        Ok(resp) => state.resolve_interaction(pid, resp).err().map(|e| e.to_string()),
+                        Ok(resp) => state
+                            .resolve_interaction(pid, resp)
+                            .err()
+                            .map(|e| e.to_string()),
                         Err(e) => Some(e.to_string()),
                     }
                 } else {
@@ -738,7 +746,10 @@ async fn handle_ws_socket(state: Arc<DaemonState>, socket: WebSocket) {
                     Err(e) => Some(e.to_string()),
                 }
             }
-            other => Some(format!("unknown ws action: {}", other.unwrap_or("(missing)"))),
+            other => Some(format!(
+                "unknown ws action: {}",
+                other.unwrap_or("(missing)")
+            )),
         };
         if let Some(message) = action_err {
             let _ = err_tx.send(json!({"event": "error", "message": message}).to_string());

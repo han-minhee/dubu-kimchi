@@ -62,11 +62,7 @@ impl BackendDriver {
                 SessionMode::Coding
             },
             plan_only: research.is_none() && plan_only,
-            session_id: if research.is_some() {
-                None
-            } else {
-                session_id
-            },
+            session_id: if research.is_some() { None } else { session_id },
             start_phase: if research.is_some() {
                 None
             } else {
@@ -245,12 +241,10 @@ async fn handle_action(driver: &BackendDriver, app: &mut TuiApp, action: TuiActi
     match action {
         TuiAction::Quit => return false,
         TuiAction::NewSession => {}
-        TuiAction::SelectSession(sid) => {
-            match load_session_detail(driver, &sid).await {
-                Ok(detail) => app.apply_session_detail(detail),
-                Err(e) => app.push_system("Resume Error", e.to_string()),
-            }
-        }
+        TuiAction::SelectSession(sid) => match load_session_detail(driver, &sid).await {
+            Ok(detail) => app.apply_session_detail(detail),
+            Err(e) => app.push_system("Resume Error", e.to_string()),
+        },
         TuiAction::SendPrompt {
             session_id,
             prompt,
@@ -321,9 +315,7 @@ async fn handle_action(driver: &BackendDriver, app: &mut TuiApp, action: TuiActi
             checkpoint_id,
         } => {
             let res = match driver {
-                BackendDriver::Local(d) => {
-                    d.undo_session(&session_id, mode, checkpoint_id).await
-                }
+                BackendDriver::Local(d) => d.undo_session(&session_id, mode, checkpoint_id).await,
                 BackendDriver::Remote(c) => {
                     c.undo_session(
                         &session_id,
@@ -400,7 +392,9 @@ async fn handle_action(driver: &BackendDriver, app: &mut TuiApp, action: TuiActi
             staged,
         } => {
             let res = match driver {
-                BackendDriver::Local(d) => d.session_diff(&session_id, path.as_deref(), staged).await,
+                BackendDriver::Local(d) => {
+                    d.session_diff(&session_id, path.as_deref(), staged).await
+                }
                 BackendDriver::Remote(c) => {
                     c.session_diff(&session_id, path.as_deref(), staged).await
                 }
@@ -434,12 +428,8 @@ async fn handle_action(driver: &BackendDriver, app: &mut TuiApp, action: TuiActi
                             Err(e) => app.push_system("Export Error", e.to_string()),
                         }
                     } else {
-                        let preview: String = resp
-                            .content
-                            .lines()
-                            .take(20)
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        let preview: String =
+                            resp.content.lines().take(20).collect::<Vec<_>>().join("\n");
                         app.push_system(
                             format!("Export ({}, {} bytes)", resp.format, resp.content.len()),
                             preview,

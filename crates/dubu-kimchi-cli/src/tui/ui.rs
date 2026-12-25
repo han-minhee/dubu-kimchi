@@ -112,8 +112,7 @@ pub fn build_chat_lines(app: &TuiApp) -> Vec<Line<'static>> {
         if matches!(item.kind, ChatItemKind::Thinking) && !app.show_thinking {
             continue;
         }
-        let is_selected =
-            app.focus_pane == PaneFocus::Chat && app.selected_chat_idx == Some(idx);
+        let is_selected = app.focus_pane == PaneFocus::Chat && app.selected_chat_idx == Some(idx);
         let (mut hdr_style, body_style) = match item.kind {
             ChatItemKind::User => (
                 Style::default()
@@ -397,10 +396,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &TuiApp) {
         .map_or_else(|| "-".to_owned(), |p| format!("{p:.0}%"));
     let info_text = vec![
         Line::from(format!("Branch : {branch}")),
-        Line::from(format!(
-            "Think  : {} (Alt+E)",
-            app.thinking_effort.as_str()
-        )),
+        Line::from(format!("Think  : {} (Alt+E)", app.thinking_effort.as_str())),
         Line::from(format!("Mode   : {:?} (Ctrl+P)", app.permission_mode)),
         Line::from(format!(
             "Plan   : {}",
@@ -480,7 +476,9 @@ fn draw_completion_popup(frame: &mut Frame, composer_area: Rect, app: &TuiApp) {
     let popup_area = Rect {
         x: composer_area.x,
         y: composer_area.y.saturating_sub(height),
-        width: composer_area.width.min(frame.area().width.saturating_sub(composer_area.x)),
+        width: composer_area
+            .width
+            .min(frame.area().width.saturating_sub(composer_area.x)),
         height,
     };
     frame.render_widget(Clear, popup_area);
@@ -707,7 +705,11 @@ fn draw_aux(frame: &mut Frame, area: Rect, app: &TuiApp) {
         }
         AuxTab::Diff => {
             scroll = app.diff_scroll;
-            let mode = if app.diff_staged { "staged" } else { "unstaged" };
+            let mode = if app.diff_staged {
+                "staged"
+            } else {
+                "unstaged"
+            };
             content.push(Line::from(Span::styled(
                 format!("Diff ({mode}) — s:toggle r:refresh Up/Down:scroll"),
                 Style::default()
@@ -865,9 +867,7 @@ fn draw_modal(frame: &mut Frame, app: &TuiApp) {
                     Span::raw("Tier    : "),
                     Span::styled(
                         format!("{:?}", req.tier),
-                        Style::default()
-                            .fg(tier_color)
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(tier_color).add_modifier(Modifier::BOLD),
                     ),
                 ]));
                 lines.push(Line::from(format!("Command : {}", req.summary)));

@@ -61,74 +61,77 @@ async fn start_mock_llm(replies: Vec<String>) -> String {
 
 async fn start_mock_llm_with_delay(replies: Vec<String>, delay: Duration) -> String {
     let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
-    let app = Router::new()
-        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
-        .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
-        .route(
-            "/v1/models",
-            get(|| async {
-                Json(json!({
-                    "object": "list",
-                    "data": [{"id": "mock-model", "max_model_len": 32768}]
-                }))
-            }),
-        )
-        .route(
-            "/v1/chat/completions",
-            post(
-                move |State(q): State<Arc<Mutex<VecDeque<String>>>>, Json(body): Json<Value>| async move {
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
-                    }
-                    let text = q
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .pop_front()
-                        .unwrap_or_else(|| "done".to_owned());
-                    let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-                    if is_stream {
-                        let events = vec![
-                            Ok::<Event, std::convert::Infallible>(
-                                Event::default().data(
-                                    json!({
-                                        "choices": [{
-                                            "index": 0,
-                                            "delta": {"content": text},
-                                            "finish_reason": "stop",
-                                        }],
-                                        "usage": {
-                                            "prompt_tokens": 500,
-                                            "completion_tokens": 20,
-                                            "prompt_tokens_details": {"cached_tokens": 350}
-                                        }
-                                    })
-                                    .to_string(),
+    let app =
+        Router::new()
+            .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+            .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(json!({
+                        "object": "list",
+                        "data": [{"id": "mock-model", "max_model_len": 32768}]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(
+                    move |State(q): State<Arc<Mutex<VecDeque<String>>>>,
+                          Json(body): Json<Value>| async move {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let text = q
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .pop_front()
+                            .unwrap_or_else(|| "done".to_owned());
+                        let is_stream =
+                            body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                        if is_stream {
+                            let events = vec![
+                                Ok::<Event, std::convert::Infallible>(
+                                    Event::default().data(
+                                        json!({
+                                            "choices": [{
+                                                "index": 0,
+                                                "delta": {"content": text},
+                                                "finish_reason": "stop",
+                                            }],
+                                            "usage": {
+                                                "prompt_tokens": 500,
+                                                "completion_tokens": 20,
+                                                "prompt_tokens_details": {"cached_tokens": 350}
+                                            }
+                                        })
+                                        .to_string(),
+                                    ),
                                 ),
-                            ),
-                            Ok(Event::default().data("[DONE]")),
-                        ];
-                        Sse::new(stream::iter(events)).into_response()
-                    } else {
-                        Json(json!({
-                            "id": "mock",
-                            "object": "chat.completion",
-                            "choices": [{
-                                "index": 0,
-                                "message": { "role": "assistant", "content": text },
-                                "finish_reason": "stop"
-                            }],
-                            "usage": {
-                                "prompt_tokens": 500,
-                                "completion_tokens": 20,
-                                "prompt_tokens_details": {"cached_tokens": 350}
-                            }
-                        }))
-                        .into_response()
-                    }
-                },
-            ),
-        )
-        .with_state(queue);
+                                Ok(Event::default().data("[DONE]")),
+                            ];
+                            Sse::new(stream::iter(events)).into_response()
+                        } else {
+                            Json(json!({
+                                "id": "mock",
+                                "object": "chat.completion",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": { "role": "assistant", "content": text },
+                                    "finish_reason": "stop"
+                                }],
+                                "usage": {
+                                    "prompt_tokens": 500,
+                                    "completion_tokens": 20,
+                                    "prompt_tokens_details": {"cached_tokens": 350}
+                                }
+                            }))
+                            .into_response()
+                        }
+                    },
+                ),
+            )
+            .with_state(queue);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -479,10 +482,7 @@ async fn coding_cancel_diff_undo_redo_fork_export_search_commands_and_files() {
     assert_eq!(forked.source_session_id, sid);
     assert!(forked.session_id.starts_with("fork-"));
 
-    let export_md = client
-        .export_session(&sid, "md")
-        .await
-        .expect("export md");
+    let export_md = client.export_session(&sid, "md").await.expect("export md");
     assert_eq!(export_md.format, "md");
     assert!(export_md.content.contains("# Session:"));
 
@@ -504,24 +504,14 @@ async fn coding_cancel_diff_undo_redo_fork_export_search_commands_and_files() {
         )
         .await
         .expect("undo session");
-    assert!(
-        undo_resp
-            .restored_files
-            .iter()
-            .any(|f| f == "README.md")
-    );
+    assert!(undo_resp.restored_files.iter().any(|f| f == "README.md"));
     assert_eq!(
         std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
         "# Test\n"
     );
 
     let redo_resp = client.redo_session(&sid).await.expect("redo session");
-    assert!(
-        redo_resp
-            .restored_files
-            .iter()
-            .any(|f| f == "README.md")
-    );
+    assert!(redo_resp.restored_files.iter().any(|f| f == "README.md"));
     assert_eq!(
         std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
         "# Updated\n"
@@ -536,7 +526,8 @@ async fn coding_cancel_diff_undo_redo_fork_export_search_commands_and_files() {
     assert!(client.get_session(&forked.session_id).await.is_err());
 
     // 2. Cancel active coding session mid-flight
-    let slow_llm = start_mock_llm_with_delay(vec!["never".to_owned()], Duration::from_secs(10)).await;
+    let slow_llm =
+        start_mock_llm_with_delay(vec!["never".to_owned()], Duration::from_secs(10)).await;
     {
         let mut cfg_w = state.config.write().unwrap();
         cfg_w.planner.base_url = slow_llm.clone();
@@ -561,8 +552,7 @@ async fn coding_cancel_diff_undo_redo_fork_export_search_commands_and_files() {
     let mut saw_cancel_done = false;
     let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < cancel_deadline {
-        let Ok(Some(ev)) =
-            tokio::time::timeout(Duration::from_secs(5), cancel_events.recv()).await
+        let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), cancel_events.recv()).await
         else {
             break;
         };

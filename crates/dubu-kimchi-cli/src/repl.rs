@@ -42,16 +42,13 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
     let mut current_session_id: Option<String> = None;
 
     let stdin = io::stdin();
-    loop {
-        let Some(raw_input) = (match read_repl_input(&stdin) {
-            Ok(val) => val,
-            Err(e) => {
-                eprintln!("input error: {e}");
-                break;
-            }
-        }) else {
-            break;
-        };
+    while let Some(raw_input) = match read_repl_input(&stdin) {
+        Ok(val) => val,
+        Err(e) => {
+            eprintln!("input error: {e}");
+            None
+        }
+    } {
         let input = raw_input.trim();
         if input.is_empty() {
             continue;
@@ -552,94 +549,107 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
             continue;
         }
 
-        let (raw_prompt, plan_only, start_phase, explicit_phase, turn_thinking) =
-            if let Some(p) = input.strip_prefix("/plan ") {
-                (p.trim().to_owned(), true, Phase::Plan, true, thinking_override)
-            } else if input == "/plan" {
-                println!("usage: /plan <prompt>");
-                continue;
-            } else if input == "/exec" || input.starts_with("/exec ") {
-                let extra = input.strip_prefix("/exec").unwrap_or("").trim();
-                if extra.is_empty() {
-                    let active_plan = last_plan.clone().or_else(|| {
-                        current_session_id
-                            .as_deref()
-                            .and_then(|sid| SessionSnapshot::load(&workdir, sid).ok())
-                            .and_then(|s| s.plan)
-                    });
-                    if let Some(plan) = active_plan {
-                        last_plan = Some(plan.clone());
-                        (
-                            format!(
-                                "Execute the previously approved plan:\n{}",
-                                plan.to_todo_markdown()
-                            ),
-                            false,
-                            Phase::Exec,
-                            true,
-                            thinking_override,
-                        )
-                    } else {
-                        println!("no prior /plan artifact available; enter a task prompt first");
-                        continue;
-                    }
+        let (raw_prompt, plan_only, start_phase, explicit_phase, turn_thinking) = if let Some(p) =
+            input.strip_prefix("/plan ")
+        {
+            (
+                p.trim().to_owned(),
+                true,
+                Phase::Plan,
+                true,
+                thinking_override,
+            )
+        } else if input == "/plan" {
+            println!("usage: /plan <prompt>");
+            continue;
+        } else if input == "/exec" || input.starts_with("/exec ") {
+            let extra = input.strip_prefix("/exec").unwrap_or("").trim();
+            if extra.is_empty() {
+                let active_plan = last_plan.clone().or_else(|| {
+                    current_session_id
+                        .as_deref()
+                        .and_then(|sid| SessionSnapshot::load(&workdir, sid).ok())
+                        .and_then(|s| s.plan)
+                });
+                if let Some(plan) = active_plan {
+                    last_plan = Some(plan.clone());
+                    (
+                        format!(
+                            "Execute the previously approved plan:\n{}",
+                            plan.to_todo_markdown()
+                        ),
+                        false,
+                        Phase::Exec,
+                        true,
+                        thinking_override,
+                    )
                 } else {
-                    (extra.to_owned(), false, Phase::Exec, true, thinking_override)
-                }
-            } else if let Some(rest) = input.strip_prefix('/') {
-                let (cmd_name, cmd_args) = rest
-                    .split_once(char::is_whitespace)
-                    .map_or((rest, ""), |(name, args)| (name, args.trim()));
-                let skills = SkillCatalog::discover(&workdir);
-                let cmds = discover_commands(&workdir, &skills);
-                let Some(spec) = cmds
-                    .iter()
-                    .find(|c| c.name == cmd_name && c.source != CommandSource::Builtin)
-                else {
-                    println!("unknown command `/{cmd_name}`; type /help or /commands");
+                    println!("no prior /plan artifact available; enter a task prompt first");
                     continue;
-                };
-                let expanded_cmd = expand_command_template(spec, cmd_args);
-                let (mut phase, mut explicit) = (Phase::Plan, false);
-                if let Some(ref p) = spec.phase {
-                    match p.trim().to_ascii_lowercase().as_str() {
-                        "plan" => {
-                            phase = Phase::Plan;
-                            explicit = true;
-                        }
-                        "exec" => {
-                            phase = Phase::Exec;
-                            explicit = true;
-                        }
-                        other => {
-                            eprintln!(
-                                "warning: ignoring unknown phase `{other}` in command `/{cmd_name}`"
-                            );
-                        }
-                    }
                 }
-                let cmd_thinking = match spec.thinking_effort.as_deref() {
-                    Some(raw) => match ThinkingEffort::parse(raw) {
-                        Some(eff) => Some(eff),
-                        None => {
-                            eprintln!(
-                                "warning: ignoring invalid thinking_effort `{raw}` in command `/{cmd_name}`"
-                            );
-                            thinking_override
-                        }
-                    },
-                    None => thinking_override,
-                };
-                (expanded_cmd, false, phase, explicit, cmd_thinking)
             } else {
                 (
-                    input.to_owned(),
+                    extra.to_owned(),
                     false,
-                    Phase::Plan,
-                    false,
+                    Phase::Exec,
+                    true,
                     thinking_override,
                 )
+            }
+        } else if let Some(rest) = input.strip_prefix('/') {
+            let (cmd_name, cmd_args) = rest
+                .split_once(char::is_whitespace)
+                .map_or((rest, ""), |(name, args)| (name, args.trim()));
+            let skills = SkillCatalog::discover(&workdir);
+            let cmds = discover_commands(&workdir, &skills);
+            let Some(spec) = cmds
+                .iter()
+                .find(|c| c.name == cmd_name && c.source != CommandSource::Builtin)
+            else {
+                println!("unknown command `/{cmd_name}`; type /help or /commands");
+                continue;
             };
+            let expanded_cmd = expand_command_template(spec, cmd_args);
+            let (mut phase, mut explicit) = (Phase::Plan, false);
+            if let Some(ref p) = spec.phase {
+                match p.trim().to_ascii_lowercase().as_str() {
+                    "plan" => {
+                        phase = Phase::Plan;
+                        explicit = true;
+                    }
+                    "exec" => {
+                        phase = Phase::Exec;
+                        explicit = true;
+                    }
+                    other => {
+                        eprintln!(
+                            "warning: ignoring unknown phase `{other}` in command `/{cmd_name}`"
+                        );
+                    }
+                }
+            }
+            let cmd_thinking = match spec.thinking_effort.as_deref() {
+                Some(raw) => match ThinkingEffort::parse(raw) {
+                    Some(eff) => Some(eff),
+                    None => {
+                        eprintln!(
+                            "warning: ignoring invalid thinking_effort `{raw}` in command `/{cmd_name}`"
+                        );
+                        thinking_override
+                    }
+                },
+                None => thinking_override,
+            };
+            (expanded_cmd, false, phase, explicit, cmd_thinking)
+        } else {
+            (
+                input.to_owned(),
+                false,
+                Phase::Plan,
+                false,
+                thinking_override,
+            )
+        };
 
         let (prompt, attached_files) = expand_file_mentions(&workdir, &raw_prompt);
         if !attached_files.is_empty() {
@@ -658,15 +668,8 @@ pub async fn run_repl(mut config: Config, workdir: PathBuf) -> Result<()> {
         };
 
         let mut orch = if let Some(ref sid) = current_session_id {
-            match Orchestrator::resume(
-                config.clone(),
-                &workdir,
-                sid,
-                approver,
-                interaction,
-                opts,
-            )
-            .await
+            match Orchestrator::resume(config.clone(), &workdir, sid, approver, interaction, opts)
+                .await
             {
                 Ok(mut resumed) => {
                     if explicit_phase {
@@ -740,11 +743,7 @@ fn read_repl_input(stdin: &io::Stdin) -> io::Result<Option<String>> {
             return Ok((!buf.is_empty()).then_some(buf));
         }
         let trimmed_nl = chunk.trim_end_matches(['\r', '\n']);
-        let trailing_bs = trimmed_nl
-            .bytes()
-            .rev()
-            .take_while(|&b| b == b'\\')
-            .count();
+        let trailing_bs = trimmed_nl.bytes().rev().take_while(|&b| b == b'\\').count();
         if trailing_bs % 2 == 1 {
             buf.push_str(&trimmed_nl[..trimmed_nl.len() - 1]);
             buf.push('\n');

@@ -28,7 +28,9 @@ use crate::path_util::normalize_path;
 use crate::runtime::artifacts::{ArtifactStore, SessionSnapshot, TranscriptLogger};
 use crate::runtime::checkpoints::{CheckpointEntry, CheckpointStore, RewindMode};
 use crate::runtime::hooks::{HookDecision, HookEvent, HookRunner};
-use crate::runtime::interaction::{ArtifactFeedbackDecision, HeadlessInteraction, SharedInteraction};
+use crate::runtime::interaction::{
+    ArtifactFeedbackDecision, HeadlessInteraction, SharedInteraction,
+};
 use crate::runtime::messaging::{AgentMessage, MessageHub, now_ms};
 use crate::runtime::subagents::SubagentManager;
 use crate::runtime::tasks::TaskManager;
@@ -1092,9 +1094,8 @@ impl Orchestrator {
                     let futs: Vec<
                         Pin<
                             Box<
-                                dyn Future<
-                                        Output = crate::tools::registry::ToolExecutionResult,
-                                    > + Send
+                                dyn Future<Output = crate::tools::registry::ToolExecutionResult>
+                                    + Send
                                     + '_,
                             >,
                         >,
@@ -1104,7 +1105,8 @@ impl Orchestrator {
                             Box::pin(
                                 self.executor
                                     .execute(self.phase, state.plan_review_due, call),
-                            ) as Pin<Box<dyn Future<Output = _> + Send + '_>>
+                            )
+                                as Pin<Box<dyn Future<Output = _> + Send + '_>>
                         })
                         .collect();
                     join_futures(futs).await
@@ -1285,7 +1287,8 @@ impl Orchestrator {
                         }
                         Err(_) => {
                             self.phase = Phase::Failed;
-                            state.final_summary = format!("Exceeded max_recoveries after: {reason}");
+                            state.final_summary =
+                                format!("Exceeded max_recoveries after: {reason}");
                             break;
                         }
                     }
@@ -1318,9 +1321,7 @@ impl Orchestrator {
                 &self.worktree,
             )
             .await;
-        if !stop_outcome.notes.is_empty()
-            || !matches!(stop_outcome.decision, HookDecision::Allow)
-        {
+        if !stop_outcome.notes.is_empty() || !matches!(stop_outcome.decision, HookDecision::Allow) {
             self.trace.log(
                 "stop_hook",
                 self.phase,
@@ -2068,13 +2069,10 @@ impl Orchestrator {
             s.total_completion_tokens,
             s.total_estimated_usd,
         ));
-        if let Ok((path, meta)) = self.artifacts.write_artifact(
-            "walkthrough.md",
-            &md,
-            "Session walkthrough",
-            true,
-            false,
-        ) && let Some(tx) = event_tx
+        if let Ok((path, meta)) =
+            self.artifacts
+                .write_artifact("walkthrough.md", &md, "Session walkthrough", true, false)
+            && let Some(tx) = event_tx
         {
             let _ = tx.send(UiEvent::ArtifactWritten {
                 path,
@@ -2473,7 +2471,10 @@ impl Orchestrator {
     }
 
     fn is_cancelled(&self) -> bool {
-        self.options.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        self.options
+            .cancel_rx
+            .as_ref()
+            .is_some_and(|rx| *rx.borrow())
     }
 
     fn mark_cancelled(

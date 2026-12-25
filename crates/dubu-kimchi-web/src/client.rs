@@ -123,11 +123,7 @@ impl RemoteClient {
         .await
     }
 
-    pub async fn undo_session(
-        &self,
-        session_id: &str,
-        req: &UndoSessionReq,
-    ) -> Result<RewindResp> {
+    pub async fn undo_session(&self, session_id: &str, req: &UndoSessionReq) -> Result<RewindResp> {
         self.post_json(
             &format!("/api/sessions/{}/undo", percent_encode(session_id)),
             req,
@@ -183,7 +179,10 @@ impl RemoteClient {
         format: &str,
     ) -> Result<SessionExportResp> {
         let sid = percent_encode(session_id);
-        let url_path = format!("/api/sessions/{sid}/export?format={}", percent_encode(format));
+        let url_path = format!(
+            "/api/sessions/{sid}/export?format={}",
+            percent_encode(format)
+        );
         self.get_json(&url_path).await
     }
 
@@ -322,7 +321,8 @@ impl RemoteClient {
     }
 
     async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.request_json(Method::DELETE, path, None::<&Value>).await
+        self.request_json(Method::DELETE, path, None::<&Value>)
+            .await
     }
 
     async fn post_json<B: serde::Serialize, T: DeserializeOwned>(

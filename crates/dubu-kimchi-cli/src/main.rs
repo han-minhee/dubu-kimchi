@@ -973,8 +973,15 @@ mod tests {
         assert!(Cli::try_parse_from(["dubu-kimchi", "sessions", "resume", "s1", "--exec"]).is_ok());
         assert!(Cli::try_parse_from(["dubu-kimchi", "sessions", "trace", "s1"]).is_ok());
         assert!(
-            Cli::try_parse_from(["dubu-kimchi", "sessions", "export", "s1", "--format", "json"])
-                .is_ok()
+            Cli::try_parse_from([
+                "dubu-kimchi",
+                "sessions",
+                "export",
+                "s1",
+                "--format",
+                "json"
+            ])
+            .is_ok()
         );
         assert!(
             Cli::try_parse_from(["dubu-kimchi", "sessions", "fork", "s1", "--turn", "3"]).is_ok()
@@ -984,7 +991,11 @@ mod tests {
         assert!(Cli::try_parse_from(["dubu-kimchi", "bench", "suite.toml"]).is_ok());
 
         assert!(super::parse_thinking_override(None).unwrap().is_none());
-        assert!(super::parse_thinking_override(Some("high")).unwrap().is_some());
+        assert!(
+            super::parse_thinking_override(Some("high"))
+                .unwrap()
+                .is_some()
+        );
         assert!(super::parse_thinking_override(Some("bogus")).is_err());
 
         for retired in [

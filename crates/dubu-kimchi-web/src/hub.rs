@@ -280,8 +280,11 @@ impl DaemonState {
             snap.updated_ms = now_ms();
             snap.save_atomic(&session_dir)?;
         }
-        self.emit_aux_updated(session_id, matches!(mode, RewindMode::FilesOnly | RewindMode::Both))
-            .await;
+        self.emit_aux_updated(
+            session_id,
+            matches!(mode, RewindMode::FilesOnly | RewindMode::Both),
+        )
+        .await;
         Ok(RewindResp {
             session_id: session_id.to_owned(),
             restored_files,
@@ -376,7 +379,11 @@ impl DaemonState {
         discover_commands(&self.workdir, &skills)
     }
 
-    pub fn workspace_files(&self, query: Option<&str>, limit: Option<usize>) -> Result<Vec<String>> {
+    pub fn workspace_files(
+        &self,
+        query: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<String>> {
         let cap = limit.unwrap_or(200).clamp(1, 1000);
         list_workspace_files(&self.workdir, query, cap)
     }
@@ -559,9 +566,10 @@ impl DaemonState {
                 true,
             )?);
         }
-        let is_resume = req.session_id.as_deref().is_some_and(|sid| {
-            self.session_dir(sid).join("state.json").is_file()
-        });
+        let is_resume = req
+            .session_id
+            .as_deref()
+            .is_some_and(|sid| self.session_dir(sid).join("state.json").is_file());
 
         let sid = req
             .session_id
@@ -665,9 +673,7 @@ impl DaemonState {
                 );
                 let include_dirty = matches!(
                     ev,
-                    UiEvent::FileDiff { .. }
-                        | UiEvent::Done(_)
-                        | UiEvent::ArtifactWritten { .. }
+                    UiEvent::FileDiff { .. } | UiEvent::Done(_) | UiEvent::ArtifactWritten { .. }
                 );
                 let _ = ev_tx_fwd.send(RemoteEvent::Ui {
                     session_id: sid_fwd.clone(),

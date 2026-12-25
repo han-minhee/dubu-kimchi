@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use axum::routing::post;
 use axum::{Json, Router};
-use common::{MockLlmState, MockReply, init_temp_git_repo, init_temp_git_repo_with_files, start_mock_server};
+use common::{
+    MockLlmState, MockReply, init_temp_git_repo, init_temp_git_repo_with_files, start_mock_server,
+};
 use dubu_kimchi_core::config::{BackendKind, Config, PlanReviewPolicy};
 use dubu_kimchi_core::context::epoch::ContextManager;
 use dubu_kimchi_core::context::prefix::FrozenPrefix;
@@ -18,7 +20,7 @@ use dubu_kimchi_core::runtime::hooks::{HookEvent, HookSpec};
 use dubu_kimchi_core::runtime::interaction::{
     ArtifactFeedbackDecision, HeadlessInteraction, ScriptedTestInteraction,
 };
-use dubu_kimchi_core::sandbox::policy::{StaticTestApprover, PermissionRulesConfig};
+use dubu_kimchi_core::sandbox::policy::{PermissionRulesConfig, StaticTestApprover};
 use dubu_kimchi_core::tools::registry::{SwarmTaskInput, builtin_tool_specs};
 use dubu_kimchi_core::types::{ChatMessage, ImageAttachment, ImageDetail, Phase, ToolInvocation};
 use serde_json::{Value, json};
@@ -162,9 +164,7 @@ async fn openai_tool_call_pairing_holds_across_enter_plan_mode_and_escalate_reco
     // Inspect the last recorded OpenAI request: every assistant tool_calls must be immediately
     // followed by matching `role: "tool"` messages before any `role: "user"` message!
     let reqs = state.chat_requests();
-    let last_msgs = reqs
-        .last()
-        .expect("at least one request")["messages"]
+    let last_msgs = reqs.last().expect("at least one request")["messages"]
         .as_array()
         .expect("messages array");
     for (i, msg) in last_msgs.iter().enumerate() {
@@ -172,7 +172,12 @@ async fn openai_tool_call_pairing_holds_across_enter_plan_mode_and_escalate_reco
             for (offset, tc) in tcs.iter().enumerate() {
                 let expected_id = tc["id"].as_str().expect("id");
                 let follow = &last_msgs[i + 1 + offset];
-                assert_eq!(follow["role"], "tool", "expected tool result at {}", i + 1 + offset);
+                assert_eq!(
+                    follow["role"],
+                    "tool",
+                    "expected tool result at {}",
+                    i + 1 + offset
+                );
                 assert_eq!(follow["tool_call_id"], expected_id);
             }
         }
@@ -295,9 +300,18 @@ async fn parallel_read_only_batch_preserves_order_hints_and_lazy_subdir_rules() 
     assert_eq!(tool_turns[4].message.tool_call_id.as_deref(), Some("d2"));
     assert_eq!(tool_turns[5].tool_name.as_deref(), Some("task_complete"));
 
-    assert_eq!(tool_turns[2].target_hint.as_deref(), Some("fs_grep:content|*.txt"));
-    assert_eq!(tool_turns[3].target_hint.as_deref(), Some("git_diff:staged"));
-    assert_eq!(tool_turns[4].target_hint.as_deref(), Some("git_diff:unstaged"));
+    assert_eq!(
+        tool_turns[2].target_hint.as_deref(),
+        Some("fs_grep:content|*.txt")
+    );
+    assert_eq!(
+        tool_turns[3].target_hint.as_deref(),
+        Some("git_diff:staged")
+    );
+    assert_eq!(
+        tool_turns[4].target_hint.as_deref(),
+        Some("git_diff:unstaged")
+    );
 
     // Subdir rule injected strictly once across the concurrent reads in sub/.
     let rule_injections = tool_turns
@@ -371,7 +385,11 @@ async fn fs_edit_search_replace_emits_file_diff_and_checkpoint_rewind_redo() {
         .expect("run");
     assert_eq!(out.final_phase, Phase::Done);
     assert_eq!(orch.ctx.prefix.sha256, prefix_sha);
-    assert!(std::fs::read_to_string(dir.path().join("lib.rs")).unwrap().contains("42"));
+    assert!(
+        std::fs::read_to_string(dir.path().join("lib.rs"))
+            .unwrap()
+            .contains("42")
+    );
 
     let mut saw_diff = false;
     while let Ok(ev) = ev_rx.try_recv() {
@@ -396,16 +414,25 @@ async fn fs_edit_search_replace_emits_file_diff_and_checkpoint_rewind_redo() {
 
     let rewound = orch.rewind(RewindMode::FilesOnly, cp_id).expect("rewind");
     assert_eq!(rewound, vec!["lib.rs"]);
-    assert!(std::fs::read_to_string(dir.path().join("lib.rs")).unwrap().contains("    1"));
+    assert!(
+        std::fs::read_to_string(dir.path().join("lib.rs"))
+            .unwrap()
+            .contains("    1")
+    );
 
     let redone = orch.redo().expect("redo");
     assert_eq!(redone, vec!["lib.rs"]);
-    assert!(std::fs::read_to_string(dir.path().join("lib.rs")).unwrap().contains("    42"));
+    assert!(
+        std::fs::read_to_string(dir.path().join("lib.rs"))
+            .unwrap()
+            .contains("    42")
+    );
 
     // ChatOnly rewind truncates turns back to before user turn.
     let turns_before = orch.ctx.turns().len();
     assert!(turns_before > 1);
-    orch.rewind(RewindMode::ChatOnly, cp_id).expect("chat rewind");
+    orch.rewind(RewindMode::ChatOnly, cp_id)
+        .expect("chat rewind");
     assert!(orch.ctx.turns().len() < turns_before);
 }
 
@@ -503,7 +530,11 @@ async fn permissions_and_hooks_enforce_precedence_and_append_post_notes() {
         )
         .await;
     assert!(block_res.is_error);
-    assert!(block_res.output.contains("blocked by PreToolUse hook: glob forbidden"));
+    assert!(
+        block_res
+            .output
+            .contains("blocked by PreToolUse hook: glob forbidden")
+    );
 
     // 3. PreToolUse ask: escalated to approver (denied under non-interactive Safe mode).
     let ask_res = orch
@@ -605,7 +636,10 @@ async fn cancellation_mid_llm_call_saves_snapshot_and_warns() {
     let snap = SessionSnapshot::load(dir.path(), &sid).expect("saved snapshot");
     assert_eq!(snap.goal, "Long task");
     assert_eq!(snap.phase, Phase::Failed);
-    assert_eq!(snap.prefix_sha256.as_deref(), Some(orch.ctx.prefix.sha256.as_str()));
+    assert_eq!(
+        snap.prefix_sha256.as_deref(),
+        Some(orch.ctx.prefix.sha256.as_str())
+    );
 }
 
 #[tokio::test]
@@ -670,7 +704,11 @@ async fn plan_review_policy_gates_exit_plan_mode_and_resume_preserves_state() {
     .expect("create");
     let out = orch.run_task("Build feature", None).await.expect("run");
     assert_eq!(out.final_phase, Phase::Done);
-    assert!(orch.session_dir.join("artifacts/implementation_plan.md").is_file());
+    assert!(
+        orch.session_dir
+            .join("artifacts/implementation_plan.md")
+            .is_file()
+    );
     assert!(
         orch.ctx
             .turns()
@@ -710,11 +748,7 @@ async fn plan_review_policy_gates_exit_plan_mode_and_resume_preserves_state() {
 #[tokio::test]
 async fn bound_output_spills_to_obs_dir_and_swarm_filters_worker_done() {
     let dir = tempdir().expect("tempdir");
-    init_temp_git_repo_with_files(
-        dir.path(),
-        &[("big.txt", &"line-of-text\n".repeat(400))],
-    )
-    .await;
+    init_temp_git_repo_with_files(dir.path(), &[("big.txt", &"line-of-text\n".repeat(400))]).await;
 
     let mut cfg = Config {
         skip_preflight: true,
@@ -722,9 +756,14 @@ async fn bound_output_spills_to_obs_dir_and_swarm_filters_worker_done() {
     };
     cfg.context_budget.max_tool_output_chars = 1024;
     let approver = Arc::new(StaticTestApprover { allow_tier3: false });
-    let orch = Orchestrator::create(cfg, dir.path(), Arc::clone(&approver) as _, OrchestratorOptions::default())
-        .await
-        .expect("create");
+    let orch = Orchestrator::create(
+        cfg,
+        dir.path(),
+        Arc::clone(&approver) as _,
+        OrchestratorOptions::default(),
+    )
+    .await
+    .expect("create");
     let read = orch
         .executor
         .execute(
@@ -810,7 +849,10 @@ async fn bound_output_spills_to_obs_dir_and_swarm_filters_worker_done() {
             _ => {}
         }
     }
-    assert!(!leaked_done, "worker UiEvent::Done leaked onto coordinator stream");
+    assert!(
+        !leaked_done,
+        "worker UiEvent::Done leaked onto coordinator stream"
+    );
     assert!(saw_notification);
 }
 
@@ -844,18 +886,25 @@ blocked_localhost_ports = [11434, 8000]
     .unwrap();
     let mut cfg = Config::load_with_discovery(None, &wt).expect("discover");
     assert!(cfg.sandbox_require_isolation);
-    assert_eq!(cfg.orchestrator.plan_review_policy, PlanReviewPolicy::RequestReview);
+    assert_eq!(
+        cfg.orchestrator.plan_review_policy,
+        PlanReviewPolicy::RequestReview
+    );
     assert_eq!(cfg.planner.cache_prompt, Some(true));
     assert_eq!(cfg.executor.keep_alive.as_deref(), Some("5m"));
     assert_eq!(cfg.egress.blocked_localhost_ports, vec![11434, 8000]);
 
-    cfg.apply_set("orchestrator.plan_review_policy=always_proceed").unwrap();
+    cfg.apply_set("orchestrator.plan_review_policy=always_proceed")
+        .unwrap();
     cfg.apply_set("sandbox_require_isolation=false").unwrap();
     cfg.apply_set("planner.native_tools=true").unwrap();
     cfg.apply_set("executor.native_tools=true").unwrap();
     cfg.apply_set("planner.cache_prompt=false").unwrap();
     cfg.apply_set("executor.keep_alive=10m").unwrap();
-    assert_eq!(cfg.orchestrator.plan_review_policy, PlanReviewPolicy::AlwaysProceed);
+    assert_eq!(
+        cfg.orchestrator.plan_review_policy,
+        PlanReviewPolicy::AlwaysProceed
+    );
     assert!(!cfg.sandbox_require_isolation);
     assert!(cfg.planner.native_tools && cfg.executor.native_tools);
     assert_eq!(cfg.planner.cache_prompt, Some(false));

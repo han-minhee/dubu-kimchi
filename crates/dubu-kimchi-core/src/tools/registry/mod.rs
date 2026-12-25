@@ -240,12 +240,20 @@ impl ToolExecutor {
                 "subject": subject,
             });
             let pre_outcome = runner
-                .run(HookEvent::PreToolUse, Some(&call.name), &payload, &self.worktree)
+                .run(
+                    HookEvent::PreToolUse,
+                    Some(&call.name),
+                    &payload,
+                    &self.worktree,
+                )
                 .await;
             match pre_outcome.decision {
                 HookDecision::Block(reason) => {
                     return ToolExecutionResult {
-                        output: format!("Tool `{}` blocked by PreToolUse hook: {reason}", call.name),
+                        output: format!(
+                            "Tool `{}` blocked by PreToolUse hook: {reason}",
+                            call.name
+                        ),
                         target_hint: (!subject.is_empty()).then_some(subject),
                         is_error: true,
                         is_edit_rejection: call.name == "fs_edit",
@@ -385,7 +393,12 @@ impl ToolExecutor {
                 "target_hint": result.target_hint,
             });
             let post_outcome = runner
-                .run(HookEvent::PostToolUse, Some(&call.name), &payload, &self.worktree)
+                .run(
+                    HookEvent::PostToolUse,
+                    Some(&call.name),
+                    &payload,
+                    &self.worktree,
+                )
                 .await;
             if !post_outcome.notes.is_empty() {
                 let joined = post_outcome.notes.join("\n");
@@ -395,7 +408,9 @@ impl ToolExecutor {
                     if !result.output.ends_with('\n') && !result.output.is_empty() {
                         result.output.push('\n');
                     }
-                    result.output.push_str(&format!("\n[PostToolUse hook note]\n{bounded}"));
+                    result
+                        .output
+                        .push_str(&format!("\n[PostToolUse hook note]\n{bounded}"));
                 }
             }
         }
@@ -1336,12 +1351,9 @@ impl ToolExecutor {
 
         let omitted = tail_start.saturating_sub(head_end);
         let total_bytes = s.len();
-        let spilled_note = self.spill_tool_output(&s).map(|path| {
-            format!(
-                "; full output saved to {}",
-                display_path_slash(&path)
-            )
-        });
+        let spilled_note = self
+            .spill_tool_output(&s)
+            .map(|path| format!("; full output saved to {}", display_path_slash(&path)));
         format!(
             "{}\n...[omitted {omitted} chars ({total_bytes} bytes total){}]...\n{}",
             &s[..head_end],
@@ -1354,10 +1366,10 @@ impl ToolExecutor {
         let session_dir = self.session_dir.as_ref()?;
         let obs_dir = session_dir.join("obs");
         std::fs::create_dir_all(&obs_dir).ok()?;
-        let mut seq = self
-            .obs_spill_seq
-            .as_ref()
-            .map_or_else(|| next_tool_spill_seq(&obs_dir), |a| a.fetch_add(1, Ordering::Relaxed));
+        let mut seq = self.obs_spill_seq.as_ref().map_or_else(
+            || next_tool_spill_seq(&obs_dir),
+            |a| a.fetch_add(1, Ordering::Relaxed),
+        );
         loop {
             let candidate = obs_dir.join(format!("tool-{seq}.txt"));
             if !candidate.exists() {
@@ -1384,7 +1396,9 @@ fn next_tool_spill_seq(obs_dir: &Path) -> usize {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if let Some(rest) = name_str.strip_prefix("tool-").and_then(|s| s.strip_suffix(".txt"))
+        if let Some(rest) = name_str
+            .strip_prefix("tool-")
+            .and_then(|s| s.strip_suffix(".txt"))
             && let Ok(n) = rest.parse::<usize>()
         {
             max_n = max_n.max(n);

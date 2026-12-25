@@ -621,7 +621,9 @@ impl TuiApp {
         let (inner_w, inner_h) = crate::tui::ui::chat_inner_size(self);
         let lines = crate::tui::ui::build_chat_lines(self);
         let total = crate::tui::ui::estimate_wrapped_lines(&lines, inner_w);
-        total.saturating_sub(inner_h as usize).min(u16::MAX as usize) as u16
+        total
+            .saturating_sub(inner_h as usize)
+            .min(u16::MAX as usize) as u16
     }
 
     pub fn scroll_chat_up(&mut self, amount: u16) {
@@ -767,12 +769,7 @@ impl TuiApp {
         self.auto_scroll = true;
     }
 
-    pub fn apply_diff_response(
-        &mut self,
-        diff: String,
-        files: Vec<String>,
-        staged: bool,
-    ) {
+    pub fn apply_diff_response(&mut self, diff: String, files: Vec<String>, staged: bool) {
         self.diff_text = diff;
         self.diff_files = files;
         self.diff_staged = staged;
@@ -916,9 +913,8 @@ impl TuiApp {
                         if target_ctx > 0 {
                             self.target_context_tokens = target_ctx as usize;
                         }
-                        let mut body = format!(
-                            "backend={backend} model={model} target_ctx={target_ctx}"
-                        );
+                        let mut body =
+                            format!("backend={backend} model={model} target_ctx={target_ctx}");
                         if let Some(warnings) = data["warnings"].as_array() {
                             for w in warnings.iter().filter_map(|v| v.as_str()) {
                                 body.push_str(&format!("\nwarn: {w}"));
@@ -1173,9 +1169,9 @@ impl TuiApp {
                 query: before[1..].to_owned(),
             });
         }
-        let tok_byte_start = before
-            .rfind(char::is_whitespace)
-            .map_or(0, |idx| idx + before[idx..].chars().next().map_or(1, char::len_utf8));
+        let tok_byte_start = before.rfind(char::is_whitespace).map_or(0, |idx| {
+            idx + before[idx..].chars().next().map_or(1, char::len_utf8)
+        });
         let token = &before[tok_byte_start..];
         if let Some(query) = token.strip_prefix('@') {
             return Some(CompletionToken {
@@ -1383,9 +1379,7 @@ impl TuiApp {
                 break;
             }
         }
-        let start_b = chars
-            .last()
-            .map_or(0, |(idx, ch)| *idx + ch.len_utf8());
+        let start_b = chars.last().map_or(0, |(idx, ch)| *idx + ch.len_utf8());
         let new_cursor = self.composer[..start_b].chars().count();
         self.composer.drain(start_b..end_b);
         self.composer_cursor = new_cursor;
@@ -1412,9 +1406,7 @@ impl TuiApp {
                 break;
             }
         }
-        let start_b = chars
-            .last()
-            .map_or(0, |(idx, ch)| *idx + ch.len_utf8());
+        let start_b = chars.last().map_or(0, |(idx, ch)| *idx + ch.len_utf8());
         self.composer_cursor = self.composer[..start_b].chars().count();
     }
 
@@ -1551,7 +1543,12 @@ impl TuiApp {
         }
     }
 
-    fn execute_palette_entry(&mut self, id: &str, label: &str, insert_only: bool) -> Option<TuiAction> {
+    fn execute_palette_entry(
+        &mut self,
+        id: &str,
+        label: &str,
+        insert_only: bool,
+    ) -> Option<TuiAction> {
         match id {
             "ui:thinking" => {
                 self.show_thinking = !self.show_thinking;
@@ -1588,11 +1585,13 @@ impl TuiApp {
             "ui:diff" => {
                 self.aux_tab = AuxTab::Diff;
                 self.show_aux = Some(true);
-                self.active_session_id.as_ref().map(|sid| TuiAction::LoadDiff {
-                    session_id: sid.clone(),
-                    path: None,
-                    staged: self.diff_staged,
-                })
+                self.active_session_id
+                    .as_ref()
+                    .map(|sid| TuiAction::LoadDiff {
+                        session_id: sid.clone(),
+                        path: None,
+                        staged: self.diff_staged,
+                    })
             }
             "ui:effort" => Some(TuiAction::CycleThinking),
             "ui:mode" => Some(TuiAction::CyclePermissionMode),
@@ -1730,7 +1729,10 @@ impl TuiApp {
             });
         }
         if prompt == "/thinking" {
-            self.push_system("Thinking", format!("Current: {}", self.thinking_effort.as_str()));
+            self.push_system(
+                "Thinking",
+                format!("Current: {}", self.thinking_effort.as_str()),
+            );
             return None;
         }
         if let Some(arg) = prompt.strip_prefix("/thinking ") {
@@ -1846,7 +1848,11 @@ impl TuiApp {
             };
             let mut staged = false;
             let mut path = None;
-            for tok in prompt.strip_prefix("/diff").unwrap_or("").split_whitespace() {
+            for tok in prompt
+                .strip_prefix("/diff")
+                .unwrap_or("")
+                .split_whitespace()
+            {
                 if tok == "--staged" {
                     staged = true;
                 } else {
@@ -2042,11 +2048,12 @@ impl TuiApp {
 
         // Handle CommandPalette separately so `palette_items(&self, ...)` never conflicts with `&mut self.active_modal`.
         if matches!(self.active_modal, ActiveModal::CommandPalette { .. }) {
-            let query_for_count = if let ActiveModal::CommandPalette { query, .. } = &self.active_modal {
-                query.clone()
-            } else {
-                String::new()
-            };
+            let query_for_count =
+                if let ActiveModal::CommandPalette { query, .. } = &self.active_modal {
+                    query.clone()
+                } else {
+                    String::new()
+                };
             let item_count = self.palette_items(&query_for_count).len();
             let (q_exec, cur_idx) = if let ActiveModal::CommandPalette {
                 query,
@@ -2336,9 +2343,7 @@ impl TuiApp {
                             }
                         }
                         KeyCode::Char(' ') if q.is_multi_select => {
-                            if *option_idx < q.options.len()
-                                && !selected_multi.remove(option_idx)
-                            {
+                            if *option_idx < q.options.len() && !selected_multi.remove(option_idx) {
                                 selected_multi.insert(*option_idx);
                             }
                         }
@@ -2445,11 +2450,14 @@ impl TuiApp {
             KeyCode::Char('4') if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.aux_tab = AuxTab::Diff;
                 self.show_aux = Some(true);
-                return self.active_session_id.as_ref().map(|sid| TuiAction::LoadDiff {
-                    session_id: sid.clone(),
-                    path: None,
-                    staged: self.diff_staged,
-                });
+                return self
+                    .active_session_id
+                    .as_ref()
+                    .map(|sid| TuiAction::LoadDiff {
+                        session_id: sid.clone(),
+                        path: None,
+                        staged: self.diff_staged,
+                    });
             }
             KeyCode::BackTab => {
                 let sb = self.effective_show_sidebar(self.last_width);
@@ -2644,11 +2652,14 @@ impl TuiApp {
                 }
                 KeyCode::Char('4') => {
                     self.aux_tab = AuxTab::Diff;
-                    return self.active_session_id.as_ref().map(|sid| TuiAction::LoadDiff {
-                        session_id: sid.clone(),
-                        path: None,
-                        staged: self.diff_staged,
-                    });
+                    return self
+                        .active_session_id
+                        .as_ref()
+                        .map(|sid| TuiAction::LoadDiff {
+                            session_id: sid.clone(),
+                            path: None,
+                            staged: self.diff_staged,
+                        });
                 }
                 KeyCode::Up => match self.aux_tab {
                     AuxTab::Activity => {
@@ -2684,18 +2695,24 @@ impl TuiApp {
                 }
                 KeyCode::Char('s') if self.aux_tab == AuxTab::Diff => {
                     self.diff_staged = !self.diff_staged;
-                    return self.active_session_id.as_ref().map(|sid| TuiAction::LoadDiff {
-                        session_id: sid.clone(),
-                        path: None,
-                        staged: self.diff_staged,
-                    });
+                    return self
+                        .active_session_id
+                        .as_ref()
+                        .map(|sid| TuiAction::LoadDiff {
+                            session_id: sid.clone(),
+                            path: None,
+                            staged: self.diff_staged,
+                        });
                 }
                 KeyCode::Char('r') if self.aux_tab == AuxTab::Diff => {
-                    return self.active_session_id.as_ref().map(|sid| TuiAction::LoadDiff {
-                        session_id: sid.clone(),
-                        path: None,
-                        staged: self.diff_staged,
-                    });
+                    return self
+                        .active_session_id
+                        .as_ref()
+                        .map(|sid| TuiAction::LoadDiff {
+                            session_id: sid.clone(),
+                            path: None,
+                            staged: self.diff_staged,
+                        });
                 }
                 KeyCode::Char('k') if self.aux_tab == AuxTab::Activity => {
                     if let (Some(sid), Some(t)) = (
@@ -3164,7 +3181,10 @@ mod tests {
         assert!(file_items[0].insert_text.contains("app.rs"));
         assert_eq!(app.take_file_query(), Some("app".to_owned()));
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert!(app.composer.contains("@crates/dubu-kimchi-cli/src/tui/app.rs "));
+        assert!(
+            app.composer
+                .contains("@crates/dubu-kimchi-cli/src/tui/app.rs ")
+        );
 
         app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
         assert!(matches!(
