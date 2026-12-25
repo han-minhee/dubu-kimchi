@@ -485,47 +485,9 @@ impl ApiLimitTracker {
         timeout: Duration,
     ) -> Result<RateLimitPermit> {
         let deadline = Instant::now() + timeout;
-        let (shared_sem, role_sem) = {
-            let mut pacer = self.pacer.lock().await;
-            let shared_sem = pacer.shared_sem.clone();
-            let role_sem = endpoint.limits.max_concurrency.filter(|&c| c > 0).map(|c| {
-                let entry = pacer
-                    .role_sems
-                    .entry(role.to_owned())
-                    .or_insert_with(|| (c, Arc::new(Semaphore::new(c))));
-                if entry.0 != c {
-                    *entry = (c, Arc::new(Semaphore::new(c)));
-                }
-                Arc::clone(&entry.1)
-            });
-            (shared_sem, role_sem)
-        };
 
-        let shared_permit = match shared_sem {
-            Some(sem) => {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                let permit = tokio::time::timeout(rem, sem.acquire_owned())
-                    .await
-                    .map_err(|_| anyhow::anyhow!("timed out waiting for shared API concurrency"))?
-                    .map_err(|_| anyhow::anyhow!("shared concurrency semaphore closed"))?;
-                Some(permit)
-            }
-            None => None,
-        };
-
-        let role_permit = match role_sem {
-            Some(sem) => {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                let permit = tokio::time::timeout(rem, sem.acquire_owned())
-                    .await
-                    .map_err(|_| anyhow::anyhow!("timed out waiting for {role} API concurrency"))?
-                    .map_err(|_| anyhow::anyhow!("{role} concurrency semaphore closed"))?;
-                Some(permit)
-            }
-            None => None,
-        };
-
-        // Enforce RPM and min_delay_ms sliding windows.
+        // Enforce RPM and min_delay_ms sliding windows *before* taking concurrency slots so
+        // pacing sleeps never starve other roles or requests.
         loop {
             let sleep_dur = {
                 let mut pacer = self.pacer.lock().await;
@@ -588,6 +550,46 @@ impl ApiLimitTracker {
             }
             tokio::time::sleep(wait).await;
         }
+
+        let (shared_sem, role_sem) = {
+            let mut pacer = self.pacer.lock().await;
+            let shared_sem = pacer.shared_sem.clone();
+            let role_sem = endpoint.limits.max_concurrency.filter(|&c| c > 0).map(|c| {
+                let entry = pacer
+                    .role_sems
+                    .entry(role.to_owned())
+                    .or_insert_with(|| (c, Arc::new(Semaphore::new(c))));
+                if entry.0 != c {
+                    *entry = (c, Arc::new(Semaphore::new(c)));
+                }
+                Arc::clone(&entry.1)
+            });
+            (shared_sem, role_sem)
+        };
+
+        let shared_permit = match shared_sem {
+            Some(sem) => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let permit = tokio::time::timeout(rem, sem.acquire_owned())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out waiting for shared API concurrency"))?
+                    .map_err(|_| anyhow::anyhow!("shared concurrency semaphore closed"))?;
+                Some(permit)
+            }
+            None => None,
+        };
+
+        let role_permit = match role_sem {
+            Some(sem) => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let permit = tokio::time::timeout(rem, sem.acquire_owned())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out waiting for {role} API concurrency"))?
+                    .map_err(|_| anyhow::anyhow!("{role} concurrency semaphore closed"))?;
+                Some(permit)
+            }
+            None => None,
+        };
 
         Ok(RateLimitPermit {
             _shared: shared_permit,
@@ -891,5 +893,52 @@ mod tests {
             .await
             .unwrap();
         assert!(started.elapsed() >= Duration::from_millis(45));
+    }
+
+    #[tokio::test]
+    async fn pacing_sleep_does_not_hold_concurrency_semaphore_slots() {
+        let dir = tempdir().unwrap();
+        let tracker = ApiLimitTracker::new(
+            ApiLimitsConfig {
+                shared_max_concurrency: Some(1),
+                ..ApiLimitsConfig::default()
+            },
+            dir.path(),
+        );
+        let mut ep_paced = EndpointSpec::default();
+        ep_paced.limits.min_delay_ms = Some(200);
+        let ep_fast = EndpointSpec::default();
+
+        // Prime pacing window for role "slow", then release concurrency immediately.
+        let p0 = tracker
+            .acquire_permit("slow", &ep_paced, Duration::from_secs(1))
+            .await
+            .unwrap();
+        drop(p0);
+
+        let tracker_bg = Arc::clone(&tracker);
+        let slow_task = tokio::spawn(async move {
+            let started = Instant::now();
+            let permit = tracker_bg
+                .acquire_permit("slow", &ep_paced, Duration::from_secs(2))
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            drop(permit);
+            elapsed
+        });
+
+        // Give slow_task time to enter its pacing sleep.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Role "fast" must acquire the single shared concurrency slot without waiting for "slow".
+        let fast_permit = tracker
+            .acquire_permit("fast", &ep_fast, Duration::from_millis(60))
+            .await
+            .expect("shared concurrency slot must remain free during pacing sleep");
+        drop(fast_permit);
+
+        let slow_elapsed = slow_task.await.unwrap();
+        assert!(slow_elapsed >= Duration::from_millis(150));
     }
 }

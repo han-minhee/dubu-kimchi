@@ -33,6 +33,18 @@
       --warn-dark: #d29922;
       --err-light: #b91c1c;
       --err-dark: #ff7b72;
+      --diff-add-bg-light: #dcfce7;
+      --diff-add-bg-dark: #122d1b;
+      --diff-add-fg-light: #14532d;
+      --diff-add-fg-dark: #7ee787;
+      --diff-del-bg-light: #fee2e2;
+      --diff-del-bg-dark: #36171a;
+      --diff-del-fg-light: #7f1d1d;
+      --diff-del-fg-dark: #ffa198;
+      --diff-hunk-bg-light: #dbeafe;
+      --diff-hunk-bg-dark: #142238;
+      --diff-hunk-fg-light: #1e3a8a;
+      --diff-hunk-fg-dark: #79c0ff;
 
       --bg-canvas: var(--bg-canvas-light);
       --bg-panel: var(--bg-panel-light);
@@ -47,6 +59,12 @@
       --ok: var(--ok-light);
       --warn: var(--warn-light);
       --err: var(--err-light);
+      --diff-add-bg: var(--diff-add-bg-light);
+      --diff-add-fg: var(--diff-add-fg-light);
+      --diff-del-bg: var(--diff-del-bg-light);
+      --diff-del-fg: var(--diff-del-fg-light);
+      --diff-hunk-bg: var(--diff-hunk-bg-light);
+      --diff-hunk-fg: var(--diff-hunk-fg-light);
 
       color-scheme: light dark;
       accent-color: var(--accent);
@@ -70,6 +88,12 @@
         --ok: var(--ok-dark);
         --warn: var(--warn-dark);
         --err: var(--err-dark);
+        --diff-add-bg: var(--diff-add-bg-dark);
+        --diff-add-fg: var(--diff-add-fg-dark);
+        --diff-del-bg: var(--diff-del-bg-dark);
+        --diff-del-fg: var(--diff-del-fg-dark);
+        --diff-hunk-bg: var(--diff-hunk-bg-dark);
+        --diff-hunk-fg: var(--diff-hunk-fg-dark);
       }
     }
 
@@ -88,6 +112,12 @@
         --ok: light-dark(var(--ok-light), var(--ok-dark));
         --warn: light-dark(var(--warn-light), var(--warn-dark));
         --err: light-dark(var(--err-light), var(--err-dark));
+        --diff-add-bg: light-dark(var(--diff-add-bg-light), var(--diff-add-bg-dark));
+        --diff-add-fg: light-dark(var(--diff-add-fg-light), var(--diff-add-fg-dark));
+        --diff-del-bg: light-dark(var(--diff-del-bg-light), var(--diff-del-bg-dark));
+        --diff-del-fg: light-dark(var(--diff-del-fg-light), var(--diff-del-fg-dark));
+        --diff-hunk-bg: light-dark(var(--diff-hunk-bg-light), var(--diff-hunk-bg-dark));
+        --diff-hunk-fg: light-dark(var(--diff-hunk-fg-light), var(--diff-hunk-fg-dark));
       }
     }
 
@@ -144,7 +174,7 @@
       font-size: 0.8125rem;
     }
 
-    .tabular-nums, .badge, .session-meta, .kv-grid {
+    .tabular-nums, .badge, .session-meta, .kv-grid, .ctx-label {
       font-variant-numeric: tabular-nums;
     }
 
@@ -183,7 +213,7 @@
       max-width: 100%;
     }
 
-    button, select, input[type="text"], input[type="password"], textarea {
+    button, select, input[type="text"], input[type="search"], input[type="password"], textarea {
       border: 1px solid var(--border-control);
     }
 
@@ -191,7 +221,7 @@
       cursor: pointer;
       background: var(--bg-elev);
       border-radius: 6px;
-      padding: 0.4375rem 0.75rem;
+      padding: 0.375rem 0.6875rem;
       min-height: 36px;
       display: inline-flex;
       align-items: center;
@@ -201,8 +231,19 @@
       -webkit-tap-highlight-color: transparent;
     }
 
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    button.compact-btn {
+      min-height: 30px;
+      padding: 0.1875rem 0.5rem;
+      font-size: 0.75rem;
+    }
+
     @media (prefers-reduced-motion: no-preference) {
-      button, select, input, textarea, .session-item, a {
+      button, select, input, textarea, .session-item, a, .ac-item {
         transition: border-color 150ms ease-out, background-color 150ms ease-out, color 150ms ease-out, transform 150ms ease-out;
       }
       button:not(:disabled):active {
@@ -220,7 +261,9 @@
     @media (hover: hover) {
       button:not(:disabled):hover { border-color: var(--accent); }
       .session-item:hover { border-color: var(--accent); }
-      details.thinking-box summary:hover { color: var(--text-primary); }
+      details.thinking-box summary:hover, details.tool-card summary:hover { color: var(--text-primary); }
+      .diff-file-btn:hover { border-color: var(--accent); }
+      .ac-item:hover { background: var(--bg-elev); }
       a:hover { text-decoration-thickness: 2px; }
     }
 
@@ -242,6 +285,7 @@
       border-color: var(--accent-solid);
       font-weight: 600;
     }
+
     button.danger {
       border-color: var(--err);
       color: var(--err);
@@ -308,7 +352,7 @@
 
     .workspace-grid {
       display: grid;
-      grid-template-columns: minmax(220px, 260px) minmax(0, 1fr) minmax(260px, 340px);
+      grid-template-columns: minmax(220px, 270px) minmax(0, 1fr) minmax(280px, 360px);
       min-height: 0;
     }
 
@@ -341,6 +385,19 @@
     .section-hdr h2 {
       font-size: 0.75rem;
       font-weight: 700;
+    }
+
+    .session-search-wrap {
+      padding: 0.5rem 0.625rem 0;
+    }
+
+    .session-search-wrap input {
+      width: 100%;
+      background: var(--bg-elev);
+      border-radius: 6px;
+      padding: 0.375rem 0.5rem;
+      min-height: 34px;
+      font-size: 0.8125rem;
     }
 
     .scroller {
@@ -401,6 +458,7 @@
     .ctrl-row > .mono {
       overflow-wrap: anywhere;
       min-width: 0;
+      text-align: end;
     }
 
     select {
@@ -416,6 +474,7 @@
       min-height: 0;
       min-width: 0;
       background: var(--bg-canvas);
+      position: relative;
     }
 
     .focus-bar {
@@ -425,14 +484,38 @@
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 0.5rem 0.625rem;
+      gap: 0.375rem 0.5rem;
       font-size: 0.8125rem;
     }
 
     #focus-text {
-      flex: 1 1 140px;
+      flex: 1 1 150px;
       min-width: 0;
       overflow-wrap: anywhere;
+    }
+
+    .ctx-meter-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.375rem;
+      font-size: 0.75rem;
+      color: var(--text-muted);
+    }
+
+    progress#ctx-meter {
+      width: 68px;
+      height: 8px;
+      accent-color: var(--accent);
+    }
+
+    .session-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.375rem;
+      padding: 0.375rem 0.875rem;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
     }
 
     .chat-feed {
@@ -443,6 +526,19 @@
       flex-direction: column;
       gap: 0.625rem;
       min-height: 120px;
+    }
+
+    .jump-latest-btn {
+      position: absolute;
+      inset-inline-end: 1.25rem;
+      inset-block-end: 7.25rem;
+      z-index: 15;
+      background: var(--accent-solid);
+      color: var(--accent-fg);
+      border-color: var(--accent-solid);
+      font-size: 0.75rem;
+      font-weight: 600;
+      box-shadow: 0 2px 10px rgb(0 0 0 / 0.25);
     }
 
     .empty-state {
@@ -458,7 +554,7 @@
       padding: 0.625rem 0.75rem;
       white-space: pre-wrap;
       overflow-wrap: anywhere;
-      max-width: 75ch;
+      max-width: 78ch;
     }
 
     .card.user {
@@ -466,20 +562,18 @@
     }
 
     .card.system {
-      border-inline-start: 3px solid var(--warn);
+      border-inline-start: 3px solid var(--accent);
       background: var(--bg-elev);
       font-size: 0.8125rem;
     }
 
-    .card.tool {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.75rem;
-      background: var(--bg-elev);
-      max-width: 100%;
+    .card.system.warn {
+      border-inline-start-color: var(--warn);
     }
 
-    .card.tool.err {
-      border-inline-start: 3px solid var(--err);
+    .card.system.err {
+      border-inline-start-color: var(--err);
+      color: var(--err);
     }
 
     .card.phase-divider {
@@ -493,21 +587,108 @@
       max-width: 100%;
     }
 
-    details.thinking-box {
+    details.thinking-box, details.tool-card {
       background: var(--bg-elev);
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 0.375rem 0.625rem;
-      color: var(--text-muted);
+      padding: 0.3125rem 0.625rem;
       font-size: 0.8125rem;
+      max-width: 100%;
     }
 
-    details.thinking-box summary {
+    details.thinking-box {
+      color: var(--text-muted);
+    }
+
+    details.tool-card {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.75rem;
+    }
+
+    details.tool-card.err {
+      border-inline-start: 3px solid var(--err);
+    }
+
+    details.tool-card.ok {
+      border-inline-start: 3px solid var(--ok);
+    }
+
+    details.tool-card.call {
+      border-inline-start: 3px solid var(--accent);
+    }
+
+    details.thinking-box summary, details.tool-card summary {
       cursor: pointer;
       font-weight: 600;
       min-height: 28px;
       display: flex;
       align-items: center;
+      gap: 0.5rem;
+      overflow-wrap: anywhere;
+    }
+
+    .tool-summary-preview {
+      color: var(--text-muted);
+      font-weight: 400;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
+
+    .tool-body {
+      margin: 0.375rem 0 0.25rem;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      overflow-x: auto;
+      max-height: 360px;
+      overflow-y: auto;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.5rem;
+    }
+
+    .diff-view {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.75rem;
+      line-height: 1.45;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: auto;
+      max-height: 420px;
+      background: var(--bg-panel);
+      margin-top: 0.5rem;
+    }
+
+    .diff-line {
+      padding: 0 0.5rem;
+      white-space: pre;
+      min-width: max-content;
+    }
+
+    .diff-line.add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
+    .diff-line.del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
+    .diff-line.hunk { background: var(--diff-hunk-bg); color: var(--diff-hunk-fg); font-weight: 600; }
+    .diff-line.meta { color: var(--text-muted); font-weight: 600; }
+
+    .diff-file-btn {
+      width: 100%;
+      justify-content: flex-start;
+      text-align: start;
+      margin-bottom: 0.25rem;
+      padding: 0.3125rem 0.5rem;
+      min-height: 32px;
+      font-size: 0.75rem;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      overflow-wrap: anywhere;
+    }
+
+    .diff-file-btn.active {
+      border-color: var(--accent);
+      box-shadow: inset 3px 0 0 var(--accent);
     }
 
     .composer {
@@ -516,6 +697,10 @@
       padding: 0.625rem 0.875rem;
       display: grid;
       gap: 0.5rem;
+    }
+
+    .composer-input-wrap {
+      position: relative;
     }
 
     .composer textarea {
@@ -529,7 +714,50 @@
       padding: 0.5rem 0.625rem;
     }
 
-    .composer-actions, .composer-tools {
+    .autocomplete-popup {
+      position: absolute;
+      inset-inline: 0;
+      inset-block-end: calc(100% + 4px);
+      z-index: 30;
+      background: var(--bg-panel);
+      border: 1px solid var(--border-control);
+      border-radius: 8px;
+      max-height: 240px;
+      overflow-y: auto;
+      box-shadow: 0 6px 20px rgb(0 0 0 / 0.22);
+      padding: 0.25rem;
+    }
+
+    .ac-item {
+      width: 100%;
+      border: 1px solid transparent;
+      background: transparent;
+      border-radius: 5px;
+      padding: 0.375rem 0.5rem;
+      min-height: 32px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      text-align: start;
+      font-size: 0.8125rem;
+    }
+
+    .ac-item.selected, .ac-item[aria-selected="true"] {
+      background: var(--bg-elev);
+      border-color: var(--accent);
+    }
+
+    .ac-desc {
+      color: var(--text-muted);
+      font-size: 0.75rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 55%;
+    }
+
+    .composer-actions, .composer-tools, .composer-right {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -599,12 +827,24 @@
       border-radius: 6px;
     }
 
+    .artifact-preview {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.625rem;
+      max-height: 280px;
+      overflow: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      margin: 0.5rem 0;
+    }
+
     dialog {
       border: 1px solid var(--border);
       border-radius: 10px;
       background: var(--bg-panel);
       color: var(--text-primary);
-      max-width: 560px;
+      max-width: 620px;
       width: 92vw;
       padding: 1.125rem;
       overscroll-behavior: contain;
@@ -637,13 +877,19 @@
       min-height: 38px;
     }
 
+    .dialog-err {
+      color: var(--err);
+      font-size: 0.8125rem;
+      margin: 0.5rem 0 0;
+    }
+
     @media (min-width: 1021px) {
       .sidebar .scroller {
         min-height: 100px;
-        max-height: calc(100dvh - 260px);
+        max-height: calc(100dvh - 320px);
       }
       .chat-feed {
-        max-height: max(180px, calc(100dvh - 220px));
+        max-height: max(180px, calc(100dvh - 265px));
       }
       .aux-pane .scroller {
         min-height: 120px;
@@ -667,7 +913,7 @@
         border-inline-start: none;
         border-top: 1px solid var(--border);
         min-height: 240px;
-        max-height: 420px;
+        max-height: 460px;
       }
     }
 
@@ -728,6 +974,10 @@
         <h2>Sessions</h2>
         <button type="button" id="btn-new-session" class="primary"><span aria-hidden="true">+ </span>New session</button>
       </div>
+      <div class="session-search-wrap">
+        <label for="session-search" class="sr-only">Filter sessions</label>
+        <input type="search" id="session-search" placeholder="Filter sessions…" autocomplete="off">
+      </div>
       <nav id="session-list" class="scroller" aria-label="Session history"></nav>
       <div class="sidebar-controls">
         <div class="ctrl-row">
@@ -763,14 +1013,32 @@
       <h2 class="sr-only">Conversation</h2>
       <div class="focus-bar">
         <span id="phase-badge" class="badge">PLAN</span>
+        <span id="running-badge" class="badge ok" hidden>Running</span>
         <span id="focus-text">Idle — enter a task below</span>
+        <span id="tokens-badge" class="badge mono">0 in / 0 out</span>
+        <span id="cost-badge" class="badge mono">$0.00</span>
+        <span class="ctx-meter-wrap" title="Estimated context window usage">
+          <progress id="ctx-meter" max="100" value="0" aria-label="Context window usage"></progress>
+          <span id="ctx-label" class="ctx-label mono">0%</span>
+        </span>
         <span id="kv-badge" class="badge mono">KV: 0%</span>
         <span id="prefix-badge" class="badge ok mono">Prefix OK</span>
       </div>
+      <div class="session-toolbar" aria-label="Session actions">
+        <button type="button" id="btn-undo" class="compact-btn" disabled title="Undo last checkpointed turn">Undo</button>
+        <button type="button" id="btn-redo" class="compact-btn" disabled title="Redo undone file changes">Redo</button>
+        <button type="button" id="btn-fork" class="compact-btn" disabled title="Fork this session">Fork</button>
+        <button type="button" id="btn-export" class="compact-btn" disabled title="Export session as Markdown">Export MD</button>
+        <button type="button" id="btn-delete-session" class="compact-btn danger" disabled title="Delete this session">Delete</button>
+      </div>
       <div id="chat-feed" class="chat-feed scroller" role="log" aria-label="Conversation feed"></div>
+      <button type="button" id="btn-jump-latest" class="jump-latest-btn" hidden>Jump to latest</button>
       <form id="composer-form" class="composer">
         <label for="prompt-input" class="sr-only">Task prompt</label>
-        <textarea id="prompt-input" placeholder="Describe a task, ask a question, or send a mid-execution instruction… (Enter to send, Shift+Enter for newline)"></textarea>
+        <div class="composer-input-wrap">
+          <div id="autocomplete-popup" class="autocomplete-popup" role="listbox" aria-label="Command and file suggestions" hidden></div>
+          <textarea id="prompt-input" placeholder="Describe a task, use / for commands or @ for files… (Enter to send, Shift+Enter for newline)"></textarea>
+        </div>
         <div class="composer-actions">
           <div class="composer-tools">
             <label class="check-label">
@@ -779,10 +1047,12 @@
             <button type="button" id="btn-compact">Compact</button>
             <label class="check-label"><input type="checkbox" id="research-mode"> Deep Research</label>
             <label id="review-option" class="check-label" hidden><input type="checkbox" id="review-plan"> Review plan</label>
-            <button type="button" id="stop-research" hidden>Stop research</button>
             <button type="button" id="btn-open-swarm" aria-label="/swarm subtasks">/swarm</button>
           </div>
-          <button type="submit" class="primary">Send</button>
+          <div class="composer-right">
+            <button type="button" id="btn-stop-run" class="danger" hidden>Stop</button>
+            <button type="submit" id="btn-send" class="primary">Send</button>
+          </div>
         </div>
       </form>
     </main>
@@ -806,21 +1076,29 @@
     <form method="dialog" id="auth-form">
       <label for="auth-token-input" class="sr-only">Bearer token</label>
       <input id="auth-token-input" class="field-input mono" type="password" autocomplete="current-password" placeholder="Token" autofocus>
+      <p id="auth-error" class="dialog-err" role="alert" hidden></p>
       <div class="dialog-actions">
-        <button type="submit" value="cancel">Cancel</button>
+        <button type="button" id="btn-auth-cancel">Cancel</button>
         <button type="submit" value="login" class="primary">Authenticate</button>
       </div>
     </form>
   </dialog>
 
   <dialog id="approval-dialog" aria-labelledby="approval-title">
-    <h2 id="approval-title">Privileged Action Approval</h2>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap;">
+      <h2 id="approval-title">Action Approval</h2>
+      <span id="approval-tier" class="badge warn mono">tier</span>
+    </div>
     <p id="approval-summary" class="mono" style="background:var(--bg-elev);padding:8px;border-radius:6px;overflow-wrap:anywhere;"></p>
     <p id="approval-reasons" style="color:var(--warn);font-size:0.8125rem;"></p>
-    <form method="dialog">
+    <form method="dialog" id="approval-form">
+      <label for="approval-pattern-input" style="font-size:0.8125rem;color:var(--text-muted);">Pattern for &ldquo;Always allow&rdquo; (persisted in <code>permissions.local.toml</code>):</label>
+      <input id="approval-pattern-input" class="field-input mono" type="text" placeholder="Optional prefix or glob pattern">
       <div class="dialog-actions">
-        <button type="submit" value="deny" autofocus>Deny</button>
-        <button type="submit" value="allow" class="primary">Allow</button>
+        <button type="submit" value="deny" class="danger" autofocus>Deny</button>
+        <button type="submit" value="allow_once">Allow once</button>
+        <button type="submit" value="allow_session">Allow session</button>
+        <button type="submit" value="allow_persist" class="primary">Always allow</button>
       </div>
     </form>
   </dialog>
@@ -830,6 +1108,7 @@
     <form method="dialog" id="question-form">
       <div id="question-fields"></div>
       <div class="dialog-actions">
+        <button type="button" id="btn-question-cancel">Cancel</button>
         <button type="submit" value="submit" class="primary">Submit Answers</button>
       </div>
     </form>
@@ -837,10 +1116,11 @@
 
   <dialog id="artifact-dialog" aria-labelledby="artifact-title">
     <h2 id="artifact-title">Artifact Feedback Requested</h2>
-    <p id="artifact-review-meta" style="color:var(--text-muted);overflow-wrap:anywhere;"></p>
+    <p id="artifact-review-meta" style="color:var(--text-muted);overflow-wrap:anywhere;margin:0.375rem 0;"></p>
+    <pre id="artifact-preview" class="artifact-preview scroller mono" hidden></pre>
     <form method="dialog">
       <label for="artifact-feedback-input" class="sr-only">Artifact feedback</label>
-      <textarea id="artifact-feedback-input" class="field-input" rows="3" placeholder="Optional feedback (leave empty to proceed)…"></textarea>
+      <textarea id="artifact-feedback-input" class="field-input" rows="3" placeholder="Optional feedback (Esc cancels review without approving)…"></textarea>
       <div class="dialog-actions">
         <button type="submit" value="feedback">Send Feedback</button>
         <button type="submit" value="proceed" class="primary" autofocus>Proceed</button>
@@ -855,8 +1135,19 @@
       <label for="swarm-tasks-input" class="sr-only">Swarm subtask prompts</label>
       <textarea id="swarm-tasks-input" class="field-input" rows="5" placeholder="Audit crate A for unwrap() calls&#10;Add unit tests for parser"></textarea>
       <div class="dialog-actions">
-        <button type="submit" value="cancel">Cancel</button>
+        <button type="button" id="btn-swarm-cancel">Cancel</button>
         <button type="submit" value="run" class="primary">Launch Swarm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="delete-dialog" aria-labelledby="delete-title">
+    <h2 id="delete-title">Delete Session</h2>
+    <p id="delete-summary" style="color:var(--text-muted);overflow-wrap:anywhere;"></p>
+    <form method="dialog">
+      <div class="dialog-actions">
+        <button type="button" id="btn-delete-cancel">Cancel</button>
+        <button type="submit" value="confirm" class="danger">Delete permanently</button>
       </div>
     </form>
   </dialog>
@@ -865,6 +1156,7 @@
     const state = {
       sessionId: null,
       sessions: [],
+      sessionQuery: '',
       status: null,
       activeTab: 'steps',
       steps: [],
@@ -872,12 +1164,31 @@
       subagents: [],
       board: [],
       artifacts: [],
+      checkpoints: [],
       selectedArtifactContent: null,
       stats: null,
+      estimatedCtxTokens: 0,
+      targetCtxTokens: 0,
+      isRunning: false,
+      isResearch: false,
+      pendingNewSession: false,
+      selectedDiffPath: null,
+      diffStaged: false,
+      activeDiffText: null,
+      diffs: new Map(),
+      commands: [],
+      acItems: [],
+      acIndex: 0,
+      acMode: null,
+      acStart: 0,
+      acEnd: 0,
       streamThinkEl: null,
       streamTextEl: null,
       pendingQueue: [],
       activePrompt: null,
+      activeDialogId: null,
+      closingRemotely: false,
+      hadDisconnect: false,
     };
 
     const el = (id) => document.getElementById(id);
@@ -904,6 +1215,76 @@
       }
     }
 
+    function isChatNearBottom() {
+      const feed = el('chat-feed');
+      return (feed.scrollHeight - feed.scrollTop - feed.clientHeight) <= 64;
+    }
+
+    function afterChatAppend(wasNearBottom) {
+      const feed = el('chat-feed');
+      if (wasNearBottom) {
+        feed.scrollTop = feed.scrollHeight;
+        el('btn-jump-latest').hidden = true;
+      } else {
+        el('btn-jump-latest').hidden = false;
+      }
+    }
+
+    el('chat-feed').addEventListener('scroll', () => {
+      if (isChatNearBottom()) el('btn-jump-latest').hidden = true;
+    });
+
+    el('btn-jump-latest').addEventListener('click', () => {
+      const feed = el('chat-feed');
+      feed.scrollTop = feed.scrollHeight;
+      el('btn-jump-latest').hidden = true;
+    });
+
+    function fmtNum(n) {
+      const v = Number(n || 0);
+      if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+      if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+      return String(v);
+    }
+
+    function fmtUsd(v) {
+      const n = Number(v || 0);
+      if (n <= 0) return '$0.00';
+      if (n < 0.01) return `$${n.toFixed(4)}`;
+      return `$${n.toFixed(2)}`;
+    }
+
+    function updateMetricsUi() {
+      const st = state.stats || {};
+      const inTok = st.total_prompt_tokens || 0;
+      const outTok = st.total_completion_tokens || 0;
+      const kv = ((st.kv_cache_hit_ratio || 0) * 100).toFixed(1);
+      const viol = st.prefix_invariance_violations || 0;
+      el('tokens-badge').textContent = `${fmtNum(inTok)} in / ${fmtNum(outTok)} out`;
+      el('cost-badge').textContent = fmtUsd(st.total_estimated_usd || 0);
+      el('kv-badge').textContent = `KV: ${kv}%`;
+      el('prefix-badge').textContent = viol === 0 ? 'Prefix OK' : `Prefix Violation (${viol})`;
+      el('prefix-badge').className = viol === 0 ? 'badge ok mono' : 'badge err mono';
+
+      const target = state.targetCtxTokens || state.status?.target_context_tokens || 0;
+      const est = state.estimatedCtxTokens || 0;
+      const pct = target > 0 ? Math.min(100, Math.round((est / target) * 100)) : 0;
+      el('ctx-meter').value = pct;
+      el('ctx-label').textContent = `${pct}%`;
+    }
+
+    function updateRunControls() {
+      const hasSession = !!state.sessionId;
+      el('running-badge').hidden = !state.isRunning;
+      el('btn-stop-run').hidden = !(hasSession && state.isRunning);
+      el('btn-undo').disabled = !hasSession || state.isRunning || state.checkpoints.length === 0;
+      el('btn-redo').disabled = !hasSession || state.isRunning;
+      el('btn-fork').disabled = !hasSession || state.isRunning;
+      el('btn-export').disabled = !hasSession;
+      el('btn-delete-session').disabled = !hasSession || state.isRunning;
+      el('btn-compact').disabled = !hasSession;
+    }
+
     // Theme selector
     const themeSelect = el('theme-select');
     const savedTheme = localStorage.getItem('dk-theme') || 'system';
@@ -926,58 +1307,109 @@
     }
 
     async function api(path, opts = {}) {
+      const headers = { ...(opts.headers || {}) };
+      if (opts.body !== undefined && !headers['content-type']) {
+        headers['content-type'] = 'application/json';
+      }
       const resp = await fetch(path, {
         credentials: 'same-origin',
-        headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
         ...opts,
+        headers,
       });
       if (resp.status === 401) {
         openAuthDialog();
         throw new Error('Unauthorized');
       }
       if (!resp.ok) {
-        throw new Error(await resp.text());
+        const text = await resp.text();
+        let msg = text;
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && parsed.error) msg = parsed.error;
+        } catch {}
+        throw new Error(msg || `HTTP ${resp.status}`);
       }
       return resp.json();
     }
 
-    function openAuthDialog() {
+    function openAuthDialog(errMsg = '') {
+      const errEl = el('auth-error');
+      errEl.textContent = errMsg;
+      errEl.hidden = !errMsg;
       const dlg = el('auth-dialog');
       if (!dlg.open) dlg.showModal();
     }
 
-    el('btn-auth').addEventListener('click', openAuthDialog);
+    el('btn-auth').addEventListener('click', () => openAuthDialog(''));
+    el('btn-auth-cancel').addEventListener('click', () => el('auth-dialog').close('cancel'));
     el('auth-dialog').addEventListener('close', async () => {
       const dlg = el('auth-dialog');
       const val = dlg.returnValue;
       dlg.returnValue = '';
-      if (val === 'login') {
-        const token = el('auth-token-input').value.trim();
-        if (token) {
-          await fetch('/api/auth/login', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ token }),
-          });
-          await refreshAll();
-          connectEvents();
+      if (val !== 'login') return;
+      const token = el('auth-token-input').value.trim();
+      if (!token) {
+        openAuthDialog('Please enter a non-empty token.');
+        return;
+      }
+      try {
+        const resp = await fetch('/api/auth/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+        if (!resp.ok) {
+          openAuthDialog(`Authentication failed (HTTP ${resp.status}). Check the bearer token.`);
+          return;
         }
+        el('auth-error').hidden = true;
+        await refreshAll();
+        connectEvents();
+      } catch (err) {
+        openAuthDialog(`Authentication error: ${err.message}`);
       }
     });
 
+    function fmtRoleLabel(model, backend, effort) {
+      const eff = effort ? ` · ${effort}` : '';
+      return `${model} (${backend})${eff}`;
+    }
+
     async function refreshStatusAndSessions() {
+      const qParam = state.sessionQuery ? `?q=${encodeURIComponent(state.sessionQuery)}` : '';
       const [status, sessResp] = await Promise.all([
         api('/api/status'),
-        api('/api/sessions'),
+        api(`/api/sessions${qParam}`),
       ]);
       state.status = status;
       state.sessions = sessResp.sessions || [];
       el('branch-badge').textContent = `branch: ${status.git_branch}`;
-      el('lbl-planner').textContent = `${status.planner_model} (${status.planner_backend})`;
-      el('lbl-executor').textContent = `${status.executor_model} (${status.executor_backend})`;
+      el('lbl-planner').textContent = fmtRoleLabel(
+        status.planner_model,
+        status.planner_backend,
+        status.planner_thinking_effort || status.thinking_effort,
+      );
+      el('lbl-executor').textContent = fmtRoleLabel(
+        status.executor_model,
+        status.executor_backend,
+        status.executor_thinking_effort || '',
+      );
       el('sel-thinking').value = status.thinking_effort;
       el('sel-mode').value = status.permission_mode;
+      if (state.sessionId) {
+        state.isRunning = (status.active_sessions || []).includes(state.sessionId);
+      }
       renderSessions();
+      updateMetricsUi();
+      updateRunControls();
+    }
+
+    async function refreshCommands() {
+      try {
+        const resp = await api('/api/commands');
+        state.commands = resp.commands || [];
+      } catch {}
     }
 
     function renderSessions() {
@@ -986,7 +1418,9 @@
       if (!state.sessions.length) {
         const p = document.createElement('p');
         p.className = 'empty-state';
-        p.textContent = 'No sessions yet. Enter a task below to create one.';
+        p.textContent = state.sessionQuery
+          ? 'No sessions match this filter.'
+          : 'No sessions yet. Enter a task below to create one.';
         list.appendChild(p);
         return;
       }
@@ -1002,19 +1436,34 @@
         const meta = document.createElement('div');
         meta.className = 'session-meta';
         const left = document.createElement('span');
-        left.textContent = `${s.session_id} · ${s.phase}`;
+        const runningTag = (state.status?.active_sessions || []).includes(s.session_id) ? ' · running' : '';
+        left.textContent = `${s.session_id} · ${s.phase}${runningTag}`;
         const right = document.createElement('span');
         right.textContent = `${s.steps_done}/${s.steps_total}`;
         meta.append(left, right);
         btn.append(title, meta);
-        btn.addEventListener('click', () => loadSession(s.session_id));
+        btn.addEventListener('click', () => {
+          loadSession(s.session_id).catch((err) => appendCard('system err', `Failed to load session: ${err.message}`));
+        });
         list.appendChild(btn);
       }
     }
 
+    let searchTimer = null;
+    el('session-search').addEventListener('input', () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        state.sessionQuery = el('session-search').value.trim();
+        refreshStatusAndSessions().catch((err) => appendCard('system warn', `Search failed: ${err.message}`));
+      }, 180);
+    });
+
     async function loadSession(sid) {
       state.sessionId = sid;
+      state.pendingNewSession = false;
       state.selectedArtifactContent = null;
+      state.activeDiffText = null;
+      state.selectedDiffPath = null;
       renderSessions();
       const detail = await api(`/api/sessions/${encodeURIComponent(sid)}`);
       if (state.sessionId !== sid) return;
@@ -1024,6 +1473,12 @@
       state.subagents = detail.subagents || [];
       state.board = detail.board || [];
       state.artifacts = detail.artifacts || [];
+      state.checkpoints = detail.checkpoints || [];
+      state.stats = detail.stats || snap.stats || null;
+      state.estimatedCtxTokens = detail.estimated_context_tokens || 0;
+      state.targetCtxTokens = detail.target_context_tokens || state.status?.target_context_tokens || 0;
+      state.isRunning = !!detail.is_running;
+      state.isResearch = !!snap.research;
 
       el('phase-badge').textContent = snap.phase;
       el('focus-text').textContent = snap.focus || snap.goal || 'Active session';
@@ -1032,34 +1487,181 @@
       feed.replaceChildren();
       state.streamThinkEl = null;
       state.streamTextEl = null;
-      el('stop-research').hidden = true;
       if (snap.research) renderResearch(snap.research);
       for (const t of (snap.turns || [])) {
         if (t.message.role === 'system') continue;
         if (t.message.content && t.message.content.startsWith('<runtime_state>')) continue;
         if (t.message.role === 'user') {
-          appendCard('user', t.message.content);
+          appendCard('user', t.message.content, { forceScroll: true });
         } else if (t.message.role === 'tool') {
-          appendToolCard(`${t.tool_name || 'tool'} result`, t.message.content, t.is_error);
+          appendToolCard(`${t.tool_name || 'tool'} result`, t.message.content, t.is_error, { kind: t.is_error ? 'err' : 'ok', forceScroll: true });
         } else {
-          appendCard('assistant', t.message.content);
+          appendCard('assistant', t.message.content, { forceScroll: true });
         }
       }
       renderAux();
+      updateMetricsUi();
+      updateRunControls();
       renderChatEmptyState();
     }
 
     el('research-mode').onchange = () => {
       el('review-option').hidden = !el('research-mode').checked;
     };
-    el('stop-research').onclick = async () => {
-      try { await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/prompt`, {method:'POST',body:JSON.stringify({prompt:'/stop'})}); }
-      catch (err) { appendCard('system', err.message); }
-    };
+
+    async function cancelActiveRun() {
+      if (!state.sessionId) return;
+      const btn = el('btn-stop-run');
+      btn.disabled = true;
+      btn.textContent = 'Stopping…';
+      try {
+        const res = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/cancel`, {
+          method: 'POST',
+          body: '{}',
+        });
+        announceStatus(res.cancelled ? 'Cancellation requested' : 'Session was not running');
+        if (!res.cancelled) {
+          state.isRunning = false;
+          updateRunControls();
+        }
+      } catch (err) {
+        appendCard('system err', `Cancel failed: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Stop';
+      }
+    }
+
+    el('btn-stop-run').addEventListener('click', () => {
+      cancelActiveRun();
+    });
+
+    async function undoSession() {
+      if (!state.sessionId) return;
+      try {
+        const res = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/undo`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'both' }),
+        });
+        const files = (res.restored_files || []).join(', ') || 'chat turns only';
+        appendCard('system', `Undid checkpoint #${res.checkpoint_id ?? '-'}: ${files}`);
+        await loadSession(state.sessionId);
+        await refreshStatusAndSessions();
+      } catch (err) {
+        appendCard('system err', `Undo failed: ${err.message}`);
+      }
+    }
+
+    async function redoSession() {
+      if (!state.sessionId) return;
+      try {
+        const res = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/redo`, {
+          method: 'POST',
+          body: '{}',
+        });
+        const files = (res.restored_files || []).join(', ') || 'no files';
+        appendCard('system', `Redid changes: ${files}`);
+        await loadSession(state.sessionId);
+        await refreshStatusAndSessions();
+      } catch (err) {
+        appendCard('system err', `Redo failed: ${err.message}`);
+      }
+    }
+
+    async function forkSession(atTurn = null) {
+      if (!state.sessionId) return;
+      try {
+        const body = atTurn !== null ? { at_turn: atTurn } : {};
+        const res = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/fork`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        });
+        await refreshStatusAndSessions();
+        await loadSession(res.session_id);
+        appendCard('system', `Forked from ${res.source_session_id} into ${res.session_id}`);
+      } catch (err) {
+        appendCard('system err', `Fork failed: ${err.message}`);
+      }
+    }
+
+    async function exportSession(format = 'md') {
+      if (!state.sessionId) return;
+      try {
+        const res = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/export?format=${encodeURIComponent(format)}`);
+        const mime = res.format === 'json' ? 'application/json' : 'text/markdown';
+        const blob = new Blob([res.content], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `session-${res.session_id}.${res.format}`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (err) {
+        appendCard('system err', `Export failed: ${err.message}`);
+      }
+    }
+
+    el('btn-undo').addEventListener('click', () => { undoSession(); });
+    el('btn-redo').addEventListener('click', () => { redoSession(); });
+    el('btn-fork').addEventListener('click', () => { forkSession(null); });
+    el('btn-export').addEventListener('click', () => { exportSession('md'); });
+
+    el('btn-delete-session').addEventListener('click', () => {
+      if (!state.sessionId) return;
+      el('delete-summary').textContent = `Delete session ${state.sessionId} and all stored artifacts/checkpoints?`;
+      el('delete-dialog').showModal();
+    });
+    el('btn-delete-cancel').addEventListener('click', () => el('delete-dialog').close('cancel'));
+    el('delete-dialog').addEventListener('close', async () => {
+      const dlg = el('delete-dialog');
+      const val = dlg.returnValue;
+      dlg.returnValue = '';
+      if (val !== 'confirm' || !state.sessionId) return;
+      const target = state.sessionId;
+      try {
+        await api(`/api/sessions/${encodeURIComponent(target)}`, { method: 'DELETE' });
+        resetToNewSession();
+        await refreshStatusAndSessions();
+        announceStatus(`Deleted session ${target}`);
+      } catch (err) {
+        appendCard('system err', `Delete failed: ${err.message}`);
+      }
+    });
+
+    function resetToNewSession() {
+      state.sessionId = null;
+      state.pendingNewSession = false;
+      state.steps = [];
+      state.tasks = [];
+      state.subagents = [];
+      state.board = [];
+      state.artifacts = [];
+      state.checkpoints = [];
+      state.stats = null;
+      state.estimatedCtxTokens = 0;
+      state.isRunning = false;
+      state.isResearch = false;
+      state.selectedArtifactContent = null;
+      state.selectedDiffPath = null;
+      state.activeDiffText = null;
+      state.diffs.clear();
+      el('chat-feed').replaceChildren();
+      renderChatEmptyState();
+      el('phase-badge').textContent = 'PLAN';
+      el('focus-text').textContent = 'New session — enter a task below';
+      renderSessions();
+      renderAux();
+      updateMetricsUi();
+      updateRunControls();
+    }
 
     function renderResearch(r) {
+      const near = isChatNearBottom();
+      state.isResearch = true;
+      state.isRunning = !['failed', 'complete', 'stopped'].includes(r.status);
       let card = el('research-result');
       if (!card) {
+        clearChatEmptyState();
         card = document.createElement('article');
         card.className = 'card assistant';
         card.id = 'research-result';
@@ -1068,7 +1670,7 @@
       card.replaceChildren();
       el('phase-badge').textContent = r.status;
       el('focus-text').textContent = `${r.activity} · ${r.sources.length} pages`;
-      el('stop-research').hidden = ['failed','complete','stopped'].includes(r.status);
+      updateRunControls();
       const link = (source, label) => {
         const a = document.createElement('a');
         a.href = source.url; a.textContent = label; a.target = '_blank'; a.rel = 'noopener noreferrer';
@@ -1076,17 +1678,18 @@
       };
       if (!r.report) {
         card.append([r.activity, ...r.plan].join('\n'));
-        for (const source of r.sources) card.append(document.createElement('br'), link(source,source.title || source.url));
+        for (const source of r.sources) card.append(document.createElement('br'), link(source, source.title || source.url));
+        afterChatAppend(near);
         return;
       }
       for (const line of r.report.split('\n')) {
         if (line === '## Sources') break;
         const row = document.createElement(line.startsWith('# ') ? 'h2' : line.startsWith('## ') ? 'h3' : 'div');
-        const parts = line.replace(/^#{1,2} /,'').split(/(\[\d+\]\(<[^>]*>\))/g);
+        const parts = line.replace(/^#{1,2} /, '').split(/(\[\d+\]\(<[^>]*>\))/g);
         for (const part of parts) {
           const id = /^\[(\d+)\]\(</.exec(part);
           const source = id && r.sources.find(s => s.id === Number(id[1]));
-          row.append(source ? link(source, `[${source.id}]`) : part.replace(/\\([!-~])/g,'$1'));
+          row.append(source ? link(source, `[${source.id}]`) : part.replace(/\\([!-~])/g, '$1'));
         }
         card.append(row);
       }
@@ -1095,13 +1698,18 @@
       save.type = 'button';
       save.textContent = 'Download Markdown';
       save.onclick = () => {
-        const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([r.report],{type:'text/markdown'}));
-        a.download = 'research-report.md'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href),1000);
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([r.report], { type: 'text/markdown' }));
+        a.download = 'research-report.md';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
       };
       card.append(document.createElement('br'), save);
+      afterChatAppend(near);
     }
 
-    function appendCard(kind, text) {
+    function appendCard(kind, text, opts = {}) {
+      const near = opts.forceScroll ? true : isChatNearBottom();
       clearChatEmptyState();
       state.streamThinkEl = null;
       state.streamTextEl = null;
@@ -1110,27 +1718,86 @@
       div.className = `card ${kind}`;
       div.textContent = text;
       feed.appendChild(div);
-      feed.scrollTop = feed.scrollHeight;
+      afterChatAppend(near);
     }
 
-    function appendToolCard(header, body, isErr) {
+    function appendToolCard(header, body, isErr, opts = {}) {
+      const near = opts.forceScroll ? true : isChatNearBottom();
       clearChatEmptyState();
       state.streamThinkEl = null;
       state.streamTextEl = null;
       const feed = el('chat-feed');
-      const div = document.createElement('div');
-      div.className = 'card tool' + (isErr ? ' err' : '');
-      const title = document.createElement('div');
-      title.style.fontWeight = '700';
+      const det = document.createElement('details');
+      const kindCls = isErr ? 'err' : (opts.kind || 'ok');
+      det.className = `tool-card ${kindCls}`;
+      if (isErr || (body && body.length <= 160 && opts.openSmall)) det.open = true;
+      const sum = document.createElement('summary');
+      const title = document.createElement('span');
       title.textContent = header;
-      const pre = document.createElement('div');
-      pre.textContent = body;
-      div.append(title, pre);
-      feed.appendChild(div);
-      feed.scrollTop = feed.scrollHeight;
+      const firstLine = (body || '').split('\n')[0].slice(0, 90);
+      const preview = document.createElement('span');
+      preview.className = 'tool-summary-preview';
+      preview.textContent = firstLine;
+      sum.append(title, preview);
+      const pre = document.createElement('pre');
+      pre.className = 'tool-body mono';
+      pre.textContent = body || '';
+      det.append(sum, pre);
+      feed.appendChild(det);
+      afterChatAppend(near);
+    }
+
+    function buildDiffElement(diffText) {
+      const wrap = document.createElement('div');
+      wrap.className = 'diff-view';
+      const lines = (diffText || '').split('\n');
+      if (!lines.length || (lines.length === 1 && !lines[0])) {
+        const empty = document.createElement('div');
+        empty.className = 'diff-line meta';
+        empty.textContent = '(no diff)';
+        wrap.appendChild(empty);
+        return wrap;
+      }
+      for (const line of lines) {
+        const row = document.createElement('div');
+        let cls = 'diff-line';
+        if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git') || line.startsWith('index ')) {
+          cls += ' meta';
+        } else if (line.startsWith('@@')) {
+          cls += ' hunk';
+        } else if (line.startsWith('+')) {
+          cls += ' add';
+        } else if (line.startsWith('-')) {
+          cls += ' del';
+        }
+        row.className = cls;
+        row.textContent = line;
+        wrap.appendChild(row);
+      }
+      return wrap;
+    }
+
+    function appendDiffCard(path, strategy, diff) {
+      const near = isChatNearBottom();
+      clearChatEmptyState();
+      state.streamThinkEl = null;
+      state.streamTextEl = null;
+      const det = document.createElement('details');
+      det.className = 'tool-card ok';
+      const sum = document.createElement('summary');
+      const title = document.createElement('span');
+      title.textContent = `diff: ${path}`;
+      const preview = document.createElement('span');
+      preview.className = 'tool-summary-preview';
+      preview.textContent = strategy || 'edit';
+      sum.append(title, preview);
+      det.append(sum, buildDiffElement(diff));
+      el('chat-feed').appendChild(det);
+      afterChatAppend(near);
     }
 
     function appendDelta(kind, chunk) {
+      const near = isChatNearBottom();
       clearChatEmptyState();
       const feed = el('chat-feed');
       if (kind === 'thinking') {
@@ -1155,7 +1822,41 @@
         }
         state.streamTextEl.textContent += chunk;
       }
-      feed.scrollTop = feed.scrollHeight;
+      afterChatAppend(near);
+    }
+
+    function parseDirtyFilePath(statusLine) {
+      let s = (statusLine || '').trimStart();
+      if (/^[ MADRCU?!]{1,2}\s+/.test(statusLine || '')) {
+        s = (statusLine || '').slice(2).trim();
+      }
+      const arrow = s.indexOf(' -> ');
+      if (arrow !== -1) s = s.slice(arrow + 4).trim();
+      return s.replace(/^"|"$/g, '');
+    }
+
+    async function loadDiff(relPath = null, staged = state.diffStaged) {
+      if (!state.sessionId) return;
+      state.selectedDiffPath = relPath;
+      state.diffStaged = staged;
+      const params = new URLSearchParams();
+      if (relPath) params.set('path', relPath);
+      if (staged) params.set('staged', 'true');
+      const qs = params.toString() ? `?${params.toString()}` : '';
+      try {
+        const resp = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/diff${qs}`);
+        state.activeDiffText = resp.diff || '';
+        if (state.status && Array.isArray(resp.files)) {
+          state.status.dirty_files = resp.files;
+        }
+        if (state.activeTab !== 'trace') {
+          activateTab(el('tab-trace'));
+        } else {
+          renderAux();
+        }
+      } catch (err) {
+        appendCard('system err', `Diff failed: ${err.message}`);
+      }
     }
 
     function renderAux() {
@@ -1164,7 +1865,7 @@
       if (state.activeTab === 'steps') {
         if (!state.steps.length) {
           const p = document.createElement('p');
-          p.style.color = 'var(--text-muted)';
+          p.className = 'empty-state';
           p.textContent = 'No steps yet.';
           box.appendChild(p);
           return;
@@ -1184,7 +1885,7 @@
       } else if (state.activeTab === 'tasks') {
         if (!state.tasks.length) {
           const p = document.createElement('p');
-          p.style.color = 'var(--text-muted)';
+          p.className = 'empty-state';
           p.textContent = 'No background tasks or schedules.';
           box.appendChild(p);
           return;
@@ -1196,6 +1897,7 @@
           const hdr = document.createElement('div');
           hdr.style.display = 'flex';
           hdr.style.justifyContent = 'space-between';
+          hdr.style.gap = '8px';
           const lbl = document.createElement('strong');
           lbl.className = 'mono';
           lbl.textContent = `${t.task_id} (${t.state.status})`;
@@ -1203,12 +1905,16 @@
           if (t.state.status === 'running' && state.sessionId) {
             const killBtn = document.createElement('button');
             killBtn.type = 'button';
-            killBtn.className = 'danger';
+            killBtn.className = 'danger compact-btn';
             killBtn.textContent = 'Kill';
             killBtn.addEventListener('click', async () => {
-              await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/tasks/${encodeURIComponent(t.task_id)}/kill`, { method: 'POST', body: '{}' });
-              state.tasks = (await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/tasks`)).tasks;
-              renderAux();
+              try {
+                await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/tasks/${encodeURIComponent(t.task_id)}/kill`, { method: 'POST', body: '{}' });
+                state.tasks = (await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/tasks`)).tasks || [];
+                renderAux();
+              } catch (err) {
+                appendCard('system err', `Kill task failed: ${err.message}`);
+              }
             });
             hdr.appendChild(killBtn);
           }
@@ -1234,7 +1940,7 @@
         }
         if (!state.subagents.length && !state.board.length) {
           const p = document.createElement('p');
-          p.style.color = 'var(--text-muted)';
+          p.className = 'empty-state';
           p.textContent = 'No subagent or /swarm activity yet.';
           box.appendChild(p);
         }
@@ -1252,15 +1958,20 @@
           btn.className = 'session-item';
           btn.textContent = `${art.name} — ${art.metadata.summary}`;
           btn.addEventListener('click', async () => {
-            const res = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/artifacts/${encodeURIComponent(art.name)}`);
-            state.selectedArtifactContent = res.content;
-            renderAux();
+            try {
+              const res = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/artifacts/${encodeURIComponent(art.name)}`);
+              state.selectedArtifactContent = res.content;
+              renderAux();
+            } catch (err) {
+              appendCard('system err', `Read artifact failed: ${err.message}`);
+            }
           });
           box.appendChild(btn);
         }
         if (state.selectedArtifactContent !== null) {
           const pre = document.createElement('pre');
-          pre.className = 'card';
+          pre.className = 'card mono';
+          pre.style.maxWidth = '100%';
           pre.textContent = state.selectedArtifactContent;
           box.appendChild(pre);
         }
@@ -1268,16 +1979,24 @@
         const grid = document.createElement('div');
         grid.className = 'kv-grid';
         const st = state.stats || {};
+        const target = state.targetCtxTokens || state.status?.target_context_tokens || 0;
         const entries = [
           ['Turns', st.turns ?? 0],
           ['Phase transitions', st.phase_transitions ?? 0],
           ['Recoveries', st.recoveries ?? 0],
-          ['Model swaps', st.model_swaps ?? 0],
-          ['Prompt tokens', st.total_prompt_tokens ?? 0],
-          ['Cached tokens', st.total_cached_tokens ?? 0],
-          ['KV hit ratio', ((st.kv_cache_hit_ratio ?? 0) * 100).toFixed(1) + '%'],
+          ['Model swaps', `${st.model_swaps ?? 0} (${st.total_swap_ms ?? 0}ms)`],
+          ['Prompt tokens', fmtNum(st.total_prompt_tokens ?? 0)],
+          ['Cached tokens', fmtNum(st.total_cached_tokens ?? 0)],
+          ['Completion tokens', fmtNum(st.total_completion_tokens ?? 0)],
+          ['Context estimate', `${fmtNum(state.estimatedCtxTokens)} / ${fmtNum(target)}`],
+          ['KV hit ratio', `${((st.kv_cache_hit_ratio ?? 0) * 100).toFixed(1)}%`],
+          ['Estimated cost', fmtUsd(st.total_estimated_usd ?? 0)],
+          ['Compactions', st.compactions ?? 0],
+          ['Images sent', st.images_sent ?? 0],
+          ['Checkpoints', state.checkpoints.length],
           ['Prefix violations', st.prefix_invariance_violations ?? 0],
           ['Edit rejections', `${st.edit_rejections ?? 0}/${st.edit_attempts ?? 0}`],
+          ['Shell failures', `${st.shell_failures ?? 0}/${st.shell_runs ?? 0}`],
           ['Egress blocked', st.egress_blocked ?? 0],
         ];
         for (const [k, v] of entries) {
@@ -1290,18 +2009,74 @@
           grid.append(kl, vl);
         }
         box.appendChild(grid);
-        if (state.status && state.status.dirty_files.length) {
-          const hdr = document.createElement('div');
-          hdr.style.margin = '12px 0 6px';
-          hdr.style.fontWeight = '700';
-          hdr.textContent = 'Modified Files';
-          box.appendChild(hdr);
-          for (const f of state.status.dirty_files) {
-            const row = document.createElement('div');
-            row.className = 'mono';
-            row.textContent = f;
-            box.appendChild(row);
+
+        const diffBar = document.createElement('div');
+        diffBar.style.display = 'flex';
+        diffBar.style.flexWrap = 'wrap';
+        diffBar.style.alignItems = 'center';
+        diffBar.style.justifyContent = 'space-between';
+        diffBar.style.gap = '6px';
+        diffBar.style.margin = '12px 0 6px';
+
+        const hdr = document.createElement('div');
+        hdr.style.fontWeight = '700';
+        hdr.textContent = 'Modified Files';
+        diffBar.appendChild(hdr);
+
+        if (state.sessionId) {
+          const ctrls = document.createElement('div');
+          ctrls.style.display = 'flex';
+          ctrls.style.gap = '6px';
+          ctrls.style.alignItems = 'center';
+          const allBtn = document.createElement('button');
+          allBtn.type = 'button';
+          allBtn.className = 'compact-btn';
+          allBtn.textContent = 'Full diff';
+          allBtn.addEventListener('click', () => loadDiff(null, state.diffStaged));
+          const stagedLbl = document.createElement('label');
+          stagedLbl.style.fontSize = '0.75rem';
+          stagedLbl.style.display = 'inline-flex';
+          stagedLbl.style.alignItems = 'center';
+          stagedLbl.style.gap = '4px';
+          const stagedChk = document.createElement('input');
+          stagedChk.type = 'checkbox';
+          stagedChk.checked = state.diffStaged;
+          stagedChk.addEventListener('change', () => loadDiff(state.selectedDiffPath, stagedChk.checked));
+          stagedLbl.append(stagedChk, 'Staged');
+          ctrls.append(allBtn, stagedLbl);
+          diffBar.appendChild(ctrls);
+        }
+        box.appendChild(diffBar);
+
+        const dirtyFiles = state.status?.dirty_files || [];
+        if (dirtyFiles.length) {
+          for (const line of dirtyFiles) {
+            const rel = parseDirtyFilePath(line);
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'diff-file-btn mono' + (state.selectedDiffPath === rel ? ' active' : '');
+            btn.textContent = line;
+            btn.disabled = !state.sessionId;
+            btn.addEventListener('click', () => loadDiff(rel, state.diffStaged));
+            box.appendChild(btn);
           }
+        } else {
+          const p = document.createElement('p');
+          p.className = 'empty-state';
+          p.textContent = 'Working tree clean.';
+          box.appendChild(p);
+        }
+
+        if (state.activeDiffText !== null) {
+          const dhdr = document.createElement('div');
+          dhdr.className = 'mono';
+          dhdr.style.marginTop = '8px';
+          dhdr.style.fontSize = '0.75rem';
+          dhdr.style.color = 'var(--text-muted)';
+          dhdr.textContent = state.selectedDiffPath
+            ? `Diff: ${state.selectedDiffPath}${state.diffStaged ? ' (staged)' : ''}`
+            : `Full diff${state.diffStaged ? ' (staged)' : ''}`;
+          box.append(dhdr, buildDiffElement(state.activeDiffText));
         }
       }
     }
@@ -1335,92 +2110,334 @@
     });
 
     el('btn-new-session').addEventListener('click', () => {
-      state.sessionId = null;
-      el('stop-research').hidden = true;
-      state.steps = [];
-      state.tasks = [];
-      state.subagents = [];
-      state.artifacts = [];
-      el('chat-feed').replaceChildren();
-      renderChatEmptyState();
-      el('focus-text').textContent = 'New session — enter a task below';
-      renderSessions();
-      renderAux();
+      resetToNewSession();
     });
 
     el('sel-thinking').addEventListener('change', async () => {
-      await api('/api/settings', {
-        method: 'POST',
-        body: JSON.stringify({ thinking_effort: el('sel-thinking').value }),
-      });
+      const prev = state.status?.thinking_effort || 'high';
+      try {
+        await api('/api/settings', {
+          method: 'POST',
+          body: JSON.stringify({ thinking_effort: el('sel-thinking').value }),
+        });
+      } catch (err) {
+        el('sel-thinking').value = prev;
+        appendCard('system err', `Failed to update thinking effort: ${err.message}`);
+      }
     });
 
     el('sel-mode').addEventListener('change', async () => {
-      await api('/api/settings', {
-        method: 'POST',
-        body: JSON.stringify({ permission_mode: el('sel-mode').value }),
-      });
+      const prev = state.status?.permission_mode || 'workspace';
+      try {
+        await api('/api/settings', {
+          method: 'POST',
+          body: JSON.stringify({ permission_mode: el('sel-mode').value }),
+        });
+      } catch (err) {
+        el('sel-mode').value = prev;
+        appendCard('system err', `Failed to update permission mode: ${err.message}`);
+      }
     });
 
-    el('prompt-input').addEventListener('keydown', (e) => {
+    // Autocomplete popup for /commands and @files
+    const promptInput = el('prompt-input');
+    const acPopup = el('autocomplete-popup');
+    let acFileTimer = null;
+
+    function hideAutocomplete() {
+      acPopup.hidden = true;
+      state.acItems = [];
+      state.acIndex = 0;
+      state.acMode = null;
+    }
+
+    function renderAutocomplete() {
+      acPopup.replaceChildren();
+      if (!state.acItems.length) {
+        hideAutocomplete();
+        return;
+      }
+      state.acIndex = Math.max(0, Math.min(state.acIndex, state.acItems.length - 1));
+      state.acItems.forEach((item, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ac-item' + (idx === state.acIndex ? ' selected' : '');
+        btn.setAttribute('role', 'option');
+        btn.setAttribute('aria-selected', String(idx === state.acIndex));
+        const lbl = document.createElement('span');
+        lbl.className = 'mono';
+        lbl.textContent = item.label;
+        const desc = document.createElement('span');
+        desc.className = 'ac-desc';
+        desc.textContent = item.description || '';
+        btn.append(lbl, desc);
+        btn.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          applyAutocomplete(idx);
+        });
+        acPopup.appendChild(btn);
+      });
+      acPopup.hidden = false;
+    }
+
+    function applyAutocomplete(idx) {
+      const item = state.acItems[idx];
+      if (!item) return;
+      const val = promptInput.value;
+      const before = val.slice(0, state.acStart);
+      const after = val.slice(state.acEnd);
+      const insert = item.insertText;
+      promptInput.value = before + insert + after;
+      const caret = before.length + insert.length;
+      promptInput.setSelectionRange(caret, caret);
+      hideAutocomplete();
+      promptInput.focus();
+    }
+
+    function updateAutocomplete() {
+      const pos = promptInput.selectionStart ?? promptInput.value.length;
+      const val = promptInput.value;
+      const before = val.slice(0, pos);
+      clearTimeout(acFileTimer);
+
+      const cmdMatch = /^\/([^\s]*)$/.exec(before);
+      if (cmdMatch) {
+        const q = cmdMatch[1].toLowerCase();
+        const items = state.commands
+          .filter((c) => c.name.toLowerCase().includes(q) || (c.description || '').toLowerCase().includes(q))
+          .slice(0, 10)
+          .map((c) => ({
+            label: `/${c.name}`,
+            description: `${c.source} · ${c.description || c.usage}`,
+            insertText: `/${c.name} `,
+          }));
+        state.acMode = 'cmd';
+        state.acStart = 0;
+        state.acEnd = pos;
+        state.acItems = items;
+        state.acIndex = 0;
+        renderAutocomplete();
+        return;
+      }
+
+      const fileMatch = /(?:^|[\s([{"'`])@([^\s@,;`'")\]]*)$/.exec(before);
+      if (fileMatch) {
+        const q = fileMatch[1];
+        state.acMode = 'file';
+        state.acStart = pos - q.length - 1;
+        state.acEnd = pos;
+        acFileTimer = setTimeout(async () => {
+          try {
+            const resp = await api(`/api/workspace/files?q=${encodeURIComponent(q)}&limit=12`);
+            if (state.acMode !== 'file') return;
+            state.acItems = (resp.files || []).map((f) => ({
+              label: `@${f}`,
+              description: 'file',
+              insertText: `@${f} `,
+            }));
+            state.acIndex = 0;
+            renderAutocomplete();
+          } catch {
+            hideAutocomplete();
+          }
+        }, 120);
+        return;
+      }
+
+      hideAutocomplete();
+    }
+
+    promptInput.addEventListener('input', updateAutocomplete);
+    promptInput.addEventListener('blur', () => setTimeout(hideAutocomplete, 120));
+
+    promptInput.addEventListener('keydown', (e) => {
+      if (!acPopup.hidden && state.acItems.length) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          state.acIndex = (state.acIndex + 1) % state.acItems.length;
+          renderAutocomplete();
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          state.acIndex = (state.acIndex - 1 + state.acItems.length) % state.acItems.length;
+          renderAutocomplete();
+          return;
+        }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+          e.preventDefault();
+          applyAutocomplete(state.acIndex);
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          hideAutocomplete();
+          return;
+        }
+      }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         el('composer-form').requestSubmit();
       }
     });
 
+    function parseCompactArgs(rest) {
+      let deterministic = false;
+      const kept = [];
+      for (const tok of rest.split(/\s+/).filter(Boolean)) {
+        if (tok === '--deterministic' || tok === '--fast') deterministic = true;
+        else kept.push(tok);
+      }
+      return { instructions: kept.join(' ').trim() || null, deterministic };
+    }
+
     async function triggerCompaction(instructions, deterministic) {
       if (!state.sessionId) {
-        appendCard('system', 'No active session to compact yet.');
+        appendCard('system warn', 'No active session to compact yet.');
         return;
       }
-      const res = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/compact`, {
-        method: 'POST',
-        body: JSON.stringify({ instructions: instructions || null, deterministic: !!deterministic }),
-      });
-      if (!res.report) {
-        appendCard('system', 'Context already compact (no foldable history).');
-      } else {
-        await loadSession(state.sessionId);
+      const btn = el('btn-compact');
+      btn.disabled = true;
+      btn.textContent = 'Compacting…';
+      try {
+        const res = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/compact`, {
+          method: 'POST',
+          body: JSON.stringify({ instructions: instructions || null, deterministic: !!deterministic }),
+        });
+        if (!res.report) {
+          appendCard('system', 'Context already compact (no foldable history).');
+        } else {
+          await loadSession(state.sessionId);
+        }
+      } finally {
+        btn.disabled = !state.sessionId;
+        btn.textContent = 'Compact';
       }
     }
 
     el('btn-compact').addEventListener('click', () => {
-      triggerCompaction(null, false).catch((err) => appendCard('system', `Compaction failed: ${err.message}`));
+      triggerCompaction(null, false).catch((err) => appendCard('system err', `Compaction failed: ${err.message}`));
     });
 
     el('composer-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      hideAutocomplete();
       const input = el('prompt-input');
       const prompt = input.value.trim();
       if (!prompt) return;
       input.value = '';
+
       if (prompt === '/compact' || prompt.startsWith('/compact ')) {
-        const rest = prompt.slice('/compact'.length).trim();
-        const det = rest === '--deterministic' || rest.startsWith('--deterministic ') || rest === '--fast' || rest.startsWith('--fast ');
-        const note = rest.replace(/^--(deterministic|fast)\s*/, '').trim() || null;
-        await triggerCompaction(note, det);
+        const parsed = parseCompactArgs(prompt.slice('/compact'.length).trim());
+        triggerCompaction(parsed.instructions, parsed.deterministic)
+          .catch((err) => appendCard('system err', `Compaction failed: ${err.message}`));
         return;
       }
-      appendCard('user', prompt);
+      if (prompt === '/stop') {
+        await cancelActiveRun();
+        return;
+      }
+      if (prompt === '/new') {
+        resetToNewSession();
+        return;
+      }
+      if (prompt === '/undo') {
+        await undoSession();
+        return;
+      }
+      if (prompt === '/redo') {
+        await redoSession();
+        return;
+      }
+      if (prompt === '/fork' || prompt.startsWith('/fork ')) {
+        const arg = prompt.slice('/fork'.length).trim();
+        const turn = arg && /^\d+$/.test(arg) ? Number(arg) : null;
+        await forkSession(turn);
+        return;
+      }
+      if (prompt === '/diff' || prompt.startsWith('/diff ')) {
+        const p = prompt.slice('/diff'.length).trim() || null;
+        await loadDiff(p, false);
+        return;
+      }
+      if (prompt === '/export') {
+        await exportSession('md');
+        return;
+      }
+      if (prompt === '/commands' || prompt === '/help') {
+        await refreshCommands();
+        const lines = state.commands.map((c) => `${c.usage} (${c.source}) — ${c.description}`);
+        appendCard('system', lines.join('\n') || 'No commands available.');
+        return;
+      }
+
+      const planOnly = el('chk-plan-only').checked;
+      const isResearchReq = el('research-mode').checked;
+      appendCard('user', prompt, { forceScroll: true });
       try {
-        if (state.sessionId && !el('research-mode').checked) {
-          await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/prompt`, {
-            method: 'POST',
-            body: JSON.stringify({ prompt }),
-          });
+        if (state.sessionId && !isResearchReq) {
+          if (!state.isRunning && planOnly) {
+            await api('/api/sessions', {
+              method: 'POST',
+              body: JSON.stringify({
+                session_id: state.sessionId,
+                prompt,
+                plan_only: true,
+              }),
+            });
+            state.isRunning = true;
+            updateRunControls();
+          } else {
+            await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/prompt`, {
+              method: 'POST',
+              body: JSON.stringify({ prompt }),
+            });
+            if (!state.isRunning) {
+              state.isRunning = true;
+              updateRunControls();
+            }
+          }
         } else {
+          state.sessionId = null;
+          state.pendingNewSession = true;
+          state.steps = [];
+          state.tasks = [];
+          state.subagents = [];
+          state.board = [];
+          state.artifacts = [];
+          state.checkpoints = [];
+          state.stats = null;
+          state.estimatedCtxTokens = 0;
+          state.isResearch = isResearchReq;
+          state.isRunning = true;
+          updateRunControls();
+          renderAux();
           const res = await api('/api/sessions', {
             method: 'POST',
-            body: JSON.stringify(el('research-mode').checked ? {prompt, mode:'research', review_plan:el('review-plan').checked} : { prompt, plan_only: el('chk-plan-only').checked }),
+            body: JSON.stringify(
+              isResearchReq
+                ? { prompt, mode: 'research', review_plan: el('review-plan').checked }
+                : { prompt, plan_only: planOnly },
+            ),
           });
-          await loadSession(res.session_id);
+          state.pendingNewSession = false;
+          state.sessionId = res.session_id;
+          state.isRunning = true;
+          el('focus-text').textContent = prompt;
+          updateRunControls();
           await refreshStatusAndSessions();
         }
-      } catch (err) { input.value = prompt; appendCard('system', err.message); }
+      } catch (err) {
+        state.pendingNewSession = false;
+        state.isRunning = false;
+        updateRunControls();
+        input.value = prompt;
+        appendCard('system err', err.message);
+      }
     });
 
     el('btn-open-swarm').addEventListener('click', () => el('swarm-dialog').showModal());
+    el('btn-swarm-cancel').addEventListener('click', () => el('swarm-dialog').close('cancel'));
     el('swarm-dialog').addEventListener('close', async () => {
       const dlg = el('swarm-dialog');
       const val = dlg.returnValue;
@@ -1433,13 +2450,24 @@
         prompt: p,
         output_schema: { type: 'object', required: ['summary'], properties: { summary: { type: 'string' } } },
       }));
-      const sid = state.sessionId || 'swarm';
-      const rep = await api(`/api/sessions/${encodeURIComponent(sid)}/swarm`, {
-        method: 'POST',
-        body: JSON.stringify({ tasks }),
-      });
-      appendToolCard('/swarm completed', JSON.stringify(rep, null, 2), false);
+      const sid = state.sessionId || `swarm-${Math.random().toString(16).slice(2, 10)}`;
+      try {
+        const rep = await api(`/api/sessions/${encodeURIComponent(sid)}/swarm`, {
+          method: 'POST',
+          body: JSON.stringify({ tasks }),
+        });
+        appendToolCard('/swarm completed', JSON.stringify(rep, null, 2), !!rep.workers?.some((w) => w.final_phase === 'FAILED'), { kind: 'ok' });
+      } catch (err) {
+        appendCard('system err', `/swarm failed: ${err.message}`);
+      }
     });
+
+    function enqueueInteraction(info) {
+      if (!info || !info.prompt_id) return;
+      if (info.prompt_id === state.activePrompt?.prompt_id) return;
+      if (state.pendingQueue.some((p) => p.prompt_id === info.prompt_id)) return;
+      state.pendingQueue.push(info);
+    }
 
     function showNextInteraction() {
       if (state.activePrompt || !state.pendingQueue.length) return;
@@ -1448,8 +2476,18 @@
       const req = next.request;
 
       if (req.kind === 'approval') {
+        const tier = req.tier || 'tier2_scoped_write';
+        const tierBadge = el('approval-tier');
+        tierBadge.textContent = tier;
+        tierBadge.className = tier === 'tier3_privileged'
+          ? 'badge err mono'
+          : tier === 'tier2_scoped_write'
+            ? 'badge warn mono'
+            : 'badge ok mono';
         el('approval-summary').textContent = `${req.tool_name}: ${req.summary}`;
         el('approval-reasons').textContent = (req.reasons || []).join('; ');
+        el('approval-pattern-input').value = req.summary || '';
+        state.activeDialogId = 'approval-dialog';
         el('approval-dialog').showModal();
       } else if (req.kind === 'questions') {
         const container = el('question-fields');
@@ -1462,6 +2500,13 @@
           const leg = document.createElement('legend');
           leg.textContent = q.question;
           fs.appendChild(leg);
+          const custom = document.createElement('input');
+          custom.type = 'text';
+          custom.className = 'field-input';
+          custom.placeholder = 'Other (optional)';
+          custom.setAttribute('aria-label', `Other answer for ${q.question}`);
+          custom.dataset.customFor = String(qi);
+
           q.options.forEach((opt, oi) => {
             const lbl = document.createElement('label');
             lbl.style.display = 'block';
@@ -1470,57 +2515,112 @@
             inp.name = `q_${qi}`;
             inp.value = opt;
             if (oi === 0 && !q.is_multi_select) inp.checked = true;
+            if (!q.is_multi_select) {
+              inp.addEventListener('change', () => {
+                if (inp.checked) custom.value = '';
+              });
+            }
             lbl.append(inp, ' ', opt);
             fs.appendChild(lbl);
           });
-          const custom = document.createElement('input');
-          custom.type = 'text';
-          custom.className = 'field-input';
-          custom.placeholder = 'Other (optional)';
-          custom.setAttribute('aria-label', `Other answer for ${q.question}`);
-          custom.dataset.customFor = String(qi);
+
+          if (!q.is_multi_select) {
+            custom.addEventListener('input', () => {
+              if (custom.value.trim()) {
+                for (const r of fs.querySelectorAll(`input[name="q_${qi}"]`)) r.checked = false;
+              }
+            });
+          }
           fs.appendChild(custom);
           container.appendChild(fs);
         });
+        state.activeDialogId = 'question-dialog';
         el('question-dialog').showModal();
       } else if (req.kind === 'artifact_review') {
         el('artifact-review-meta').textContent = `${req.path} — ${req.metadata.summary}`;
+        const prev = el('artifact-preview');
+        if (req.content_preview) {
+          prev.textContent = req.content_preview;
+          prev.hidden = false;
+        } else {
+          prev.textContent = '';
+          prev.hidden = true;
+        }
         el('artifact-feedback-input').value = '';
+        state.activeDialogId = 'artifact-dialog';
         el('artifact-dialog').showModal();
       }
     }
 
     el('approval-dialog').addEventListener('close', async () => {
       const dlg = el('approval-dialog');
-      const allow = dlg.returnValue === 'allow';
+      const val = dlg.returnValue;
       dlg.returnValue = '';
+      if (state.closingRemotely) {
+        state.closingRemotely = false;
+        state.activeDialogId = null;
+        showNextInteraction();
+        return;
+      }
       const prm = state.activePrompt;
       state.activePrompt = null;
+      state.activeDialogId = null;
       if (prm) {
-        await api(`/api/interactions/${encodeURIComponent(prm.prompt_id)}`, {
-          method: 'POST',
-          body: JSON.stringify({ kind: 'approval', allow }),
-        });
+        const allow = val === 'allow_once' || val === 'allow_session' || val === 'allow_persist';
+        let scope = { kind: 'once' };
+        if (val === 'allow_session') {
+          scope = { kind: 'session' };
+        } else if (val === 'allow_persist') {
+          const pat = el('approval-pattern-input').value.trim();
+          scope = { kind: 'persist_pattern', pattern: pat };
+        }
+        try {
+          await api(`/api/interactions/${encodeURIComponent(prm.prompt_id)}`, {
+            method: 'POST',
+            body: JSON.stringify({ kind: 'approval', allow, scope }),
+          });
+        } catch (err) {
+          appendCard('system err', `Approval reply failed: ${err.message}`);
+        }
       }
       showNextInteraction();
     });
 
+    el('btn-question-cancel').addEventListener('click', () => el('question-dialog').close('cancel'));
     el('question-dialog').addEventListener('close', async () => {
       const dlg = el('question-dialog');
+      const val = dlg.returnValue;
       dlg.returnValue = '';
+      if (state.closingRemotely) {
+        state.closingRemotely = false;
+        state.activeDialogId = null;
+        showNextInteraction();
+        return;
+      }
       const prm = state.activePrompt;
       state.activePrompt = null;
+      state.activeDialogId = null;
       if (prm && prm.request.kind === 'questions') {
-        const answers = prm.request.questions.map((q, qi) => {
-          const checked = [...document.querySelectorAll(`input[name="q_${qi}"]:checked`)].map((i) => i.value);
-          const custom = document.querySelector(`input[data-custom-for="${qi}"]`)?.value.trim();
-          if (custom) checked.push(custom);
-          return { question: q.question, selected: checked };
-        });
-        await api(`/api/interactions/${encodeURIComponent(prm.prompt_id)}`, {
-          method: 'POST',
-          body: JSON.stringify({ kind: 'questions', answers }),
-        });
+        const answers = val === 'submit'
+          ? prm.request.questions.map((q, qi) => {
+            const checked = [...document.querySelectorAll(`input[name="q_${qi}"]:checked`)].map((i) => i.value);
+            const custom = document.querySelector(`input[data-custom-for="${qi}"]`)?.value.trim();
+            if (!q.is_multi_select) {
+              return { question: q.question, selected: custom ? [custom] : checked };
+            }
+            const out = [...checked];
+            if (custom && !out.includes(custom)) out.push(custom);
+            return { question: q.question, selected: out };
+          })
+          : [];
+        try {
+          await api(`/api/interactions/${encodeURIComponent(prm.prompt_id)}`, {
+            method: 'POST',
+            body: JSON.stringify({ kind: 'questions', answers }),
+          });
+        } catch (err) {
+          appendCard('system err', `Question reply failed: ${err.message}`);
+        }
       }
       showNextInteraction();
     });
@@ -1529,57 +2629,122 @@
       const dlg = el('artifact-dialog');
       const val = dlg.returnValue;
       dlg.returnValue = '';
+      if (state.closingRemotely) {
+        state.closingRemotely = false;
+        state.activeDialogId = null;
+        showNextInteraction();
+        return;
+      }
       const prm = state.activePrompt;
       state.activePrompt = null;
+      state.activeDialogId = null;
       if (prm) {
         const fb = el('artifact-feedback-input').value.trim();
-        const proceed = val === 'proceed' || !fb;
-        await api(`/api/interactions/${encodeURIComponent(prm.prompt_id)}`, {
-          method: 'POST',
-          body: JSON.stringify({ kind: 'artifact_review', proceed, feedback: proceed ? null : fb }),
-        });
+        let proceed;
+        let feedback = null;
+        if (val === 'feedback' && fb.length > 0) {
+          proceed = false;
+          feedback = fb;
+        } else if (val === 'proceed' || (val === 'feedback' && fb.length === 0)) {
+          proceed = true;
+        } else {
+          proceed = false;
+          feedback = 'Review cancelled.';
+        }
+        try {
+          await api(`/api/interactions/${encodeURIComponent(prm.prompt_id)}`, {
+            method: 'POST',
+            body: JSON.stringify({ kind: 'artifact_review', proceed, feedback }),
+          });
+        } catch (err) {
+          appendCard('system err', `Artifact review reply failed: ${err.message}`);
+        }
       }
       showNextInteraction();
     });
 
     function handleRemoteEvent(ev) {
       if (ev.event === 'session_started') {
-        if (!state.sessionId) state.sessionId = ev.session_id;
+        if (state.pendingNewSession && !state.sessionId) {
+          state.sessionId = ev.session_id;
+          state.isRunning = true;
+          updateRunControls();
+        }
         refreshStatusAndSessions().catch(() => {});
       } else if (ev.event === 'interaction_required') {
-        if (ev.prompt_id === state.activePrompt?.prompt_id || state.pendingQueue.some(p => p.prompt_id === ev.prompt_id)) return;
-        state.pendingQueue.push(ev);
+        enqueueInteraction(ev);
         showNextInteraction();
       } else if (ev.event === 'interaction_resolved') {
-        state.pendingQueue = state.pendingQueue.filter(p => p.prompt_id !== ev.prompt_id);
-        if (state.activePrompt?.prompt_id === ev.prompt_id && el('question-dialog').open) {
+        state.pendingQueue = state.pendingQueue.filter((p) => p.prompt_id !== ev.prompt_id);
+        if (state.activePrompt?.prompt_id === ev.prompt_id) {
+          const dlgId = state.activeDialogId;
           state.activePrompt = null;
-          el('question-dialog').close();
+          state.activeDialogId = null;
+          if (dlgId) {
+            const dlg = el(dlgId);
+            if (dlg && dlg.open) {
+              state.closingRemotely = true;
+              dlg.close('remote_resolved');
+            }
+          }
+          showNextInteraction();
         }
       } else if (ev.event === 'settings_updated') {
         el('sel-thinking').value = ev.thinking_effort;
         el('sel-mode').value = ev.permission_mode;
+      } else if (ev.event === 'aux_updated') {
+        if (state.status) {
+          if (Array.isArray(ev.active_sessions)) state.status.active_sessions = ev.active_sessions;
+          if (Array.isArray(ev.dirty_files)) state.status.dirty_files = ev.dirty_files;
+        }
+        if (state.sessionId && ev.session_id === state.sessionId) {
+          state.tasks = ev.tasks || [];
+          state.subagents = ev.subagents || [];
+          state.board = ev.board || [];
+          state.artifacts = ev.artifacts || [];
+          if (ev.stats) state.stats = ev.stats;
+          if (Array.isArray(ev.active_sessions)) {
+            state.isRunning = ev.active_sessions.includes(state.sessionId);
+          }
+          updateMetricsUi();
+          updateRunControls();
+          renderAux();
+        } else {
+          renderSessions();
+        }
       } else if (ev.event === 'ui') {
-        if (state.sessionId && ev.session_id !== state.sessionId) return;
+        if (!state.sessionId || ev.session_id !== state.sessionId) return;
         const p = ev.payload;
         if (p.kind === 'research') {
           renderResearch(p.data);
           if (p.data.status === 'complete') {
-            api(`/api/sessions/${encodeURIComponent(ev.session_id)}/artifacts`).then(r => {
+            api(`/api/sessions/${encodeURIComponent(ev.session_id)}/artifacts`).then((r) => {
               if (state.sessionId === ev.session_id) { state.artifacts = r.artifacts || []; renderAux(); }
             }).catch(() => {});
           }
-        }
-        else if (p.kind === 'thinking_delta') appendDelta('thinking', p.text);
-        else if (p.kind === 'content_delta') appendDelta('content', p.text);
-        else if (p.kind === 'phase_transition') {
+        } else if (p.kind === 'preflight') {
+          const d = p.data || {};
+          appendCard('system', `Preflight: ${d.model || '-'} (${d.backend || '-'}) ctx=${d.context_window || '?'}`);
+        } else if (p.kind === 'warning') {
+          appendCard('system warn', `Warning: ${p.message || ''}`);
+          announceStatus(p.message || 'Warning');
+        } else if (p.kind === 'thinking_delta') {
+          appendDelta('thinking', p.text);
+        } else if (p.kind === 'content_delta') {
+          appendDelta('content', p.text);
+        } else if (p.kind === 'phase_transition') {
           el('phase-badge').textContent = p.to;
           appendCard('phase-divider', `${p.from} -> ${p.to} | model=${p.model} | thinking=${p.thinking} | swap=${p.swap_ms}ms (${p.reason})`);
           announceStatus(`Phase changed to ${p.to}`);
         } else if (p.kind === 'tool_call') {
-          appendToolCard(`tool:call ${p.name}`, JSON.stringify(p.arguments), false);
+          let formatted = '';
+          try { formatted = JSON.stringify(p.arguments, null, 2); } catch { formatted = String(p.arguments); }
+          appendToolCard(`tool:call ${p.name}`, formatted, false, { kind: 'call' });
         } else if (p.kind === 'tool_result') {
-          appendToolCard(`tool:${p.is_error ? 'ERR' : 'OK'} ${p.name}`, p.summary, p.is_error);
+          appendToolCard(`tool:${p.is_error ? 'ERR' : 'OK'} ${p.name}`, p.summary, p.is_error, { kind: p.is_error ? 'err' : 'ok' });
+        } else if (p.kind === 'file_diff') {
+          state.diffs.set(p.path, p.diff);
+          appendDiffCard(p.path, p.strategy, p.diff);
         } else if (p.kind === 'focus_updated') {
           el('focus-text').textContent = p.focus;
           announceStatus(p.focus);
@@ -1587,28 +2752,29 @@
           state.steps = p.steps;
           renderAux();
         } else if (p.kind === 'artifact_written') {
+          const meta = p.metadata || {};
+          appendCard('system', `Artifact written: ${meta.name || p.path}${meta.summary ? ` — ${meta.summary}` : ''}`);
           api(`/api/sessions/${encodeURIComponent(ev.session_id)}/artifacts`).then((r) => {
-            state.artifacts = r.artifacts || [];
-            renderAux();
+            if (state.sessionId === ev.session_id) { state.artifacts = r.artifacts || []; renderAux(); }
           }).catch(() => {});
+        } else if (p.kind === 'subagent_event') {
+          appendCard('system', `Subagent ${p.conversation_id} (${p.role}): ${p.state}`);
         } else if (p.kind === 'system_notification') {
           appendCard('system', `[${p.sender}] ${p.title}`);
         } else if (p.kind === 'plan_review_due') {
-          appendCard('system', `Plan review due after ${p.invocations} execution tool calls.`);
+          appendCard('system warn', `Plan review due after ${p.invocations} execution tool calls.`);
         } else if (p.kind === 'compaction') {
           const r = p.data || {};
           appendCard('system', `Context compacted (epoch ${r.epoch}, ${r.strategy}): ${r.estimated_tokens_before} -> ${r.estimated_tokens_after} tokens (masked=${r.masked_turns || 0}, folded=${r.folded_turns || 0})`);
         } else if (p.kind === 'done') {
           const out = p.outcome;
           state.stats = out.stats;
+          state.isRunning = false;
           el('phase-badge').textContent = out.final_phase;
-          const kv = ((out.stats.kv_cache_hit_ratio || 0) * 100).toFixed(1);
-          el('kv-badge').textContent = `KV: ${kv}%`;
-          const viol = out.stats.prefix_invariance_violations || 0;
-          el('prefix-badge').textContent = viol === 0 ? 'Prefix OK' : `Prefix Violation (${viol})`;
-          el('prefix-badge').className = viol === 0 ? 'badge ok mono' : 'badge err mono';
           appendCard('phase-divider', `Session ${out.session_id} finished [${out.final_phase}]: ${out.summary}`);
           announceStatus(`Session finished in ${out.final_phase}`);
+          updateMetricsUi();
+          updateRunControls();
           refreshStatusAndSessions().catch(() => {});
           renderAux();
         }
@@ -1620,11 +2786,15 @@
       if (eventSource) eventSource.close();
       eventSource = new EventSource('/api/events');
       eventSource.onopen = () => {
-        if (el('research-result') && state.sessionId) loadSession(state.sessionId).catch(() => {});
-        api('/api/interactions').then(({pending}) => {
-          for (const p of pending || []) {
-            if (p.prompt_id !== state.activePrompt?.prompt_id && !state.pendingQueue.some(x => x.prompt_id === p.prompt_id)) state.pendingQueue.push(p);
-          }
+        const shouldResync = state.hadDisconnect;
+        state.hadDisconnect = false;
+        if (shouldResync && state.sessionId) {
+          loadSession(state.sessionId).catch(() => {});
+        }
+        refreshStatusAndSessions().catch(() => {});
+        refreshCommands();
+        api('/api/interactions').then(({ pending }) => {
+          for (const p of (pending || [])) enqueueInteraction(p);
           showNextInteraction();
         }).catch(() => {});
         el('conn-badge').textContent = 'Connected';
@@ -1632,6 +2802,7 @@
         announceStatus('Connected');
       };
       eventSource.onerror = () => {
+        state.hadDisconnect = true;
         el('conn-badge').textContent = 'Disconnected';
         el('conn-badge').className = 'badge err';
         announceStatus('Disconnected');
@@ -1644,22 +2815,26 @@
     }
 
     async function refreshAll() {
-      await refreshStatusAndSessions();
+      await Promise.all([refreshStatusAndSessions(), refreshCommands()]);
       if (state.sessions.length && !state.sessionId) {
         await loadSession(state.sessions[0].session_id);
       }
       const pending = await api('/api/interactions');
       for (const p of (pending.pending || [])) {
-        state.pendingQueue.push(p);
+        enqueueInteraction(p);
       }
       renderAux();
       renderChatEmptyState();
+      updateMetricsUi();
+      updateRunControls();
       showNextInteraction();
     }
 
     renderSessions();
     renderAux();
     renderChatEmptyState();
+    updateMetricsUi();
+    updateRunControls();
     refreshAll().then(connectEvents).catch(() => {});
   </script>
 </body>

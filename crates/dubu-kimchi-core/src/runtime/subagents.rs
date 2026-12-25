@@ -15,7 +15,7 @@ use crate::orchestrator::state::{Orchestrator, OrchestratorOptions};
 use crate::runtime::interaction::SharedInteraction;
 use crate::runtime::messaging::{AgentMessage, MessageHub, MessagePriority, now_ms};
 use crate::sandbox::policy::SharedApprover;
-use crate::tools::git::{create_worktree, remove_worktree};
+use crate::tools::git::{create_worktree, git_output, git_status_lines, remove_clean_worktree};
 use crate::types::Phase;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,7 +57,10 @@ pub struct InvokeSubagentRequest {
 
 struct SubagentEntry {
     info: SubagentInfo,
+    base_commit: Option<String>,
+    failed: bool,
     kill_tx: Option<oneshot::Sender<()>>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,9 +84,22 @@ impl SwarmBoard {
         if let Some(p) = board_path.parent() {
             let _ = std::fs::create_dir_all(p);
         }
+        let entries = if board_path.is_file() {
+            std::fs::read_to_string(&board_path)
+                .ok()
+                .map(|raw| {
+                    raw.lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .filter_map(|line| serde_json::from_str::<SwarmBoardEntry>(line).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Self {
             board_path,
-            entries: Arc::new(Mutex::new(Vec::new())),
+            entries: Arc::new(Mutex::new(entries)),
         }
     }
 
@@ -159,7 +175,7 @@ impl SubagentManager {
             SubagentTypeDef {
                 name: "research".to_owned(),
                 description: "Read-only codebase researcher and verification analyzer".to_owned(),
-                system_prompt: "You are a read-only research subagent. Inspect files and return a concise, verified answer using `task_complete` or plain text.".to_owned(),
+                system_prompt: "You are a read-only research subagent. Inspect files and respond directly with a concise, verified plain-text summary of your findings. Do not call write tools or `task_complete`.".to_owned(),
                 enable_write_tools: false,
                 enable_subagent_tools: false,
             },
@@ -224,7 +240,7 @@ impl SubagentManager {
             "inherit".to_owned()
         };
 
-        let sub_wt = if workspace_mode == "worktree" {
+        let (sub_wt, base_commit) = if workspace_mode == "worktree" {
             let wt = self
                 .repo_root
                 .join(".dubu-kimchi")
@@ -232,9 +248,13 @@ impl SubagentManager {
                 .join(&conversation_id);
             let branch = format!("subagent/{conversation_id}");
             create_worktree(&self.repo_root, &wt, &branch, "HEAD").await?;
-            wt
+            let head = git_output(&wt, &["rev-parse", "HEAD"])
+                .await
+                .ok()
+                .map(|s| s.trim().to_owned());
+            (wt, head)
         } else {
-            self.worktree.clone()
+            (self.worktree.clone(), None)
         };
 
         self.hub.register_inbox(&conversation_id);
@@ -258,7 +278,10 @@ impl SubagentManager {
                 conversation_id.clone(),
                 SubagentEntry {
                     info: info.clone(),
+                    base_commit,
+                    failed: false,
                     kill_tx: Some(kill_tx),
+                    join_handle: None,
                 },
             );
         }
@@ -292,7 +315,7 @@ impl SubagentManager {
             req.role, type_def.name, type_def.system_prompt, req.prompt
         );
 
-        tokio::spawn(async move {
+        let join_handle = tokio::spawn(async move {
             let orch_res = Orchestrator::create_with_runtime_and_limits(
                 cfg,
                 &sub_wt,
@@ -307,6 +330,7 @@ impl SubagentManager {
                     read_only_only: !type_def.enable_write_tools,
                     worker_output_schema: None,
                     session_id: Some(cid.clone()),
+                    cancel_rx: None,
                 },
                 Some(hub.clone()),
                 Some(limit_tracker),
@@ -329,6 +353,7 @@ impl SubagentManager {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get_mut(&cid)
                     {
+                        entry.failed = true;
                         entry.info.state = SubagentState::Killed;
                         entry.kill_tx = None;
                     }
@@ -349,7 +374,6 @@ impl SubagentManager {
                         entry.info.state = SubagentState::Working;
                     }
 
-                    orch.phase = initial_phase;
                     let res = tokio::select! {
                         _ = &mut kill_rx => {
                             break;
@@ -359,7 +383,16 @@ impl SubagentManager {
 
                     let content = match res {
                         Ok(outcome) => outcome.summary,
-                        Err(e) => format!("Subagent error: {e}"),
+                        Err(e) => {
+                            if let Some(entry) = agents
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .get_mut(&cid)
+                            {
+                                entry.failed = true;
+                            }
+                            format!("Subagent error: {e}")
+                        }
                     };
 
                     board.post(&cid, &format!("@{reply_target} {content}"));
@@ -401,6 +434,15 @@ impl SubagentManager {
                 entry.kill_tx = None;
             }
         });
+
+        if let Some(entry) = self
+            .agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&conversation_id)
+        {
+            entry.join_handle = Some(join_handle);
+        }
 
         Ok(info)
     }
@@ -454,7 +496,11 @@ impl SubagentManager {
     pub async fn kill(&self, ids: &[String]) -> Vec<String> {
         struct CleanupItem {
             worktree: PathBuf,
+            is_worktree: bool,
+            base_commit: Option<String>,
+            failed: bool,
             kill_tx: Option<oneshot::Sender<()>>,
+            join_handle: Option<tokio::task::JoinHandle<()>>,
         }
         let mut killed = Vec::new();
         let mut to_cleanup: Vec<CleanupItem> = Vec::new();
@@ -466,15 +512,14 @@ impl SubagentManager {
             for id in ids {
                 if let Some(entry) = guard.get_mut(id) {
                     entry.info.state = SubagentState::Killed;
-                    let tx = entry.kill_tx.take();
-                    if entry.info.workspace_mode == "worktree" {
-                        to_cleanup.push(CleanupItem {
-                            worktree: entry.info.worktree_path.clone(),
-                            kill_tx: tx,
-                        });
-                    } else if let Some(sender) = tx {
-                        let _ = sender.send(());
-                    }
+                    to_cleanup.push(CleanupItem {
+                        worktree: entry.info.worktree_path.clone(),
+                        is_worktree: entry.info.workspace_mode == "worktree",
+                        base_commit: entry.base_commit.clone(),
+                        failed: entry.failed,
+                        kill_tx: entry.kill_tx.take(),
+                        join_handle: entry.join_handle.take(),
+                    });
                     killed.push(id.clone());
                 }
             }
@@ -483,7 +528,23 @@ impl SubagentManager {
             if let Some(sender) = item.kill_tx {
                 let _ = sender.send(());
             }
-            let _ = remove_worktree(&self.repo_root, &item.worktree).await;
+            if let Some(handle) = item.join_handle {
+                let _ = handle.await;
+            }
+            if item.is_worktree && !item.failed {
+                let is_clean = git_status_lines(&item.worktree)
+                    .await
+                    .is_ok_and(|lines| lines.is_empty());
+                let head_unchanged = match item.base_commit {
+                    Some(ref base) => git_output(&item.worktree, &["rev-parse", "HEAD"])
+                        .await
+                        .is_ok_and(|head| head.trim() == base),
+                    None => false,
+                };
+                if is_clean && head_unchanged {
+                    let _ = remove_clean_worktree(&self.repo_root, &item.worktree).await;
+                }
+            }
         }
         killed
     }
@@ -497,5 +558,32 @@ impl SubagentManager {
             .cloned()
             .collect();
         self.kill(&ids).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn swarm_board_reloads_existing_jsonl_entries() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("swarm_board.jsonl");
+        let board = SwarmBoard::new(path.clone());
+        board.post("coordinator", "@worker start task");
+        board.post("worker", "@coordinator done");
+
+        // Append a malformed line to ensure reload skips corrupt rows safely.
+        let mut f = OpenOptions::new().append(true).open(&path).expect("open");
+        let _ = writeln!(f, "{{not-valid-json");
+
+        let reloaded = SwarmBoard::new(path);
+        let hist = reloaded.history(10);
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].sender, "coordinator");
+        assert_eq!(hist[0].mentions, vec!["worker"]);
+        assert_eq!(hist[1].sender, "worker");
+        assert_eq!(hist[1].text, "@coordinator done");
     }
 }

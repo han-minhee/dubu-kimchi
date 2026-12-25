@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::runtime::hooks::HookSpec;
+use crate::sandbox::policy::PermissionRulesConfig;
 use crate::types::ImageDetail;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +170,12 @@ pub struct EndpointSpec {
     pub temperature: f32,
     pub send_temperature: bool,
     pub session_id_header: Option<String>,
+    #[serde(default)]
+    pub cache_prompt: Option<bool>,
+    #[serde(default)]
+    pub keep_alive: Option<String>,
+    #[serde(default)]
+    pub prompt_cache_key: bool,
     pub limits: ModelLimits,
     pub vision: EndpointVisionConfig,
 }
@@ -194,6 +202,9 @@ impl Default for EndpointSpec {
             temperature: 0.0,
             send_temperature: true,
             session_id_header: None,
+            cache_prompt: None,
+            keep_alive: None,
+            prompt_cache_key: false,
             limits: ModelLimits::default(),
             vision: EndpointVisionConfig::default(),
         }
@@ -473,6 +484,8 @@ impl PermissionMode {
 pub struct EgressPolicy {
     pub allowlist_hosts: Vec<String>,
     pub allow_localhost: bool,
+    #[serde(default)]
+    pub blocked_localhost_ports: Vec<u16>,
 }
 
 impl Default for EgressPolicy {
@@ -480,6 +493,7 @@ impl Default for EgressPolicy {
         Self {
             allowlist_hosts: Vec::new(),
             allow_localhost: true,
+            blocked_localhost_ports: Vec::new(),
         }
     }
 }
@@ -596,6 +610,24 @@ impl Default for VisionPolicyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReviewPolicy {
+    #[default]
+    AlwaysProceed,
+    RequestReview,
+}
+
+impl PlanReviewPolicy {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "always_proceed" | "proceed" => Some(Self::AlwaysProceed),
+            "request_review" | "review" => Some(Self::RequestReview),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OrchestratorPolicy {
@@ -605,6 +637,8 @@ pub struct OrchestratorPolicy {
     pub max_plan_reviews: usize,
     pub default_wait_ms_before_async: Option<u64>,
     pub research_subagents_use_executor: bool,
+    #[serde(default)]
+    pub plan_review_policy: PlanReviewPolicy,
 }
 
 impl Default for OrchestratorPolicy {
@@ -616,6 +650,7 @@ impl Default for OrchestratorPolicy {
             max_plan_reviews: 10,
             default_wait_ms_before_async: None,
             research_subagents_use_executor: false,
+            plan_review_policy: PlanReviewPolicy::AlwaysProceed,
         }
     }
 }
@@ -631,6 +666,12 @@ pub struct Config {
     pub escalation: EscalationPolicy,
     pub orchestrator: OrchestratorPolicy,
     pub permission_mode: PermissionMode,
+    #[serde(default)]
+    pub permissions: PermissionRulesConfig,
+    #[serde(default)]
+    pub hooks: Vec<HookSpec>,
+    #[serde(default)]
+    pub sandbox_require_isolation: bool,
     pub egress: EgressPolicy,
     pub swarm: SwarmConfig,
     pub research: crate::research::ResearchConfig,
@@ -659,6 +700,9 @@ impl Default for Config {
             escalation: EscalationPolicy::default(),
             orchestrator: OrchestratorPolicy::default(),
             permission_mode: PermissionMode::Workspace,
+            permissions: PermissionRulesConfig::default(),
+            hooks: Vec::new(),
+            sandbox_require_isolation: false,
             egress: EgressPolicy::default(),
             swarm: SwarmConfig::default(),
             research: Default::default(),
@@ -683,6 +727,25 @@ impl Config {
         };
         cfg.apply_env_overrides();
         Ok(cfg)
+    }
+
+    /// Load configuration with hierarchical discovery: explicit path ->
+    /// `<worktree>/.dubu-kimchi/config.toml` -> `<worktree>/dubu-kimchi.toml` ->
+    /// `$XDG_CONFIG_HOME/dubu-kimchi/config.toml` (or `~/.config/dubu-kimchi/config.toml`) ->
+    /// defaults, then apply `DUBU_KIMCHI_*` env overrides.
+    pub fn load_with_discovery(explicit: Option<&Path>, worktree: &Path) -> Result<Self> {
+        if explicit.is_some() {
+            return Self::load(explicit);
+        }
+        let mut candidates = vec![
+            worktree.join(".dubu-kimchi").join("config.toml"),
+            worktree.join("dubu-kimchi.toml"),
+        ];
+        if let Some(global_dir) = crate::tools::skills::default_global_dir() {
+            candidates.push(global_dir.join("config.toml"));
+        }
+        let discovered = candidates.into_iter().find(|p| p.is_file());
+        Self::load(discovered.as_deref())
     }
 
     /// Apply a dotted `key=value` CLI override (e.g. `-s planner.model=qwen3-0.6b`).
@@ -719,6 +782,17 @@ impl Config {
             "planner.api_key" => {
                 self.planner.api_key = (!val.is_empty()).then(|| val.to_owned());
             }
+            "planner.native_tools" => {
+                self.planner.native_tools = val
+                    .parse::<bool>()
+                    .with_context(|| format!("invalid bool '{val}' for {key}"))?;
+            }
+            "planner.cache_prompt" => {
+                self.planner.cache_prompt = parse_opt_bool(val, key)?;
+            }
+            "planner.keep_alive" => {
+                self.planner.keep_alive = (!val.is_empty()).then(|| val.to_owned());
+            }
             "executor.backend" => {
                 self.executor.backend = BackendKind::from_env_str(val)
                     .with_context(|| format!("invalid backend '{val}'"))?;
@@ -732,6 +806,17 @@ impl Config {
             "executor.api_key" => {
                 self.executor.api_key = (!val.is_empty()).then(|| val.to_owned());
             }
+            "executor.native_tools" => {
+                self.executor.native_tools = val
+                    .parse::<bool>()
+                    .with_context(|| format!("invalid bool '{val}' for {key}"))?;
+            }
+            "executor.cache_prompt" => {
+                self.executor.cache_prompt = parse_opt_bool(val, key)?;
+            }
+            "executor.keep_alive" => {
+                self.executor.keep_alive = (!val.is_empty()).then(|| val.to_owned());
+            }
             "context_budget.target_context_tokens" | "context_tokens" => {
                 self.context_budget.target_context_tokens = val
                     .parse::<usize>()
@@ -739,6 +824,15 @@ impl Config {
             }
             "orchestrator.skip_initial_plan" => {
                 self.orchestrator.skip_initial_plan = val
+                    .parse::<bool>()
+                    .with_context(|| format!("invalid bool '{val}' for {key}"))?;
+            }
+            "orchestrator.plan_review_policy" => {
+                self.orchestrator.plan_review_policy = PlanReviewPolicy::parse(val)
+                    .with_context(|| format!("invalid plan_review_policy '{val}'"))?;
+            }
+            "sandbox_require_isolation" => {
+                self.sandbox_require_isolation = val
                     .parse::<bool>()
                     .with_context(|| format!("invalid bool '{val}' for {key}"))?;
             }
@@ -788,13 +882,13 @@ impl Config {
             self.executor.backend = kind;
         }
         if let Ok(val) = std::env::var("DUBU_KIMCHI_API_KEY") {
-            self.planner.api_key = Some(val.clone());
-            self.executor.api_key = Some(val.clone());
+            fill_api_key_if_unset(&mut self.planner, &val);
+            fill_api_key_if_unset(&mut self.executor, &val);
             if let Some(ref mut swarm_ep) = self.swarm.endpoint {
-                swarm_ep.api_key = Some(val.clone());
+                fill_api_key_if_unset(swarm_ep, &val);
             }
             if let Some(ref mut vision_ep) = self.vision.endpoint {
-                vision_ep.api_key = Some(val);
+                fill_api_key_if_unset(vision_ep, &val);
             }
         }
         if let Ok(val) = std::env::var("DUBU_KIMCHI_SWARM_URL") {
@@ -831,6 +925,30 @@ impl Config {
             self.context_budget.target_context_tokens = parsed;
         }
     }
+}
+
+fn fill_api_key_if_unset(endpoint: &mut EndpointSpec, val: &str) {
+    let key_unset = endpoint
+        .api_key
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty());
+    let env_unset = endpoint
+        .api_key_env
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty());
+    if key_unset && env_unset {
+        endpoint.api_key = Some(val.to_owned());
+    }
+}
+
+fn parse_opt_bool(val: &str, key: &str) -> Result<Option<bool>> {
+    if val.is_empty() || val.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let parsed = val
+        .parse::<bool>()
+        .with_context(|| format!("invalid bool '{val}' for {key}"))?;
+    Ok(Some(parsed))
 }
 
 #[cfg(test)]
@@ -961,5 +1079,26 @@ observation_window_m = 12
                 toml::from_str(&raw).unwrap_or_else(|e| panic!("failed to parse {name}: {e}"));
             assert!(!cfg.planner.model.is_empty(), "{name}: empty planner model");
         }
+    }
+
+    #[test]
+    fn fill_api_key_only_fills_when_api_key_and_env_are_unset() {
+        let mut unset = EndpointSpec::default();
+        fill_api_key_if_unset(&mut unset, "fallback");
+        assert_eq!(unset.api_key.as_deref(), Some("fallback"));
+
+        let mut has_key = EndpointSpec {
+            api_key: Some("explicit".to_owned()),
+            ..EndpointSpec::default()
+        };
+        fill_api_key_if_unset(&mut has_key, "fallback");
+        assert_eq!(has_key.api_key.as_deref(), Some("explicit"));
+
+        let mut has_env = EndpointSpec {
+            api_key_env: Some("OPENROUTER_API_KEY".to_owned()),
+            ..EndpointSpec::default()
+        };
+        fill_api_key_if_unset(&mut has_env, "fallback");
+        assert!(has_env.api_key.is_none());
     }
 }

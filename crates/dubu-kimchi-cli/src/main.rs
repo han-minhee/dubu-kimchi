@@ -14,15 +14,18 @@ use dubu_kimchi_core::llm::limits::ApiLimitTracker;
 use dubu_kimchi_core::llm::vision::load_image_attachment;
 use dubu_kimchi_core::orchestrator::state::{Orchestrator, OrchestratorOptions, UiEvent};
 use dubu_kimchi_core::orchestrator::swarm::{SwarmCoordinator, SwarmSpec};
-use dubu_kimchi_core::runtime::artifacts::list_sessions;
+use dubu_kimchi_core::runtime::artifacts::{
+    SessionSnapshot, delete_session, export_session_markdown, fork_session, list_sessions_filtered,
+};
 use dubu_kimchi_core::runtime::interaction::{
     HeadlessInteraction, InteractiveCliInteraction, SharedInteraction,
 };
 use dubu_kimchi_core::sandbox::policy::AutoPolicyApprover;
 use dubu_kimchi_core::tools::git::git_repo_root;
+use dubu_kimchi_core::types::{ImageAttachment, Phase};
 use dubu_kimchi_web::api::serve;
 use dubu_kimchi_web::hub::DaemonState;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::render::{OutputFormat, spawn_ui_renderer};
 
@@ -72,12 +75,24 @@ struct Cli {
 #[derive(Subcommand)]
 enum SessionsAction {
     /// List persisted sessions in the active workspace
-    List,
+    List {
+        /// Optional case-insensitive filter matching id, goal, or focus
+        #[arg(short = 'q', long)]
+        query: Option<String>,
+    },
     /// Resume a persisted session by ID
     Resume {
         session_id: String,
         #[arg(default_value = "Continue from the saved session state.")]
         prompt: String,
+        #[arg(long)]
+        plan_only: bool,
+        #[arg(long)]
+        exec: bool,
+        #[arg(long)]
+        thinking: Option<String>,
+        #[arg(long = "image")]
+        images: Vec<PathBuf>,
     },
     /// Inspect a session's JSONL audit trace
     Trace {
@@ -85,6 +100,22 @@ enum SessionsAction {
         #[arg(long, default_value_t = 30)]
         tail: usize,
     },
+    /// Export a saved session as Markdown or JSON
+    Export {
+        session_id: String,
+        /// Export format: md or json (defaults to json when --json is set)
+        #[arg(long)]
+        format: Option<String>,
+    },
+    /// Fork a saved session into a new session branch
+    Fork {
+        session_id: String,
+        /// Exclusive turn index to fork before
+        #[arg(long)]
+        turn: Option<usize>,
+    },
+    /// Delete a saved session directory
+    Delete { session_id: String },
 }
 
 #[derive(Subcommand)]
@@ -202,6 +233,39 @@ fn output_format(as_json: bool) -> OutputFormat {
     }
 }
 
+fn parse_thinking_override(raw: Option<&str>) -> Result<Option<ThinkingEffort>> {
+    match raw {
+        Some(s) => ThinkingEffort::parse(s).map(Some).with_context(|| {
+            format!("invalid --thinking '{s}' (expected off|low|medium|high|xhigh)")
+        }),
+        None => Ok(None),
+    }
+}
+
+fn load_images(workdir: &Path, paths: &[PathBuf], config: &Config) -> Result<Vec<ImageAttachment>> {
+    let mut loaded = Vec::with_capacity(paths.len());
+    for path in paths {
+        loaded.push(load_image_attachment(
+            workdir,
+            &path.to_string_lossy(),
+            config.vision.default_detail,
+            config.vision.max_image_bytes.max(1024),
+            false,
+        )?);
+    }
+    Ok(loaded)
+}
+
+fn spawn_cancel_watcher() -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = tx.send(true);
+        }
+    });
+    (rx, handle)
+}
+
 fn print_saved_research(
     id: &str,
     state: &dubu_kimchi_core::research::ResearchState,
@@ -303,13 +367,7 @@ async fn main() -> Result<()> {
         None => std::env::current_dir()?,
     };
 
-    let default_cfg_path = workdir.join("dubu-kimchi.toml");
-    let cfg_path = cli.config.as_deref().or_else(|| {
-        default_cfg_path
-            .exists()
-            .then_some(default_cfg_path.as_path())
-    });
-    let mut config = Config::load(cfg_path)?;
+    let mut config = Config::load_with_discovery(cli.config.as_deref(), &workdir)?;
     for expr in &cli.sets {
         config.apply_set(expr)?;
     }
@@ -383,20 +441,12 @@ async fn main() -> Result<()> {
             thinking,
             images,
         }) => {
-            let thinking_override = thinking.as_deref().and_then(ThinkingEffort::parse);
-            let mut loaded_images = Vec::with_capacity(images.len());
-            for path in &images {
-                loaded_images.push(load_image_attachment(
-                    &workdir,
-                    &path.to_string_lossy(),
-                    config.vision.default_detail,
-                    config.vision.max_image_bytes.max(1024),
-                    false,
-                )?);
-            }
+            let thinking_override = parse_thinking_override(thinking.as_deref())?;
+            let loaded_images = load_images(&workdir, &images, &config)?;
             let out_fmt = output_format(as_json);
             let (approver, interaction, tx, ui_handle) =
                 setup_cli_turn_ui(config.permission_mode, out_fmt);
+            let (cancel_rx, cancel_handle) = spawn_cancel_watcher();
 
             let skip_initial_plan = config.orchestrator.skip_initial_plan;
             let mut orch = Orchestrator::create_with_runtime(
@@ -409,83 +459,148 @@ async fn main() -> Result<()> {
                     stream: out_fmt == OutputFormat::Text,
                     thinking_override,
                     start_phase: if (exec || skip_initial_plan) && !plan_only {
-                        dubu_kimchi_core::types::Phase::Exec
+                        Phase::Exec
                     } else {
-                        dubu_kimchi_core::types::Phase::Plan
+                        Phase::Plan
                     },
+                    cancel_rx: Some(cancel_rx),
                     ..OrchestratorOptions::default()
                 },
                 None,
             )
             .await?;
 
-            let outcome = orch
+            let result = orch
                 .run_task_with_images(&prompt, loaded_images, Some(tx))
-                .await?;
+                .await;
+            cancel_handle.abort();
             let _ = ui_handle.await;
+            let outcome = result?;
 
-            if outcome.final_phase == dubu_kimchi_core::types::Phase::Failed {
+            if outcome.final_phase == Phase::Failed {
                 std::process::exit(1);
             }
         }
-        Some(Commands::Sessions { action }) => match action.unwrap_or(SessionsAction::List) {
-            SessionsAction::List => {
-                let sessions = list_sessions(&workdir)?;
-                if as_json {
-                    println!("{}", serde_json::to_string_pretty(&sessions)?);
-                } else if sessions.is_empty() {
-                    println!("No saved sessions under {}", workdir.display());
-                } else {
-                    for s in sessions {
+        Some(Commands::Sessions { action }) => {
+            match action.unwrap_or(SessionsAction::List { query: None }) {
+                SessionsAction::List { query } => {
+                    let sessions = list_sessions_filtered(&workdir, query.as_deref())?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&sessions)?);
+                    } else if sessions.is_empty() {
+                        println!("No saved sessions under {}", workdir.display());
+                    } else {
+                        for s in sessions {
+                            println!(
+                                "{} [{}] steps={}/{} focus={} goal={}",
+                                s.session_id,
+                                s.phase.as_str(),
+                                s.steps_done,
+                                s.steps_total,
+                                s.focus.as_deref().unwrap_or("-"),
+                                s.goal
+                            );
+                        }
+                    }
+                }
+                SessionsAction::Resume {
+                    session_id,
+                    prompt,
+                    plan_only,
+                    exec,
+                    thinking,
+                    images,
+                } => {
+                    let snapshot = SessionSnapshot::load(&workdir, &session_id)?;
+                    if let Some(state) = snapshot.research {
+                        print_saved_research(&session_id, &state, as_json);
+                        return Ok(());
+                    }
+                    let thinking_override = parse_thinking_override(thinking.as_deref())?;
+                    let loaded_images = load_images(&workdir, &images, &config)?;
+                    let out_fmt = output_format(as_json);
+                    let (approver, interaction, tx, ui_handle) =
+                        setup_cli_turn_ui(config.permission_mode, out_fmt);
+                    let (cancel_rx, cancel_handle) = spawn_cancel_watcher();
+
+                    let mut orch = Orchestrator::resume(
+                        config,
+                        &workdir,
+                        &session_id,
+                        approver,
+                        interaction,
+                        OrchestratorOptions {
+                            plan_only,
+                            stream: out_fmt == OutputFormat::Text,
+                            thinking_override,
+                            start_phase: if exec && !plan_only {
+                                Phase::Exec
+                            } else {
+                                Phase::Plan
+                            },
+                            cancel_rx: Some(cancel_rx),
+                            ..OrchestratorOptions::default()
+                        },
+                    )
+                    .await?;
+                    if plan_only {
+                        orch.phase = Phase::Plan;
+                    }
+                    let result = orch
+                        .run_task_with_images(&prompt, loaded_images, Some(tx))
+                        .await;
+                    cancel_handle.abort();
+                    let _ = ui_handle.await;
+                    let outcome = result?;
+
+                    if outcome.final_phase == Phase::Failed {
+                        std::process::exit(1);
+                    }
+                }
+                SessionsAction::Trace { target, tail } => {
+                    let path = resolve_trace_path(&workdir, &target);
+                    if as_json {
+                        repl::print_trace_tail_json(&path, tail)?;
+                    } else {
+                        repl::print_trace_tail(&path, tail);
+                    }
+                }
+                SessionsAction::Export { session_id, format } => {
+                    let snap = SessionSnapshot::load(&workdir, &session_id)?;
+                    let fmt = format
+                        .as_deref()
+                        .unwrap_or(if as_json { "json" } else { "md" })
+                        .to_ascii_lowercase();
+                    match fmt.as_str() {
+                        "md" | "markdown" => print!("{}", export_session_markdown(&snap)),
+                        "json" => println!("{}", serde_json::to_string_pretty(&snap)?),
+                        other => anyhow::bail!("invalid --format '{other}' (expected md|json)"),
+                    }
+                }
+                SessionsAction::Fork { session_id, turn } => {
+                    let forked = fork_session(&workdir, &session_id, turn)?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&forked)?);
+                    } else {
                         println!(
-                            "{} [{}] steps={}/{} focus={} goal={}",
-                            s.session_id,
-                            s.phase.as_str(),
-                            s.steps_done,
-                            s.steps_total,
-                            s.focus.as_deref().unwrap_or("-"),
-                            s.goal
+                            "Forked {} -> {} (turns={}, phase={})",
+                            session_id,
+                            forked.session_id,
+                            forked.turns.len(),
+                            forked.phase.as_str()
                         );
                     }
                 }
-            }
-            SessionsAction::Resume { session_id, prompt } => {
-                let snapshot = dubu_kimchi_core::runtime::artifacts::SessionSnapshot::load(
-                    &workdir,
-                    &session_id,
-                )?;
-                if let Some(state) = snapshot.research {
-                    print_saved_research(&session_id, &state, as_json);
-                    return Ok(());
-                }
-                let out_fmt = output_format(as_json);
-                let (approver, interaction, tx, ui_handle) =
-                    setup_cli_turn_ui(config.permission_mode, out_fmt);
-
-                let mut orch = Orchestrator::resume(
-                    config,
-                    &workdir,
-                    &session_id,
-                    approver,
-                    interaction,
-                    OrchestratorOptions {
-                        stream: out_fmt == OutputFormat::Text,
-                        ..OrchestratorOptions::default()
-                    },
-                )
-                .await?;
-                let outcome = orch.run_task(&prompt, Some(tx)).await?;
-                let _ = ui_handle.await;
-
-                if outcome.final_phase == dubu_kimchi_core::types::Phase::Failed {
-                    std::process::exit(1);
+                SessionsAction::Delete { session_id } => {
+                    delete_session(&workdir, &session_id)?;
+                    if as_json {
+                        println!("{}", serde_json::json!({"deleted": session_id}));
+                    } else {
+                        println!("Deleted session {session_id}");
+                    }
                 }
             }
-            SessionsAction::Trace { target, tail } => {
-                let path = resolve_trace_path(&workdir, &target);
-                repl::print_trace_tail(&path, tail);
-            }
-        },
+        }
         Some(Commands::Doctor {
             preflight_only,
             limits_only,
@@ -655,7 +770,15 @@ async fn main() -> Result<()> {
             let repo_root = git_repo_root(&workdir).await;
             let approver = policy_approver(config.permission_mode, false);
             let coord = SwarmCoordinator::new(config, repo_root, approver);
-            let report = coord.run_spec(parsed, None).await?;
+            let report = if as_json {
+                coord.run_spec(parsed, None).await?
+            } else {
+                let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
+                let ui_handle = spawn_ui_renderer(OutputFormat::Text, rx);
+                let res = coord.run_spec(parsed, Some(tx)).await;
+                let _ = ui_handle.await;
+                res?
+            };
             let failed = report.has_failures();
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -691,7 +814,11 @@ async fn main() -> Result<()> {
             if let Some(out_path) = out {
                 std::fs::write(&out_path, serde_json::to_string_pretty(&report)?)?;
             }
-            println!("{}", report.to_markdown());
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.to_markdown());
+            }
         }
     }
 
@@ -828,10 +955,37 @@ mod tests {
             Cli::try_parse_from(["dubu-kimchi", "-s", "planner.model=qwen3-0.6b", "doctor"])
                 .is_ok()
         );
-        assert!(Cli::try_parse_from(["dubu-kimchi", "sessions", "resume", "s1"]).is_ok());
+        assert!(Cli::try_parse_from(["dubu-kimchi", "sessions", "list", "-q", "auth"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "dubu-kimchi",
+                "sessions",
+                "resume",
+                "s1",
+                "--plan-only",
+                "--thinking",
+                "high",
+                "--image",
+                "ui.png",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["dubu-kimchi", "sessions", "resume", "s1", "--exec"]).is_ok());
         assert!(Cli::try_parse_from(["dubu-kimchi", "sessions", "trace", "s1"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["dubu-kimchi", "sessions", "export", "s1", "--format", "json"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["dubu-kimchi", "sessions", "fork", "s1", "--turn", "3"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["dubu-kimchi", "sessions", "delete", "s1"]).is_ok());
         assert!(Cli::try_parse_from(["dubu-kimchi", "swarm", "swarm.toml"]).is_ok());
         assert!(Cli::try_parse_from(["dubu-kimchi", "bench", "suite.toml"]).is_ok());
+
+        assert!(super::parse_thinking_override(None).unwrap().is_none());
+        assert!(super::parse_thinking_override(Some("high")).unwrap().is_some());
+        assert!(super::parse_thinking_override(Some("bogus")).is_err());
 
         for retired in [
             "tui",

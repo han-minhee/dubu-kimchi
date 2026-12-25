@@ -1,3 +1,4 @@
+pub mod commands;
 pub mod git;
 pub mod hashline;
 pub mod lsp;

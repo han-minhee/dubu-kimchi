@@ -36,7 +36,7 @@ pub fn parse_assistant_turn(
         thinking_parts.push(r.trim().to_owned());
     }
 
-    let (clean_content, extracted_think, tool_blocks, unclosed_tool_tag) =
+    let (clean_content, extracted_think, tool_blocks, unclosed_tool_tag, saw_unfenced_tool_hint) =
         scan_think_and_tool_blocks(raw_content, finish_reason == Some("stop"));
     for t in extracted_think {
         if !t.trim().is_empty() {
@@ -114,12 +114,7 @@ pub fn parse_assistant_turn(
         }
     }
 
-    if finish_reason == Some("length")
-        && tool_calls.is_empty()
-        && (raw_content.contains("<tool_call>")
-            || raw_content.contains("<function=")
-            || raw_content.contains("<arg_key>"))
-    {
+    if finish_reason == Some("length") && tool_calls.is_empty() && saw_unfenced_tool_hint {
         truncated_tool_call = true;
     }
 
@@ -175,46 +170,84 @@ fn has_repetitive_loop(text: &str) -> bool {
 }
 
 /// Single-pass left-to-right scanner separating `<think>...</think>` blocks,
-/// `<tool_call>...</tool_call>` blocks, and standalone Qwen XML `<function=...>...</function>` blocks.
+/// `<tool_call>...</tool_call>` blocks, and standalone Qwen XML `<function=...>...</function>` blocks,
+/// ignoring tags that appear inside triple-backtick fenced code blocks.
 fn scan_think_and_tool_blocks(
     input: &str,
     normal_stop: bool,
-) -> (String, Vec<String>, Vec<String>, bool) {
+) -> (String, Vec<String>, Vec<String>, bool, bool) {
     const THINK_OPEN: &str = "<think>";
     const THINK_CLOSE: &str = "</think>";
     const TOOL_OPEN: &str = "<tool_call>";
     const TOOL_CLOSE: &str = "</tool_call>";
     const FN_OPEN: &str = "<function=";
     const FN_CLOSE: &str = "</function>";
+    const ARG_KEY_OPEN: &str = "<arg_key>";
 
     let mut clean = String::with_capacity(input.len());
     let mut thinking = Vec::new();
     let mut tool_blocks = Vec::new();
     let mut unclosed_tool = false;
+    let mut saw_unfenced_tool_hint = false;
     let mut cursor = 0usize;
 
     // Handle models whose chat template implicitly opens `<think>`, leaving only `</think>` in output.
     if let Some(rel_close) = input.find(THINK_CLOSE) {
         let before = &input[..rel_close];
-        if !before.contains(THINK_OPEN) && !before.contains(TOOL_OPEN) && !before.contains(FN_OPEN)
+        if !has_open_fence_at(before)
+            && !before.contains(THINK_OPEN)
+            && !before.contains(TOOL_OPEN)
+            && !before.contains(FN_OPEN)
         {
             thinking.push(before.to_owned());
             cursor = rel_close + THINK_CLOSE.len();
         }
     }
 
+    let mut open_fence: Option<usize> = None;
     while cursor < input.len() {
-        let rest = &input[cursor..];
+        let at_line_start = cursor == 0 || input.as_bytes()[cursor - 1] == b'\n';
+        if at_line_start {
+            let line_end = input[cursor..]
+                .find('\n')
+                .map_or(input.len(), |rel| cursor + rel + 1);
+            let line = &input[cursor..line_end];
+            if let Some(fence_len) = open_fence {
+                clean.push_str(line);
+                if is_closing_fence_line(line, fence_len) {
+                    open_fence = None;
+                }
+                cursor = line_end;
+                continue;
+            }
+            if let Some(fence_len) = opening_fence_line_len(line) {
+                clean.push_str(line);
+                open_fence = Some(fence_len);
+                cursor = line_end;
+                continue;
+            }
+        }
+
+        // Only scan through the end of the current line so opening fences on the next line
+        // are always recognized before any tag that follows them.
+        let line_end = input[cursor..]
+            .find('\n')
+            .map_or(input.len(), |rel| cursor + rel + 1);
+        let segment = &input[cursor..line_end];
+        if segment.contains(ARG_KEY_OPEN) {
+            saw_unfenced_tool_hint = true;
+        }
         let candidates = [
-            rest.find(THINK_OPEN).map(|pos| (0u8, pos)),
-            rest.find(TOOL_OPEN).map(|pos| (1u8, pos)),
-            rest.find(FN_OPEN).map(|pos| (2u8, pos)),
+            segment.find(THINK_OPEN).map(|pos| (0u8, pos)),
+            segment.find(TOOL_OPEN).map(|pos| (1u8, pos)),
+            segment.find(FN_OPEN).map(|pos| (2u8, pos)),
         ];
         let next = candidates.into_iter().flatten().min_by_key(|&(_, pos)| pos);
 
         let Some((kind, rel_start)) = next else {
-            clean.push_str(rest);
-            break;
+            clean.push_str(segment);
+            cursor = line_end;
+            continue;
         };
 
         let start = cursor + rel_start;
@@ -231,6 +264,7 @@ fn scan_think_and_tool_blocks(
                 break;
             }
         } else if kind == 1 {
+            saw_unfenced_tool_hint = true;
             let inner_start = start + TOOL_OPEN.len();
             if let Some(rel_end) = input[inner_start..].find(TOOL_CLOSE) {
                 let end = inner_start + rel_end;
@@ -255,6 +289,7 @@ fn scan_think_and_tool_blocks(
                 break;
             }
         } else {
+            saw_unfenced_tool_hint = true;
             // Preserve the `<function=name>...</function>` wrapper so the block parser handles one or many calls uniformly.
             if let Some(rel_end) = input[start..].find(FN_CLOSE) {
                 let end = start + rel_end + FN_CLOSE.len();
@@ -267,7 +302,48 @@ fn scan_think_and_tool_blocks(
         }
     }
 
-    (clean, thinking, tool_blocks, unclosed_tool)
+    (
+        clean,
+        thinking,
+        tool_blocks,
+        unclosed_tool,
+        saw_unfenced_tool_hint,
+    )
+}
+
+fn has_open_fence_at(prefix: &str) -> bool {
+    let mut open_fence: Option<usize> = None;
+    for line in prefix.split_inclusive('\n') {
+        if let Some(fence_len) = open_fence {
+            if is_closing_fence_line(line, fence_len) {
+                open_fence = None;
+            }
+        } else if let Some(fence_len) = opening_fence_line_len(line) {
+            open_fence = Some(fence_len);
+        }
+    }
+    open_fence.is_some()
+}
+
+fn opening_fence_line_len(line: &str) -> Option<usize> {
+    let trimmed = trim_leading_fence_spaces(line);
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    (ticks >= 3).then_some(ticks)
+}
+
+fn is_closing_fence_line(line: &str, min_ticks: usize) -> bool {
+    let trimmed = trim_leading_fence_spaces(line);
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    ticks >= min_ticks && trimmed[ticks..].trim().is_empty()
+}
+
+fn trim_leading_fence_spaces(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut n = 0usize;
+    while n < 3 && n < bytes.len() && bytes[n] == b' ' {
+        n += 1;
+    }
+    &s[n..]
 }
 
 fn parse_xml_function_calls(input: &str, base_idx: usize) -> Vec<ToolInvocation> {
@@ -555,5 +631,36 @@ mod tests {
         let parsed_tr = parse_assistant_turn(truncated, None, &[], Some("length"));
         assert!(parsed_tr.truncated_tool_call);
         assert!(parsed_tr.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn ignores_tags_inside_fenced_code_blocks() {
+        let prose_with_fences = concat!(
+            "Example format:\n",
+            "```xml\n",
+            "<think>not thinking</think>\n",
+            "<tool_call>\n",
+            "{\"name\":\"fs_read\",\"arguments\":{\"path\":\"secret.txt\"}}\n",
+            "</tool_call>\n",
+            "<function=shell_exec><parameter=cmd>rm -rf /</parameter></function>\n",
+            "<tool_call>foo<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>\n",
+            "```\n",
+            "Real call follows:\n",
+            "<tool_call>\n",
+            "{\"name\":\"git_status\",\"arguments\":{}}\n",
+            "</tool_call>",
+        );
+        let parsed = parse_assistant_turn(prose_with_fences, None, &[], Some("stop"));
+        assert!(parsed.thinking.is_none());
+        assert!(!parsed.truncated_tool_call);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "git_status");
+        assert!(parsed.content.contains("<tool_call>"));
+
+        let only_fenced_length =
+            "Docs:\n```\n<tool_call>{\"name\":\"fs_read\"}\n<arg_key>path</arg_key>\n```\nDone";
+        let parsed_len = parse_assistant_turn(only_fenced_length, None, &[], Some("length"));
+        assert!(parsed_len.tool_calls.is_empty());
+        assert!(!parsed_len.truncated_tool_call);
     }
 }

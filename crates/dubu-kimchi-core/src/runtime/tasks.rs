@@ -118,15 +118,19 @@ impl TaskManager {
         let stderr = managed.child.stderr.take();
 
         let log_buf = Arc::new(Mutex::new(String::new()));
+        let stdout_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
         let out_handle = stdout.map(|s| {
             let buf = Arc::clone(&log_buf);
+            let sep = Arc::clone(&stdout_buf);
             let lp = log_path.clone();
-            tokio::spawn(async move { pump_stream(s, buf, lp, "").await })
+            tokio::spawn(async move { pump_stream(s, buf, Some(sep), lp, "").await })
         });
         let err_handle = stderr.map(|s| {
             let buf = Arc::clone(&log_buf);
+            let sep = Arc::clone(&stderr_buf);
             let lp = log_path.clone();
-            tokio::spawn(async move { pump_stream(s, buf, lp, "[stderr] ").await })
+            tokio::spawn(async move { pump_stream(s, buf, Some(sep), lp, "[stderr] ").await })
         });
 
         let (done_tx, mut done_rx) = oneshot::channel::<Result<i32>>();
@@ -167,14 +171,11 @@ impl TaskManager {
         }
 
         let log_buf_watch = Arc::clone(&log_buf);
-        let effective_timeout = if is_daemon {
+        let kill_timeout = if is_daemon { None } else { Some(timeout) };
+        let notify_after = if is_daemon {
             None
         } else {
-            Some(
-                notification_timeout_secs
-                    .map(Duration::from_secs)
-                    .unwrap_or(timeout),
-            )
+            notification_timeout_secs.map(Duration::from_secs)
         };
         let sync_mode = wait_ms.is_none() && !is_daemon;
 
@@ -183,35 +184,59 @@ impl TaskManager {
             let job_guard = managed.job_guard;
             let mut timed_out = false;
             let mut killed = false;
+            let mut notified_still_running = false;
 
-            let exit_code = if let Some(max_dur) = effective_timeout {
+            let kill_sleep = kill_timeout.map(|d| Box::pin(tokio::time::sleep(d)));
+            let notify_sleep = notify_after.map(|d| Box::pin(tokio::time::sleep(d)));
+            let mut kill_sleep = kill_sleep;
+            let mut notify_sleep = notify_sleep;
+
+            let exit_code = loop {
                 tokio::select! {
                     _ = &mut kill_rx => {
                         killed = true;
                         if let Some(ref g) = job_guard { g.terminate_now(); }
                         let _ = child.kill().await;
-                        -1
+                        break -1;
                     }
-                    _ = tokio::time::sleep(max_dur) => {
+                    _ = async {
+                        if let Some(ref mut s) = kill_sleep {
+                            s.await;
+                        }
+                    }, if kill_sleep.is_some() => {
                         timed_out = true;
                         if let Some(ref g) = job_guard { g.terminate_now(); }
                         let _ = child.kill().await;
-                        -1
+                        break -1;
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = notify_sleep {
+                            s.await;
+                        }
+                    }, if notify_sleep.is_some() && !notified_still_running => {
+                        notified_still_running = true;
+                        notify_sleep = None;
+                        let tail = tail_str(
+                            &log_buf_watch
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                            2000,
+                        );
+                        let after_secs = notify_after.map_or(0, |d| d.as_secs());
+                        hub_cl.post(AgentMessage::new(
+                            tid_cl.clone(),
+                            parent_cl.clone(),
+                            MessagePriority::High,
+                            format!("Background task `{tid_cl}` still running"),
+                            format!(
+                                "Task `{tid_cl}` ({summary_str}) is still running after {after_secs}s.\nLog: {}\nTail output:\n{tail}",
+                                lp_cl.display()
+                            ),
+                            true,
+                        ));
                     }
                     status = child.wait() => {
-                        status.ok().and_then(|s| s.code()).unwrap_or(-1)
-                    }
-                }
-            } else {
-                tokio::select! {
-                    _ = &mut kill_rx => {
-                        killed = true;
-                        if let Some(ref g) = job_guard { g.terminate_now(); }
-                        let _ = child.kill().await;
-                        -1
-                    }
-                    status = child.wait() => {
-                        status.ok().and_then(|s| s.code()).unwrap_or(-1)
+                        break status.ok().and_then(|s| s.code()).unwrap_or(-1);
                     }
                 }
             };
@@ -289,27 +314,27 @@ impl TaskManager {
 
         if let Ok(res) = tokio::time::timeout(wait_dur, &mut done_rx).await {
             let exit_code = res.unwrap_or(Ok(-1))?;
-            let (timed_out, full_out) = {
+            let timed_out = {
                 let guard = self
                     .tasks
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let rec = guard.get(&task_id);
-                let to = rec.is_some_and(|r| r.info.state == TaskState::TimedOut);
-                let txt = rec
-                    .map(|r| {
-                        r.log_tail
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clone()
-                    })
-                    .unwrap_or_default();
-                (to, txt)
+                guard
+                    .get(&task_id)
+                    .is_some_and(|r| r.info.state == TaskState::TimedOut)
             };
+            let full_stdout = stdout_buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let full_stderr = stderr_buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             return Ok(SpawnCommandResult::Finished(CommandOutput {
                 exit_code,
-                stdout: full_out,
-                stderr: String::new(),
+                stdout: full_stdout,
+                stderr: full_stderr,
                 timed_out,
                 duration_ms: started.elapsed().as_millis() as u64,
                 sandbox_backend,
@@ -626,6 +651,7 @@ impl TaskManager {
 async fn pump_stream<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     buf: Arc<Mutex<String>>,
+    separate_buf: Option<Arc<Mutex<String>>>,
     log_path: PathBuf,
     prefix: &str,
 ) {
@@ -636,10 +662,26 @@ async fn pump_stream<R: tokio::io::AsyncRead + Unpin>(
         .ok()
         .map(BufWriter::new);
     let mut lines_since_flush = 0usize;
-    let mut lines = BufReader::new(reader).lines();
+    let mut buf_reader = BufReader::new(reader);
+    let mut raw_line = Vec::new();
 
-    while let Ok(Some(line)) = lines.next_line().await {
-        let clean = sanitize_untrusted_text(&line).clean;
+    loop {
+        raw_line.clear();
+        let n = match buf_reader.read_until(b'\n', &mut raw_line).await {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        if raw_line.last() == Some(&b'\n') {
+            raw_line.pop();
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
+            }
+        }
+        let lossy = String::from_utf8_lossy(&raw_line);
+        let clean = sanitize_untrusted_text(&lossy).clean;
         let formatted = format!("{prefix}{clean}\n");
         if let Some(ref mut w) = writer {
             let _ = w.write_all(formatted.as_bytes());
@@ -649,21 +691,29 @@ async fn pump_stream<R: tokio::io::AsyncRead + Unpin>(
                 lines_since_flush = 0;
             }
         }
-        let mut guard = buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.push_str(&formatted);
-        if guard.len() > 64_000 {
-            let drain_to = guard.len() - 32_000;
-            let mut safe = drain_to;
-            while !guard.is_char_boundary(safe) && safe < guard.len() {
-                safe += 1;
-            }
-            guard.drain(..safe);
+        append_bounded(&buf, &formatted);
+        if let Some(ref sep) = separate_buf {
+            let raw_formatted = format!("{clean}\n");
+            append_bounded(sep, &raw_formatted);
         }
     }
     if let Some(ref mut w) = writer {
         let _ = w.flush();
+    }
+}
+
+fn append_bounded(buf: &Arc<Mutex<String>>, text: &str) {
+    let mut guard = buf
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.push_str(text);
+    if guard.len() > 64_000 {
+        let drain_to = guard.len() - 32_000;
+        let mut safe = drain_to;
+        while !guard.is_char_boundary(safe) && safe < guard.len() {
+            safe += 1;
+        }
+        guard.drain(..safe);
     }
 }
 
@@ -786,5 +836,84 @@ mod tests {
         let ts_no_match = (target_day as u64) * 86_400 + 9 * 3600 + 31 * 60;
         assert!(cron.matches_utc(ts_match));
         assert!(!cron.matches_utc(ts_no_match));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notification_timeout_notifies_without_killing_and_separates_stderr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = MessageHub::new(dir.path().join("messages"));
+        hub.register_inbox("coord");
+        let tm = TaskManager::new(dir.path().join("tasks"), hub.clone());
+
+        let res = tm
+            .spawn_or_run(
+                "echo out_line; echo err_line >&2; sleep 2; echo done_line",
+                Some("notify test"),
+                dir.path(),
+                Duration::from_secs(10),
+                None,
+                Some(200),
+                false,
+                Some(1),
+                "coord",
+            )
+            .await
+            .expect("spawn");
+
+        let task_id = match res {
+            SpawnCommandResult::Backgrounded { task_id, .. } => task_id,
+            other => panic!("expected backgrounded, got {other:?}"),
+        };
+
+        let msg1 = hub
+            .wait_next("coord", Duration::from_secs(3))
+            .await
+            .expect("still running notification");
+        assert!(msg1.title.contains("still running"));
+        let (mid_info, live_log) = tm.status(&task_id).expect("status");
+        assert_eq!(mid_info.state, TaskState::Running);
+        assert!(live_log.contains("[stderr] err_line"));
+
+        let msg2 = hub
+            .wait_next("coord", Duration::from_secs(5))
+            .await
+            .expect("completion notification");
+        assert!(msg2.title.contains("completed (exit_code=0)"));
+        let (done_info, _) = tm.status(&task_id).expect("status");
+        assert_eq!(done_info.state, TaskState::Completed { exit_code: 0 });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finished_output_keeps_stderr_distinct_and_handles_non_utf8() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = MessageHub::new(dir.path().join("messages"));
+        let tm = TaskManager::new(dir.path().join("tasks"), hub);
+
+        let res = tm
+            .spawn_or_run(
+                "printf 'alpha\\377\\nomega\\n'; printf 'err_msg\\n' >&2",
+                Some("utf8 and stderr"),
+                dir.path(),
+                Duration::from_secs(5),
+                None,
+                None,
+                false,
+                None,
+                "coord",
+            )
+            .await
+            .expect("run");
+
+        let out = match res {
+            SpawnCommandResult::Finished(o) => o,
+            other => panic!("expected finished, got {other:?}"),
+        };
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stdout.contains("alpha"));
+        assert!(out.stdout.contains("omega"));
+        assert!(!out.stdout.contains("err_msg"));
+        assert!(out.stderr.contains("err_msg"));
     }
 }

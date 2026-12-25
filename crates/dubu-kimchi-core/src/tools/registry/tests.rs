@@ -6,7 +6,7 @@ fn frozen_prefix_builtin_tools_sha256_is_invariant() {
     let prefix = FrozenPrefix::build(&[], &builtin_tool_specs());
     assert_eq!(
         prefix.sha256,
-        "d6985247ce272215778de01ad65d24a91ded5c449ee62f0d607f0bb069d65ec0"
+        "b1b65c160fe64499ae294164caa7c55b1ba515f301aa1682969881f4ec9f1aab"
     );
 }
 

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -150,6 +151,7 @@ pub struct ContextManager {
     obs_dir: PathBuf,
     last_tail_rendered: Option<String>,
     pinned_rules_emitted_in_epoch: bool,
+    active_subdir_rules: BTreeSet<PathBuf>,
 }
 
 impl ContextManager {
@@ -173,7 +175,17 @@ impl ContextManager {
             obs_dir,
             last_tail_rendered: None,
             pinned_rules_emitted_in_epoch: false,
+            active_subdir_rules: BTreeSet::new(),
         }
+    }
+
+    #[must_use]
+    pub fn active_subdir_rules(&self) -> &BTreeSet<PathBuf> {
+        &self.active_subdir_rules
+    }
+
+    pub fn active_subdir_rules_mut(&mut self) -> &mut BTreeSet<PathBuf> {
+        &mut self.active_subdir_rules
     }
 
     #[must_use]
@@ -325,10 +337,13 @@ impl ContextManager {
     pub fn record_reported_prompt_tokens(&mut self, prompt_tokens: usize) {
         if prompt_tokens > 0 {
             self.last_reported_prompt_tokens = prompt_tokens;
-            let raw_chars = self.raw_char_count();
-            if raw_chars >= 60 {
-                let observed_x100 = (raw_chars.saturating_mul(100) / prompt_tokens).clamp(270, 450);
-                self.chars_per_token_x100 = (self.chars_per_token_x100 * 3 + observed_x100) / 4;
+            if self.active_image_count() == 0 {
+                let raw_chars = self.raw_char_count();
+                if raw_chars >= 60 {
+                    let observed_x100 =
+                        (raw_chars.saturating_mul(100) / prompt_tokens).clamp(270, 450);
+                    self.chars_per_token_x100 = (self.chars_per_token_x100 * 3 + observed_x100) / 4;
+                }
             }
         }
     }
@@ -553,6 +568,7 @@ impl ContextManager {
 
         self.epoch += 1;
         self.last_reported_prompt_tokens = 0;
+        self.active_subdir_rules.clear();
 
         // Always append refreshed constraints/worktree/todo tail AFTER compaction when anything was compacted or state changed.
         let total_reclaimed =
@@ -771,6 +787,7 @@ impl ContextManager {
         let preserved_trailing_window = self.turns.len().saturating_sub(1);
         self.epoch = next_epoch;
         self.last_reported_prompt_tokens = 0;
+        self.active_subdir_rules.clear();
 
         let refreshed_tail = tail.render_with_options(true);
         self.last_tail_rendered = Some(refreshed_tail.clone());
@@ -822,6 +839,7 @@ impl ContextManager {
         self.turns = turns;
         self.last_tail_rendered = None;
         self.pinned_rules_emitted_in_epoch = false;
+        self.active_subdir_rules.clear();
     }
 
     #[must_use]

@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use super::stream::SseAccumulator;
 use super::{ChatRequest, ChatResponse, StreamDelta, UsageStats};
 use crate::config::{BackendKind, EndpointSpec, ThinkingEffort};
-use crate::llm::canonical::canonicalize_value;
+use crate::llm::canonical::{canonicalize_value, sha256_hex};
 use crate::llm::grammar::{build_llamacpp_gbnf, build_vllm_structural_tags};
 use crate::llm::parser::{RawNativeToolCall, parse_assistant_turn};
 use crate::types::{ChatMessage, ToolSpec};
@@ -627,6 +627,11 @@ pub(super) fn build_chat_payload_with_images(
             if req.stream {
                 root.insert("stream_options".to_owned(), json!({"include_usage": true}));
             }
+            if req.endpoint.prompt_cache_key
+                && let Some(key) = derive_prompt_cache_key(req.messages)
+            {
+                root.insert("prompt_cache_key".to_owned(), Value::String(key));
+            }
             if req.endpoint.use_structural_tags && !req.allowed_tools.is_empty() {
                 root.insert(
                     "structured_outputs".to_owned(),
@@ -643,6 +648,9 @@ pub(super) fn build_chat_payload_with_images(
             );
         }
         BackendKind::LlamaCpp => {
+            if let Some(cache_prompt) = req.endpoint.cache_prompt {
+                root.insert("cache_prompt".to_owned(), Value::Bool(cache_prompt));
+            }
             if req.endpoint.use_structural_tags && !req.allowed_tools.is_empty() {
                 root.insert(
                     "grammar".to_owned(),
@@ -687,6 +695,11 @@ pub(super) fn build_chat_payload_with_images(
                 "think".to_owned(),
                 Value::Bool(effort != ThinkingEffort::Off),
             );
+            if let Some(ref keep_alive) = req.endpoint.keep_alive
+                && !keep_alive.trim().is_empty()
+            {
+                root.insert("keep_alive".to_owned(), Value::String(keep_alive.clone()));
+            }
         }
         BackendKind::Dubu => {
             root.insert("top_k".to_owned(), json!(40));
@@ -719,6 +732,11 @@ pub(super) fn build_chat_payload_with_images(
             if req.endpoint.include_stream_usage && req.stream {
                 root.insert("stream_options".to_owned(), json!({"include_usage": true}));
             }
+            if req.endpoint.prompt_cache_key
+                && let Some(key) = derive_prompt_cache_key(req.messages)
+            {
+                root.insert("prompt_cache_key".to_owned(), Value::String(key));
+            }
             if req.endpoint.send_reasoning_effort {
                 root.insert(
                     "reasoning_effort".to_owned(),
@@ -747,6 +765,14 @@ pub(super) fn build_chat_payload_with_images(
     }
 
     (Value::Object(root), images_sent)
+}
+
+fn derive_prompt_cache_key(messages: &[ChatMessage]) -> Option<String> {
+    let sys = messages.iter().find(|m| m.role == "system")?;
+    if sys.content.is_empty() {
+        return None;
+    }
+    Some(sha256_hex(&sys.content))
 }
 
 fn parse_duration_header(raw: &str) -> Option<u64> {
@@ -948,4 +974,82 @@ pub(super) fn extract_ollama_num_ctx(show_val: &Value) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use crate::config::ContextBudget;
+
+    #[test]
+    fn emits_cache_prompt_keep_alive_and_prompt_cache_key() {
+        let msgs = vec![
+            ChatMessage::system("frozen system prefix"),
+            ChatMessage::user("hi"),
+        ];
+        let budget = ContextBudget::default();
+        let expected_key = sha256_hex("frozen system prefix");
+
+        let llama_ep = EndpointSpec {
+            backend: BackendKind::LlamaCpp,
+            cache_prompt: Some(true),
+            ..EndpointSpec::default()
+        };
+        let llama_payload = build_chat_payload(
+            &ChatRequest {
+                endpoint: &llama_ep,
+                messages: &msgs,
+                allowed_tools: &[],
+                budget: &budget,
+                estimated_prompt_tokens: 10,
+                stream: false,
+                thinking_override: None,
+                session_id: None,
+            },
+            128,
+        );
+        assert_eq!(llama_payload["cache_prompt"], json!(true));
+
+        let ollama_ep = EndpointSpec {
+            backend: BackendKind::Ollama,
+            keep_alive: Some("10m".to_owned()),
+            ..EndpointSpec::default()
+        };
+        let ollama_payload = build_chat_payload(
+            &ChatRequest {
+                endpoint: &ollama_ep,
+                messages: &msgs,
+                allowed_tools: &[],
+                budget: &budget,
+                estimated_prompt_tokens: 10,
+                stream: false,
+                thinking_override: None,
+                session_id: None,
+            },
+            128,
+        );
+        assert_eq!(ollama_payload["keep_alive"], json!("10m"));
+
+        for backend in [BackendKind::Vllm, BackendKind::OpenAiCompat] {
+            let ep = EndpointSpec {
+                backend,
+                prompt_cache_key: true,
+                ..EndpointSpec::default()
+            };
+            let payload = build_chat_payload(
+                &ChatRequest {
+                    endpoint: &ep,
+                    messages: &msgs,
+                    allowed_tools: &[],
+                    budget: &budget,
+                    estimated_prompt_tokens: 10,
+                    stream: false,
+                    thinking_override: None,
+                    session_id: None,
+                },
+                128,
+            );
+            assert_eq!(payload["prompt_cache_key"], json!(expected_key));
+        }
+    }
 }

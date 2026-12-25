@@ -39,7 +39,7 @@ impl FrozenPrefix {
             tools,
             "You are a Dubu Kimchi worker in an isolated Git worktree.\n\
              Use the tools listed in <runtime_state> for the current phase.\n\
-             To call a tool, emit <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>.\n\
+             To call a tool, emit <tool_call>\n{\"name\":\"...\",\"arguments\":{...}}\n</tool_call>.\n\
              Complete the assigned task and call `submit_results` with the requested schema.\n\
              Never fabricate file contents, line hashes, or test results.\n\n",
         )
@@ -155,5 +155,15 @@ mod tests {
         assert_eq!(pa.sha256, pb.sha256);
         assert_eq!(pa.system_prompt, pb.system_prompt);
         pa.verify_invariant().expect("valid");
+    }
+
+    #[test]
+    fn swarm_prefix_matches_xgrammar_structural_tag_newlines() {
+        let p = FrozenPrefix::build_for_swarm(&[], &[]);
+        assert!(
+            p.system_prompt
+                .contains("<tool_call>\n{\"name\":\"...\",\"arguments\":{...}}\n</tool_call>")
+        );
+        p.verify_invariant().expect("valid");
     }
 }

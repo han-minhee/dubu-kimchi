@@ -88,6 +88,7 @@ async fn egress_proxy_blocks_disallowed_hosts_and_allows_localhost() {
     let proxy = EgressProxy::start(EgressPolicy {
         allowlist_hosts: vec![],
         allow_localhost: true,
+        ..EgressPolicy::default()
     })
     .await
     .expect("start proxy");

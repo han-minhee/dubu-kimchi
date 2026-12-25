@@ -96,9 +96,15 @@ fn extract_brace_lang(lines: &[&str], lang: LangKind) -> Vec<CodeSymbol> {
     while idx < lines.len() {
         let line = lines[idx];
         let matched = match lang {
-            LangKind::Rust => RE_RUST
-                .captures(line)
-                .map(|c| (c[1].to_owned(), c[2].to_owned())),
+            LangKind::Rust => RE_RUST.captures(line).map(|c| {
+                let raw_name = &c[2];
+                let name = if raw_name.ends_with('<') && !raw_name.contains('>') {
+                    raw_name.trim_end_matches('<')
+                } else {
+                    raw_name
+                };
+                (c[1].to_owned(), name.to_owned())
+            }),
             LangKind::TsJs => RE_TS
                 .captures(line)
                 .map(|c| (c[1].trim_end_matches('*').to_owned(), c[2].to_owned())),
@@ -119,7 +125,7 @@ fn extract_brace_lang(lines: &[&str], lang: LangKind) -> Vec<CodeSymbol> {
 
         if let Some((kind, name)) = matched {
             let start_line = idx + 1;
-            let end_line = find_brace_block_end(lines, idx) + 1;
+            let end_line = find_brace_block_end(lines, idx, matches!(lang, LangKind::Rust)) + 1;
             let block_hash = sha256_lines_prefix8(&lines[idx..end_line]);
             let is_fn = matches!(kind.as_str(), "fn" | "function" | "func");
             symbols.push(CodeSymbol {
@@ -141,10 +147,11 @@ fn extract_brace_lang(lines: &[&str], lang: LangKind) -> Vec<CodeSymbol> {
     symbols
 }
 
-fn find_brace_block_end(lines: &[&str], start_idx: usize) -> usize {
+fn find_brace_block_end(lines: &[&str], start_idx: usize, is_rust: bool) -> usize {
     let mut depth: i32 = 0;
     let mut saw_open = false;
     let mut in_block_comment = false;
+    let mut in_raw_string: Option<usize> = None;
 
     for (offset, line) in lines[start_idx..].iter().enumerate() {
         let bytes = line.as_bytes();
@@ -154,6 +161,18 @@ fn find_brace_block_end(lines: &[&str], start_idx: usize) -> usize {
 
         while i < bytes.len() {
             let ch = bytes[i];
+            if let Some(hashes) = in_raw_string {
+                if ch == b'"'
+                    && i + hashes < bytes.len()
+                    && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
+                {
+                    in_raw_string = None;
+                    i += 1 + hashes;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
             if in_block_comment {
                 if ch == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
                     in_block_comment = false;
@@ -184,6 +203,20 @@ fn find_brace_block_end(lines: &[&str], start_idx: usize) -> usize {
                     continue;
                 }
             }
+            if is_rust && let Some((hashes, end_pos)) = match_rust_raw_string_start(bytes, i) {
+                in_raw_string = Some(hashes);
+                i = end_pos;
+                continue;
+            }
+            if is_rust && ch == b'\'' {
+                if let Some(char_end) = match_rust_char_literal_end(line, i) {
+                    i = char_end;
+                } else {
+                    // Rust lifetime (`'a`, `'static`) or loop label: do not open a quote state.
+                    i += 1;
+                }
+                continue;
+            }
             if ch == b'"' || ch == b'\'' {
                 in_string = Some(ch);
                 i += 1;
@@ -200,11 +233,74 @@ fn find_brace_block_end(lines: &[&str], start_idx: usize) -> usize {
             }
             i += 1;
         }
-        if !saw_open && line.trim_end().ends_with(';') {
+        if !saw_open && in_raw_string.is_none() && line.trim_end().ends_with(';') {
             return start_idx + offset;
         }
     }
     start_idx
+}
+
+fn match_rust_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    if prev_is_ident {
+        return None;
+    }
+    let mut j = if bytes[i] == b'r' {
+        i + 1
+    } else if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'r'
+    {
+        i + 2
+    } else {
+        return None;
+    };
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'"' {
+        Some((hashes, j + 1))
+    } else {
+        None
+    }
+}
+
+fn match_rust_char_literal_end(line: &str, quote_idx: usize) -> Option<usize> {
+    let rest = &line[quote_idx + 1..];
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if first == '\\' {
+        let (_, esc) = chars.next()?;
+        match esc {
+            'x' => {
+                chars.next()?;
+                chars.next()?;
+            }
+            'u' => {
+                let (_, open) = chars.next()?;
+                if open != '{' {
+                    return None;
+                }
+                loop {
+                    let (_, ch) = chars.next()?;
+                    if ch == '}' {
+                        break;
+                    }
+                    if !ch.is_ascii_hexdigit() && ch != '_' {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let (close_off, close) = chars.next()?;
+        (close == '\'').then_some(quote_idx + 1 + close_off + 1)
+    } else if first != '\'' {
+        let (close_off, close) = chars.next()?;
+        (close == '\'').then_some(quote_idx + 1 + close_off + 1)
+    } else {
+        None
+    }
 }
 
 fn extract_python(lines: &[&str]) -> Vec<CodeSymbol> {
@@ -320,5 +416,32 @@ mod tests {
         assert_eq!(py_syms[0].name, "Worker");
         assert_eq!(py_syms[0].end_line, 3);
         assert_eq!(py_syms[2].name, "helper");
+    }
+
+    #[test]
+    fn rust_outline_handles_lifetimes_char_literals_and_raw_strings() {
+        let rs = concat!(
+            "pub fn parse<'a>(input: &'a str, tag: &'static str) -> char {\n",
+            "    let brace = '}';\n",
+            "    let escaped = '\\'';\n",
+            "    let raw1 = r#\"} not end \"#;\n",
+            "    let raw2 = r##\"outer \"# } \"##;\n",
+            "    let multi = r#\"\n",
+            "}\n",
+            "\"#;\n",
+            "    let _ = (input, tag, brace, escaped, raw1, raw2, multi);\n",
+            "    '\\n'\n",
+            "}\n",
+            "\n",
+            "pub fn after() {}\n",
+        );
+        let syms = extract_outline(Path::new("lib.rs"), rs);
+        assert_eq!(syms.len(), 2);
+        assert_eq!(syms[0].name, "parse");
+        assert_eq!(syms[0].start_line, 1);
+        assert_eq!(syms[0].end_line, 11);
+        assert_eq!(syms[1].name, "after");
+        assert_eq!(syms[1].start_line, 13);
+        assert_eq!(syms[1].end_line, 13);
     }
 }

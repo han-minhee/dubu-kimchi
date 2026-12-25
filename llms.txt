@@ -4,6 +4,7 @@ Dubu Kimchi is a Rust coding-agent harness for local and OpenAI-compatible model
 
 - [Deep research configuration, evidence review windows, commands, and session API](README.md#deep-research)
 - [Project guide](README.md)
+- [Rules, custom commands, permissions, and hooks](README.md#rules-custom-commands-permissions-and-hooks)
 - [Swarm configuration and result handling](README.md#architecture)
 - [OpenAI-compatible tool history](README.md#architecture)
 - [Example configuration](dubu-kimchi.example.toml)
@@ -13,18 +14,18 @@ Dubu Kimchi is a Rust coding-agent harness for local and OpenAI-compatible model
 
 ## CLI Commands
 
-Global flags: `-c/--config`, `-w/--workdir`, `-s/--set KEY=VALUE`, `--mode <safe|workspace|headless>`, `--json`.
-Bare `dubu-kimchi` launches the responsive TUI (`--remote`, `--token`); `--plain` launches the line-based REPL.
+Global flags: `-c/--config` (auto-discovers `.dubu-kimchi/config.toml`, `dubu-kimchi.toml`, or global config), `-w/--workdir`, `-s/--set KEY=VALUE`, `--mode <safe|workspace|headless>`, `--json`.
+Bare `dubu-kimchi` launches the responsive TUI (`--remote`, `--token`); `--plain` launches the line-based REPL (`/undo`, `/redo`, `/fork`, `/diff`, `/export`, `/commands`, custom Markdown commands, `/skill:<name>`, `@file` mentions, `\` continuation).
 
 | Command | Purpose |
 | --- | --- |
-| `run` | Execute a single autonomous task |
+| `run` | Execute a single autonomous task (Ctrl+C cancels cleanly; `--thinking` validated) |
 | `research` | Research a question using the configured SearXNG instance |
 | `serve` | Start the remote Web UI and API server |
-| `sessions` | List (default), `resume`, or inspect `trace` for persisted sessions |
+| `sessions` | `list` (default, `-q`), `resume` (`--plan-only`/`--exec`/`--thinking`/`--image`), `trace`, `export`, `fork`, or `delete` persisted sessions |
 | `doctor` | Verify endpoints (preflight) and inspect API/model limits and usage |
-| `swarm` | Run parallel subtasks in isolated git worktrees from a TOML spec |
-| `bench` | Run a controlled benchmark suite alternating profiles |
+| `swarm` | Run parallel subtasks in isolated git worktrees from a TOML spec (streams live progress) |
+| `bench` | Run a controlled benchmark suite alternating profiles (`--json` supported) |
 
 ## Crates
 

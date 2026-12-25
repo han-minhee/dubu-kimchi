@@ -10,16 +10,19 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use bytes::Bytes;
 use dubu_kimchi_core::runtime::interaction::InteractionResponse;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::hub::DaemonState;
 use crate::protocol::{
-    CompactSessionReq, CompactSessionResp, LoginReq, PromptReq, SessionsListResp, SettingsReq,
-    StartSessionReq, SwarmReq,
+    CancelSessionResp, CommandsListResp, CompactSessionReq, CompactSessionResp, DeleteSessionResp,
+    ForkSessionReq, ForkSessionResp, LoginReq, PromptReq, SessionsListResp, SettingsReq,
+    StartSessionReq, SwarmReq, UndoSessionReq, WorkspaceFilesResp,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -29,6 +32,33 @@ pub struct AuthQuery {
     pub token: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct SessionsQuery {
+    pub token: Option<String>,
+    pub q: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DiffQuery {
+    pub token: Option<String>,
+    pub path: Option<String>,
+    #[serde(default)]
+    pub staged: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ExportQuery {
+    pub token: Option<String>,
+    pub format: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct WorkspaceFilesQuery {
+    pub token: Option<String>,
+    pub q: Option<String>,
+    pub limit: Option<usize>,
+}
+
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     Router::new()
         .route("/", get(index_handler))
@@ -36,12 +66,23 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/auth/login", post(login_handler))
         .route("/api/status", get(status_handler))
         .route("/api/settings", post(settings_handler))
+        .route("/api/commands", get(list_commands_handler))
+        .route("/api/workspace/files", get(workspace_files_handler))
         .route(
             "/api/sessions",
             get(list_sessions_handler).post(start_session_handler),
         )
-        .route("/api/sessions/{id}", get(session_detail_handler))
+        .route(
+            "/api/sessions/{id}",
+            get(session_detail_handler).delete(delete_session_handler),
+        )
         .route("/api/sessions/{id}/prompt", post(prompt_handler))
+        .route("/api/sessions/{id}/cancel", post(cancel_session_handler))
+        .route("/api/sessions/{id}/undo", post(undo_session_handler))
+        .route("/api/sessions/{id}/redo", post(redo_session_handler))
+        .route("/api/sessions/{id}/fork", post(fork_session_handler))
+        .route("/api/sessions/{id}/diff", get(session_diff_handler))
+        .route("/api/sessions/{id}/export", get(export_session_handler))
         .route("/api/sessions/{id}/compact", post(compact_session_handler))
         .route("/api/sessions/{id}/artifacts", get(list_artifacts_handler))
         .route(
@@ -76,7 +117,7 @@ pub async fn serve(state: Arc<DaemonState>, bind_addr: &str) -> Result<SocketAdd
 fn check_auth(
     state: &DaemonState,
     headers: &HeaderMap,
-    query: Option<&AuthQuery>,
+    token_param: Option<&str>,
 ) -> std::result::Result<(), Response> {
     if state.auth_token.is_none() {
         return Ok(());
@@ -89,8 +130,7 @@ fn check_auth(
     {
         return Ok(());
     }
-    if let Some(q) = query
-        && let Some(ref tok) = q.token
+    if let Some(tok) = token_param
         && state.verify_token(tok.trim())
     {
         return Ok(());
@@ -109,6 +149,33 @@ fn check_auth(
         Json(json!({"error": "unauthorized: valid bearer token or cookie required"})),
     )
         .into_response())
+}
+
+fn parse_optional_json<T: DeserializeOwned + Default>(
+    body: &Bytes,
+) -> std::result::Result<T, Response> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("invalid JSON body: {e}")})),
+        )
+            .into_response()
+    })
+}
+
+fn map_session_err(err: anyhow::Error) -> Response {
+    let msg = err.to_string();
+    let status = if msg.contains("not found") {
+        StatusCode::NOT_FOUND
+    } else if msg.contains("active session") || msg.contains("is running") {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(json!({"error": msg}))).into_response()
 }
 
 async fn index_handler() -> Html<&'static str> {
@@ -147,7 +214,7 @@ async fn status_handler(
     headers: HeaderMap,
     Query(q): Query<AuthQuery>,
 ) -> Response {
-    if let Err(e) = check_auth(&state, &headers, Some(&q)) {
+    if let Err(e) = check_auth(&state, &headers, q.token.as_deref()) {
         return e;
     }
     Json(state.status().await).into_response()
@@ -175,15 +242,47 @@ async fn settings_handler(
     }
 }
 
-async fn list_sessions_handler(
+async fn list_commands_handler(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,
     Query(q): Query<AuthQuery>,
 ) -> Response {
-    if let Err(e) = check_auth(&state, &headers, Some(&q)) {
+    if let Err(e) = check_auth(&state, &headers, q.token.as_deref()) {
         return e;
     }
-    match state.list_sessions() {
+    Json(CommandsListResp {
+        commands: state.list_commands(),
+    })
+    .into_response()
+}
+
+async fn workspace_files_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceFilesQuery>,
+) -> Response {
+    if let Err(e) = check_auth(&state, &headers, q.token.as_deref()) {
+        return e;
+    }
+    match state.workspace_files(q.q.as_deref(), q.limit) {
+        Ok(files) => Json(WorkspaceFilesResp { files }).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_sessions_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(q): Query<SessionsQuery>,
+) -> Response {
+    if let Err(e) = check_auth(&state, &headers, q.token.as_deref()) {
+        return e;
+    }
+    match state.list_sessions_filtered(q.q.as_deref()) {
         Ok(sessions) => Json(SessionsListResp { sessions }).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -229,6 +328,24 @@ async fn session_detail_handler(
     }
 }
 
+async fn delete_session_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(e) = check_auth(&state, &headers, None) {
+        return e;
+    }
+    match state.delete_session(&id) {
+        Ok(()) => Json(DeleteSessionResp {
+            session_id: id,
+            deleted: true,
+        })
+        .into_response(),
+        Err(e) => map_session_err(e),
+    }
+}
+
 async fn prompt_handler(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -252,6 +369,114 @@ async fn prompt_handler(
             Json(json!({"error": e.to_string()})),
         )
             .into_response(),
+    }
+}
+
+async fn cancel_session_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(e) = check_auth(&state, &headers, None) {
+        return e;
+    }
+    match state.cancel_session(&id).await {
+        Ok(cancelled) => Json(CancelSessionResp {
+            session_id: id,
+            cancelled,
+        })
+        .into_response(),
+        Err(e) => map_session_err(e),
+    }
+}
+
+async fn undo_session_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = check_auth(&state, &headers, None) {
+        return e;
+    }
+    let req: UndoSessionReq = match parse_optional_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.undo_session(&id, req.mode, req.checkpoint_id).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_session_err(e),
+    }
+}
+
+async fn redo_session_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(e) = check_auth(&state, &headers, None) {
+        return e;
+    }
+    match state.redo_session(&id).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_session_err(e),
+    }
+}
+
+async fn fork_session_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = check_auth(&state, &headers, None) {
+        return e;
+    }
+    let req: ForkSessionReq = match parse_optional_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.fork_session(&id, req.at_turn) {
+        Ok(forked) => (
+            StatusCode::CREATED,
+            Json(ForkSessionResp {
+                source_session_id: id,
+                session_id: forked.session_id,
+                forked_from_turn: forked.forked_from_turn,
+            }),
+        )
+            .into_response(),
+        Err(e) => map_session_err(e),
+    }
+}
+
+async fn session_diff_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<DiffQuery>,
+) -> Response {
+    if let Err(e) = check_auth(&state, &headers, q.token.as_deref()) {
+        return e;
+    }
+    match state.session_diff(&id, q.path.as_deref(), q.staged).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_session_err(e),
+    }
+}
+
+async fn export_session_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ExportQuery>,
+) -> Response {
+    if let Err(e) = check_auth(&state, &headers, q.token.as_deref()) {
+        return e;
+    }
+    match state.export_session(&id, q.format.as_deref().unwrap_or("md")) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_session_err(e),
     }
 }
 
@@ -325,7 +550,7 @@ async fn kill_task_handler(
     if let Err(e) = check_auth(&state, &headers, None) {
         return e;
     }
-    match state.kill_task(&id, &task_id) {
+    match state.kill_task(&id, &task_id).await {
         Ok(()) => Json(json!({"killed": task_id})).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -395,7 +620,7 @@ async fn sse_events_handler(
     headers: HeaderMap,
     Query(q): Query<AuthQuery>,
 ) -> Response {
-    if let Err(e) = check_auth(&state, &headers, Some(&q)) {
+    if let Err(e) = check_auth(&state, &headers, q.token.as_deref()) {
         return e;
     }
     let rx = state.subscribe();
@@ -426,7 +651,7 @@ async fn ws_handler(
     Query(q): Query<AuthQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Err(e) = check_auth(&state, &headers, Some(&q)) {
+    if let Err(e) = check_auth(&state, &headers, q.token.as_deref()) {
         return e;
     }
     ws.on_upgrade(move |socket| handle_ws_socket(state, socket))
@@ -435,19 +660,26 @@ async fn ws_handler(
 async fn handle_ws_socket(state: Arc<DaemonState>, socket: WebSocket) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.subscribe();
+    let (err_tx, mut err_rx) = mpsc::unbounded_channel::<String>();
 
     let send_task = tokio::spawn(async move {
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if let Ok(txt) = serde_json::to_string(&ev)
-                        && sender.send(Message::Text(txt.into())).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+            let txt = tokio::select! {
+                ev = rx.recv() => match ev {
+                    Ok(ev) => match serde_json::to_string(&ev) {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                msg = err_rx.recv() => match msg {
+                    Some(s) => s,
+                    None => break,
+                },
+            };
+            if sender.send(Message::Text(txt.into())).await.is_err() {
+                break;
             }
         }
     });
@@ -456,36 +688,60 @@ async fn handle_ws_socket(state: Arc<DaemonState>, socket: WebSocket) {
         let Message::Text(txt) = msg else {
             continue;
         };
-        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
-            continue;
+        let val = match serde_json::from_str::<Value>(&txt) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = err_tx.send(json!({"event": "error", "message": e.to_string()}).to_string());
+                continue;
+            }
         };
-        match val.get("action").and_then(Value::as_str) {
+        let action_err = match val.get("action").and_then(Value::as_str) {
             Some("start_session") => {
-                if let Ok(req) = serde_json::from_value::<StartSessionReq>(val["payload"].clone()) {
-                    let _ = state.start_or_resume_session(req).await;
+                match serde_json::from_value::<StartSessionReq>(val["payload"].clone()) {
+                    Ok(req) => state.start_or_resume_session(req).await.err().map(|e| e.to_string()),
+                    Err(e) => Some(e.to_string()),
                 }
             }
             Some("send_prompt") => {
                 if let (Some(sid), Some(prompt)) =
                     (val["session_id"].as_str(), val["prompt"].as_str())
                 {
-                    let _ = state.send_prompt(sid, prompt.to_owned()).await;
+                    state
+                        .send_prompt(sid, prompt.to_owned())
+                        .await
+                        .err()
+                        .map(|e| e.to_string())
+                } else {
+                    Some("send_prompt requires session_id and prompt".to_owned())
+                }
+            }
+            Some("cancel_session") => {
+                if let Some(sid) = val["session_id"].as_str() {
+                    state.cancel_session(sid).await.err().map(|e| e.to_string())
+                } else {
+                    Some("cancel_session requires session_id".to_owned())
                 }
             }
             Some("resolve_interaction") => {
-                if let Some(pid) = val["prompt_id"].as_str()
-                    && let Ok(resp) =
-                        serde_json::from_value::<InteractionResponse>(val["response"].clone())
-                {
-                    let _ = state.resolve_interaction(pid, resp);
+                if let Some(pid) = val["prompt_id"].as_str() {
+                    match serde_json::from_value::<InteractionResponse>(val["response"].clone()) {
+                        Ok(resp) => state.resolve_interaction(pid, resp).err().map(|e| e.to_string()),
+                        Err(e) => Some(e.to_string()),
+                    }
+                } else {
+                    Some("resolve_interaction requires prompt_id".to_owned())
                 }
             }
             Some("update_settings") => {
-                if let Ok(req) = serde_json::from_value::<SettingsReq>(val["payload"].clone()) {
-                    let _ = state.update_settings(req);
+                match serde_json::from_value::<SettingsReq>(val["payload"].clone()) {
+                    Ok(req) => state.update_settings(req).err().map(|e| e.to_string()),
+                    Err(e) => Some(e.to_string()),
                 }
             }
-            _ => {}
+            other => Some(format!("unknown ws action: {}", other.unwrap_or("(missing)"))),
+        };
+        if let Some(message) = action_err {
+            let _ = err_tx.send(json!({"event": "error", "message": message}).to_string());
         }
     }
 

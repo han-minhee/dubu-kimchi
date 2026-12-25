@@ -1,17 +1,19 @@
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::config::{
-    BackendKind, CompactionMode, Config, EndpointSpec, ThinkingEffort, VisionRouting,
+    BackendKind, CompactionMode, Config, EndpointSpec, PlanReviewPolicy, ThinkingEffort,
+    VisionRouting,
 };
 use crate::context::epoch::{CompactionReport, ContextManager, RuntimeStateTail};
 use crate::context::prefix::FrozenPrefix;
@@ -24,13 +26,15 @@ use crate::orchestrator::swarm::SwarmCoordinator;
 use crate::orchestrator::trace::{TraceLogger, TraceStats};
 use crate::path_util::normalize_path;
 use crate::runtime::artifacts::{ArtifactStore, SessionSnapshot, TranscriptLogger};
-use crate::runtime::interaction::{HeadlessInteraction, SharedInteraction};
+use crate::runtime::checkpoints::{CheckpointEntry, CheckpointStore, RewindMode};
+use crate::runtime::hooks::{HookDecision, HookEvent, HookRunner};
+use crate::runtime::interaction::{ArtifactFeedbackDecision, HeadlessInteraction, SharedInteraction};
 use crate::runtime::messaging::{AgentMessage, MessageHub, now_ms};
 use crate::runtime::subagents::SubagentManager;
 use crate::runtime::tasks::TaskManager;
 use crate::sandbox::egress::EgressProxy;
 use crate::sandbox::os::SandboxedRunner;
-use crate::sandbox::policy::SharedApprover;
+use crate::sandbox::policy::{PermissionStore, SharedApprover};
 use crate::tools::git::{git_branch, git_diff, git_repo_root, git_status_lines};
 use crate::tools::registry::{
     ToolControlSignal, ToolExecutor, builtin_tool_specs, tools_for_phase_filtered,
@@ -85,6 +89,11 @@ pub enum UiEvent {
         is_error: bool,
         summary: String,
     },
+    FileDiff {
+        path: String,
+        strategy: String,
+        diff: String,
+    },
     FocusUpdated(String),
     StepsUpdated(Vec<PlanStep>),
     ArtifactWritten {
@@ -117,6 +126,7 @@ pub struct OrchestratorOptions {
     pub read_only_only: bool,
     pub worker_output_schema: Option<Value>,
     pub session_id: Option<String>,
+    pub cancel_rx: Option<watch::Receiver<bool>>,
 }
 
 impl Default for OrchestratorOptions {
@@ -130,6 +140,7 @@ impl Default for OrchestratorOptions {
             read_only_only: false,
             worker_output_schema: None,
             session_id: None,
+            cancel_rx: None,
         }
     }
 }
@@ -157,6 +168,9 @@ pub struct Orchestrator {
     pub tasks: TaskManager,
     pub artifacts: ArtifactStore,
     pub subagents: Arc<SubagentManager>,
+    pub checkpoints: Arc<Mutex<CheckpointStore>>,
+    pub permissions: Arc<RwLock<PermissionStore>>,
+    pub hooks: Arc<HookRunner>,
     pub limit_tracker: Arc<ApiLimitTracker>,
     pub client: LlmClient,
     pub residency: ResidencyManager,
@@ -165,6 +179,10 @@ pub struct Orchestrator {
     pub options: OrchestratorOptions,
     pub user_interrupt_rx: Option<mpsc::UnboundedReceiver<String>>,
     pub compact_rx: Option<mpsc::UnboundedReceiver<CompactCommand>>,
+    active_subdir_rules_shared: Arc<Mutex<BTreeSet<PathBuf>>>,
+    parent_session_id: Option<String>,
+    forked_from_turn: Option<usize>,
+    pending_resume_warning: Option<String>,
     cached_git_branch: String,
     cached_dirty_files: Vec<String>,
     git_state_dirty: bool,
@@ -219,6 +237,7 @@ impl Orchestrator {
             hub_opt,
             0,
             None,
+            false,
         )
         .await
     }
@@ -241,6 +260,7 @@ impl Orchestrator {
             hub_opt,
             0,
             limit_tracker_opt,
+            false,
         )
         .await
     }
@@ -255,8 +275,10 @@ impl Orchestrator {
         hub_opt: Option<MessageHub>,
         start_step_index: usize,
         limit_tracker_opt: Option<Arc<ApiLimitTracker>>,
+        preserve_start_phase: bool,
     ) -> Result<Self> {
-        if !options.plan_only
+        if !preserve_start_phase
+            && !options.plan_only
             && options.start_phase == Phase::Plan
             && config.orchestrator.skip_initial_plan
         {
@@ -349,7 +371,11 @@ impl Orchestrator {
             config.context_budget.strip_old_thinking_on_compact,
         );
 
-        let egress_proxy = EgressProxy::start(config.egress.clone()).await?;
+        let egress_proxy = EgressProxy::start_with_blocked_ports(
+            config.egress.clone(),
+            config.egress.blocked_localhost_ports.clone(),
+        )
+        .await?;
         let proxy_url = egress_proxy.proxy_url();
         let client = LlmClient::with_limits(Arc::clone(&limit_tracker));
         let residency = ResidencyManager::new(
@@ -360,6 +386,14 @@ impl Orchestrator {
             client.clone(),
         );
 
+        let checkpoints = Arc::new(Mutex::new(CheckpointStore::load_or_new(&session_dir)));
+        let permissions = Arc::new(RwLock::new(PermissionStore::load(
+            &worktree,
+            &config.permissions,
+        )));
+        let hooks = Arc::new(HookRunner::load(&worktree, &config.hooks));
+        let active_subdir_rules_shared = Arc::new(Mutex::new(BTreeSet::new()));
+
         let executor = ToolExecutor {
             agent_id: agent_id.clone(),
             worktree: worktree.clone(),
@@ -367,7 +401,7 @@ impl Orchestrator {
             skills,
             approver,
             interaction,
-            runner: SandboxedRunner::new(),
+            runner: SandboxedRunner::new().with_require_isolation(config.sandbox_require_isolation),
             proxy_url: Some(proxy_url),
             lsp_command: config.lsp_command.clone(),
             max_output_chars: config.context_budget.max_tool_output_chars.max(1024),
@@ -380,7 +414,18 @@ impl Orchestrator {
             artifacts: artifacts.clone(),
             subagents: Arc::clone(&subagents),
             default_wait_ms: config.orchestrator.default_wait_ms_before_async,
-        };
+            session_dir: None,
+            checkpoints: None,
+            permissions: None,
+            hooks: None,
+            active_subdir_rules: None,
+            obs_spill_seq: None,
+        }
+        .with_session_dir(session_dir.clone())
+        .with_checkpoints(Arc::clone(&checkpoints))
+        .with_permissions(Arc::clone(&permissions))
+        .with_hooks(Arc::clone(&hooks))
+        .with_active_subdir_rules(Arc::clone(&active_subdir_rules_shared));
 
         Ok(Self {
             config,
@@ -405,6 +450,9 @@ impl Orchestrator {
             tasks,
             artifacts,
             subagents,
+            checkpoints,
+            permissions,
+            hooks,
             limit_tracker,
             client,
             residency,
@@ -413,14 +461,19 @@ impl Orchestrator {
             options,
             user_interrupt_rx: None,
             compact_rx: None,
+            active_subdir_rules_shared,
+            parent_session_id: None,
+            forked_from_turn: None,
+            pending_resume_warning: None,
             cached_git_branch: String::new(),
             cached_dirty_files: Vec::new(),
             git_state_dirty: true,
         })
     }
 
-    /// Resume a persisted session from `<worktree>/.dubu-kimchi/sessions/<session_id>/state.json`
-    /// starting back in `Phase::Plan` with restored turns, steps, focus, and epoch state.
+    /// Resume a persisted session from `<worktree>/.dubu-kimchi/sessions/<session_id>/state.json`,
+    /// preserving non-terminal `Phase` (unless overridden by `options.start_phase`), stats,
+    /// plan review count, agent id, turns, steps, focus, and epoch state.
     pub async fn resume(
         config: Config,
         worktree: &Path,
@@ -434,7 +487,14 @@ impl Orchestrator {
             bail!("open the saved research report or start a new research session");
         }
         options.session_id = Some(snap.session_id.clone());
-        options.start_phase = Phase::Plan;
+        let preserve_phase = if options.start_phase == Phase::Plan
+            && !matches!(snap.phase, Phase::Done | Phase::Failed)
+        {
+            options.start_phase = snap.phase;
+            true
+        } else {
+            false
+        };
 
         let mut orch = Self::create_internal(
             config,
@@ -445,6 +505,7 @@ impl Orchestrator {
             None,
             snap.transcript_step_index,
             None,
+            preserve_phase,
         )
         .await?;
 
@@ -453,9 +514,119 @@ impl Orchestrator {
         orch.steps = snap.steps;
         orch.plan = snap.plan;
         orch.exec_invocations_since_review = snap.exec_invocations_since_review;
+        orch.plan_reviews_done = snap.plan_reviews_done;
+        orch.parent_session_id = snap.parent_session_id;
+        orch.forked_from_turn = snap.forked_from_turn;
         orch.created_ms = snap.created_ms;
+
+        if let Some(ref saved_agent_id) = snap.agent_id
+            && !saved_agent_id.trim().is_empty()
+            && saved_agent_id != &orch.agent_id
+        {
+            orch.agent_id = saved_agent_id.clone();
+            orch.executor.agent_id = saved_agent_id.clone();
+            orch.hub.register_inbox(saved_agent_id);
+        }
+
+        let current_prefix_sha = orch.ctx.prefix.sha256.clone();
+        if let Some(ref saved_prefix) = snap.prefix_sha256
+            && saved_prefix != &current_prefix_sha
+        {
+            let msg = format!(
+                "Prefix SHA-256 drift detected on resume (saved {saved_prefix}, current {current_prefix_sha})"
+            );
+            orch.trace.log(
+                "prefix_drift_warning",
+                orch.phase,
+                None,
+                None,
+                json!({
+                    "saved_prefix_sha256": saved_prefix,
+                    "current_prefix_sha256": current_prefix_sha,
+                }),
+            );
+            orch.pending_resume_warning = Some(msg);
+        }
+
+        let mut restored_stats = snap.stats;
+        if restored_stats.prefix_sha256.is_empty() {
+            restored_stats.prefix_sha256 = current_prefix_sha;
+        }
+        orch.trace.stats = restored_stats;
+
         orch.ctx.restore_turns(snap.epoch, snap.turns);
+        orch.active_subdir_rules_shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         Ok(orch)
+    }
+
+    #[must_use]
+    pub fn list_checkpoints(&self) -> Vec<CheckpointEntry> {
+        self.checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list()
+            .to_vec()
+    }
+
+    pub fn rewind(&mut self, mode: RewindMode, target_checkpoint_id: usize) -> Result<Vec<String>> {
+        let (target_turn_index, restored_files) = {
+            let mut cp = self
+                .checkpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let turn_index = cp
+                .list()
+                .iter()
+                .find(|e| e.id == target_checkpoint_id)
+                .map(|e| e.turn_index)
+                .ok_or_else(|| anyhow::anyhow!("unknown checkpoint id {target_checkpoint_id}"))?;
+            let files = match mode {
+                RewindMode::FilesOnly | RewindMode::Both => {
+                    cp.rewind_files(&self.worktree, target_checkpoint_id)?
+                }
+                RewindMode::ChatOnly => Vec::new(),
+            };
+            (turn_index, files)
+        };
+
+        if matches!(mode, RewindMode::ChatOnly | RewindMode::Both) {
+            let kept = self
+                .ctx
+                .turns()
+                .iter()
+                .filter(|t| t.index < target_turn_index)
+                .cloned()
+                .collect();
+            self.ctx.restore_turns(self.ctx.epoch, kept);
+            self.active_subdir_rules_shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+        if matches!(mode, RewindMode::FilesOnly | RewindMode::Both) {
+            self.git_state_dirty = true;
+        }
+        self.save_snapshot();
+        Ok(restored_files)
+    }
+
+    pub fn redo(&mut self) -> Result<Vec<String>> {
+        let restored = self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .redo_files(&self.worktree)?;
+        self.git_state_dirty = true;
+        self.save_snapshot();
+        Ok(restored)
+    }
+
+    pub async fn shutdown(&self) {
+        self.tasks.kill_all();
+        let _ = self.subagents.kill_all().await;
     }
 
     pub fn run_task_boxed<'a>(
@@ -550,6 +721,12 @@ impl Orchestrator {
     ) -> Result<SessionOutcome> {
         self.run_preflight(event_tx.as_ref()).await?;
 
+        if let Some(warning) = self.pending_resume_warning.take()
+            && let Some(ref tx) = event_tx
+        {
+            let _ = tx.send(UiEvent::Warning(warning));
+        }
+
         if self.goal.is_empty() {
             self.goal = goal.to_owned();
         }
@@ -559,6 +736,11 @@ impl Orchestrator {
             let initial_tail = self.build_runtime_tail().await;
             self.ctx.ensure_state_tail(&initial_tail);
         }
+        let user_turn_index = self.next_turn_record_index();
+        self.checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_turn(user_turn_index, &truncate_chars(goal, 80));
         if images.is_empty() {
             self.ctx.append_user(goal.to_owned());
         } else {
@@ -574,6 +756,10 @@ impl Orchestrator {
         let mut state = TurnLoopState::default();
 
         for turn in 0..self.config.context_budget.max_turns {
+            if self.is_cancelled() {
+                self.mark_cancelled(&mut state, event_tx.as_ref());
+                break;
+            }
             if session_started.elapsed().as_secs() >= max_session_secs {
                 self.phase = Phase::Failed;
                 state.final_summary = format!("Session exceeded timeout of {max_session_secs}s");
@@ -673,15 +859,21 @@ impl Orchestrator {
                     Duration::from_secs(eff_budget.turn_timeout_secs.max(10)),
                 )
                 .await?;
-            let resp = self
-                .chat_turn_with_overflow_retry(
+            let mut cancel_rx = self.options.cancel_rx.clone();
+            let resp = tokio::select! {
+                () = wait_cancelled(cancel_rx.as_mut()) => {
+                    drop(permit);
+                    self.mark_cancelled(&mut state, event_tx.as_ref());
+                    break;
+                }
+                res = self.chat_turn_with_overflow_retry(
                     &endpoint,
                     &eff_budget,
                     thinking,
                     state.plan_review_due,
                     event_tx.as_ref(),
-                )
-                .await?;
+                ) => res?,
+            };
             drop(permit);
 
             self.limit_tracker
@@ -781,7 +973,15 @@ impl Orchestrator {
                     // Reactive wakeup (zero polling!): wait for task/timer/subagent notification.
                     let wait_dur =
                         Duration::from_secs(self.config.context_budget.turn_timeout_secs.max(10));
-                    if let Some(msg) = self.hub.wait_next(&self.agent_id, wait_dur).await {
+                    let mut cancel_rx = self.options.cancel_rx.clone();
+                    let next_msg = tokio::select! {
+                        () = wait_cancelled(cancel_rx.as_mut()) => {
+                            self.mark_cancelled(&mut state, event_tx.as_ref());
+                            break;
+                        }
+                        msg = self.hub.wait_next(&self.agent_id, wait_dur) => msg,
+                    };
+                    if let Some(msg) = next_msg {
                         self.ingest_system_notification(msg, event_tx.as_ref());
                         state.consecutive_empty_turns = 0;
                         self.save_snapshot();
@@ -827,19 +1027,23 @@ impl Orchestrator {
                 if state.consecutive_empty_turns >= self.config.escalation.max_empty_turns
                     && self.phase == Phase::Exec
                 {
-                    if self
+                    match self
                         .transition_to_recover(
                             "consecutive empty or truncated turns",
                             &mut state.recoveries_used,
                             event_tx.as_ref(),
                         )
                         .await
-                        .is_err()
                     {
-                        self.phase = Phase::Failed;
-                        state.final_summary =
-                            "Exceeded max_recoveries after repeated stalls".to_owned();
-                        break;
+                        Ok(recover_msg) => {
+                            self.ctx.append_user(recover_msg);
+                        }
+                        Err(_) => {
+                            self.phase = Phase::Failed;
+                            state.final_summary =
+                                "Exceeded max_recoveries after repeated stalls".to_owned();
+                            break;
+                        }
                     }
                     state.consecutive_empty_turns = 0;
                 }
@@ -849,114 +1053,191 @@ impl Orchestrator {
 
             state.adaptive_thinking = None;
             let mut phase_changed = false;
-            for call in &resp.parsed.tool_calls {
-                if let Some(ref tx) = event_tx {
-                    let _ = tx.send(UiEvent::ToolCall {
-                        phase: self.phase,
-                        name: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                    });
+            let mut cancelled = false;
+            let calls = &resp.parsed.tool_calls;
+            let mut idx = 0usize;
+            while idx < calls.len() {
+                if self.is_cancelled() {
+                    self.mark_cancelled(&mut state, event_tx.as_ref());
+                    cancelled = true;
+                    break;
                 }
 
-                let exec_res = self
-                    .executor
-                    .execute(self.phase, state.plan_review_due, call)
-                    .await;
-                if self.phase == Phase::Exec {
-                    self.exec_invocations_since_review += 1;
-                }
-
-                if matches!(
-                    call.name.as_str(),
-                    "fs_edit" | "shell_exec" | "swarm_dispatch" | "subagent_invoke"
-                ) {
-                    self.git_state_dirty = true;
-                }
-                if call.name == "fs_edit" {
-                    self.trace.stats.edit_attempts += 1;
-                    if exec_res.is_edit_rejection {
-                        self.trace.stats.edit_rejections += 1;
-                        state.consecutive_edit_rejections += 1;
-                    } else {
-                        state.consecutive_edit_rejections = 0;
+                let batch_end = if !state.plan_review_due
+                    && is_parallel_read_only_tool(&calls[idx].name)
+                    && idx + 1 < calls.len()
+                    && is_parallel_read_only_tool(&calls[idx + 1].name)
+                {
+                    let mut end = idx + 2;
+                    while end < calls.len() && is_parallel_read_only_tool(&calls[end].name) {
+                        end += 1;
                     }
-                }
-                if call.name == "shell_exec" {
-                    self.trace.stats.shell_runs += 1;
-                    if exec_res.is_test_failure {
-                        self.trace.stats.shell_failures += 1;
-                        state.consecutive_test_failures += 1;
-                    } else {
-                        state.consecutive_test_failures = 0;
-                    }
-                }
-
-                let mut observation_text = exec_res.output.clone();
-                let mut is_err = exec_res.is_error;
-                phase_changed = self
-                    .apply_tool_control_signal(
-                        exec_res.control,
-                        &mut observation_text,
-                        &mut is_err,
-                        &mut state,
-                        event_tx.as_ref(),
-                    )
-                    .await?;
-
-                self.transcript.record_step(
-                    "MODEL",
-                    "GENERIC",
-                    Some(&endpoint.model),
-                    None,
-                    None,
-                    None,
-                    &observation_text,
-                );
-                self.trace.log(
-                    "tool_result",
-                    self.phase,
-                    Some(&endpoint.model),
-                    None,
-                    json!({
-                        "tool": call.name,
-                        "is_error": is_err,
-                        "target": exec_res.target_hint,
-                    }),
-                );
-
-                if let Some(ref tx) = event_tx {
-                    let preview: String = observation_text.chars().take(180).collect();
-                    let _ = tx.send(UiEvent::ToolResult {
-                        phase: self.phase,
-                        name: call.name.clone(),
-                        is_error: is_err,
-                        summary: preview,
-                    });
-                }
-
-                if replay_tools {
-                    self.ctx.append_tool_result(
-                        call,
-                        exec_res.target_hint,
-                        observation_text,
-                        is_err,
-                    );
+                    end
                 } else {
-                    self.ctx.append_tool_observation(
-                        &call.id,
-                        &call.name,
-                        exec_res.target_hint,
-                        observation_text,
-                        is_err,
+                    idx + 1
+                };
+
+                let batch = &calls[idx..batch_end];
+                if let Some(ref tx) = event_tx {
+                    for call in batch {
+                        let _ = tx.send(UiEvent::ToolCall {
+                            phase: self.phase,
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        });
+                    }
+                }
+
+                let exec_results = if batch.len() > 1 {
+                    let futs: Vec<
+                        Pin<
+                            Box<
+                                dyn Future<
+                                        Output = crate::tools::registry::ToolExecutionResult,
+                                    > + Send
+                                    + '_,
+                            >,
+                        >,
+                    > = batch
+                        .iter()
+                        .map(|call| {
+                            Box::pin(
+                                self.executor
+                                    .execute(self.phase, state.plan_review_due, call),
+                            ) as Pin<Box<dyn Future<Output = _> + Send + '_>>
+                        })
+                        .collect();
+                    join_futures(futs).await
+                } else {
+                    vec![
+                        self.executor
+                            .execute(self.phase, state.plan_review_due, &batch[0])
+                            .await,
+                    ]
+                };
+                self.sync_active_subdir_rules();
+
+                for (call, exec_res) in batch.iter().zip(exec_results) {
+                    if self.phase == Phase::Exec {
+                        self.exec_invocations_since_review += 1;
+                    }
+
+                    if matches!(
+                        call.name.as_str(),
+                        "fs_edit" | "shell_exec" | "swarm_dispatch" | "subagent_invoke"
+                    ) {
+                        self.git_state_dirty = true;
+                    }
+                    if call.name == "fs_edit" {
+                        self.trace.stats.edit_attempts += 1;
+                        if exec_res.is_edit_rejection {
+                            self.trace.stats.edit_rejections += 1;
+                            state.consecutive_edit_rejections += 1;
+                        } else {
+                            state.consecutive_edit_rejections = 0;
+                        }
+                    }
+                    if call.name == "shell_exec" {
+                        self.trace.stats.shell_runs += 1;
+                        if exec_res.is_test_failure {
+                            self.trace.stats.shell_failures += 1;
+                            state.consecutive_test_failures += 1;
+                        } else {
+                            state.consecutive_test_failures = 0;
+                        }
+                    }
+
+                    let mut observation_text = exec_res.output.clone();
+                    let mut is_err = exec_res.is_error;
+                    let (changed, deferred_user_messages) = self
+                        .apply_tool_control_signal(
+                            exec_res.control,
+                            &mut observation_text,
+                            &mut is_err,
+                            &mut state,
+                            event_tx.as_ref(),
+                        )
+                        .await?;
+                    phase_changed = changed;
+
+                    self.transcript.record_step(
+                        "MODEL",
+                        "GENERIC",
+                        Some(&endpoint.model),
+                        None,
+                        None,
+                        None,
+                        &observation_text,
                     );
+                    self.trace.log(
+                        "tool_result",
+                        self.phase,
+                        Some(&endpoint.model),
+                        None,
+                        json!({
+                            "tool": call.name,
+                            "is_error": is_err,
+                            "target": exec_res.target_hint,
+                        }),
+                    );
+
+                    if let Some(ref tx) = event_tx {
+                        let preview: String = observation_text.chars().take(180).collect();
+                        let _ = tx.send(UiEvent::ToolResult {
+                            phase: self.phase,
+                            name: call.name.clone(),
+                            is_error: is_err,
+                            summary: preview,
+                        });
+                        if let Some(diff_ev) = exec_res.file_diff {
+                            let _ = tx.send(UiEvent::FileDiff {
+                                path: diff_ev.path,
+                                strategy: diff_ev.strategy,
+                                diff: diff_ev.diff,
+                            });
+                        }
+                    }
+
+                    // Always append the tool result BEFORE any follow-up `role:"user"` message
+                    // injected by control signals so OpenAI tool-call pairing stays valid.
+                    if replay_tools {
+                        self.ctx.append_tool_result(
+                            call,
+                            exec_res.target_hint,
+                            observation_text,
+                            is_err,
+                        );
+                    } else {
+                        self.ctx.append_tool_observation(
+                            &call.id,
+                            &call.name,
+                            exec_res.target_hint,
+                            observation_text,
+                            is_err,
+                        );
+                    }
+                    for msg in deferred_user_messages {
+                        self.ctx.append_user(msg);
+                    }
+
+                    if matches!(self.phase, Phase::Done | Phase::Failed) || phase_changed {
+                        break;
+                    }
                 }
 
                 if matches!(self.phase, Phase::Done | Phase::Failed) || phase_changed {
                     break;
                 }
+                idx = batch_end;
             }
 
-            if !state.pending_attached_images.is_empty() {
+            if cancelled {
+                break;
+            }
+
+            if !matches!(self.phase, Phase::Done | Phase::Failed)
+                && !state.pending_attached_images.is_empty()
+            {
                 let imgs = std::mem::take(&mut state.pending_attached_images);
                 self.ctx.append_user_with_images(
                     "Attached image(s) from `fs_read_image` for visual inspection.",
@@ -991,18 +1272,22 @@ impl Orchestrator {
                 };
 
                 if let Some(reason) = escalate_reason {
-                    if self
+                    match self
                         .transition_to_recover(
                             &reason,
                             &mut state.recoveries_used,
                             event_tx.as_ref(),
                         )
                         .await
-                        .is_err()
                     {
-                        self.phase = Phase::Failed;
-                        state.final_summary = format!("Exceeded max_recoveries after: {reason}");
-                        break;
+                        Ok(recover_msg) => {
+                            self.ctx.append_user(recover_msg);
+                        }
+                        Err(_) => {
+                            self.phase = Phase::Failed;
+                            state.final_summary = format!("Exceeded max_recoveries after: {reason}");
+                            break;
+                        }
                     }
                     state.plan_review_due = false;
                     state.plan_review_notice_sent = false;
@@ -1018,6 +1303,45 @@ impl Orchestrator {
                 "Reached max_turns ({}) without completion",
                 self.config.context_budget.max_turns
             );
+        }
+
+        let stop_outcome = self
+            .hooks
+            .run(
+                HookEvent::Stop,
+                None,
+                &json!({
+                    "session_id": self.session_id,
+                    "final_phase": self.phase.as_str(),
+                    "summary": state.final_summary,
+                }),
+                &self.worktree,
+            )
+            .await;
+        if !stop_outcome.notes.is_empty()
+            || !matches!(stop_outcome.decision, HookDecision::Allow)
+        {
+            self.trace.log(
+                "stop_hook",
+                self.phase,
+                None,
+                None,
+                json!({
+                    "decision": format!("{:?}", stop_outcome.decision),
+                    "notes": stop_outcome.notes,
+                }),
+            );
+            if let Some(ref tx) = event_tx {
+                match stop_outcome.decision {
+                    HookDecision::Block(reason) => {
+                        let _ = tx.send(UiEvent::Warning(format!("Stop hook blocked: {reason}")));
+                    }
+                    HookDecision::Ask(reason) => {
+                        let _ = tx.send(UiEvent::Warning(format!("Stop hook note: {reason}")));
+                    }
+                    HookDecision::Allow => {}
+                }
+            }
         }
 
         Ok(self.finish_run(
@@ -1090,25 +1414,36 @@ impl Orchestrator {
         state: &mut TurnLoopState,
         event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
     ) -> Result<()> {
-        if let Some(ref mut rx) = self.user_interrupt_rx
-            && let Ok(user_msg) = rx.try_recv()
-        {
+        let mut pending_interrupts = Vec::new();
+        if let Some(ref mut rx) = self.user_interrupt_rx {
+            while let Ok(user_msg) = rx.try_recv() {
+                pending_interrupts.push(user_msg);
+            }
+        }
+        if !pending_interrupts.is_empty() {
             if self.phase == Phase::Exec {
                 self.transition_phase(Phase::Plan, "user message interrupt", event_tx)
                     .await?;
                 state.plan_review_due = false;
                 state.plan_review_notice_sent = false;
             }
-            self.ctx.append_user(user_msg.clone());
-            self.transcript.record_step(
-                "USER_EXPLICIT",
-                "USER_INPUT",
-                None,
-                None,
-                None,
-                None,
-                &user_msg,
-            );
+            let turn_index = self.next_turn_record_index();
+            self.checkpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .begin_turn(turn_index, &truncate_chars(&pending_interrupts[0], 80));
+            for user_msg in pending_interrupts {
+                self.ctx.append_user(user_msg.clone());
+                self.transcript.record_step(
+                    "USER_EXPLICIT",
+                    "USER_INPUT",
+                    None,
+                    None,
+                    None,
+                    None,
+                    &user_msg,
+                );
+            }
         }
 
         let mut pending_compacts = Vec::new();
@@ -1279,10 +1614,67 @@ impl Orchestrator {
         is_err: &mut bool,
         state: &mut TurnLoopState,
         event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Vec<String>)> {
         let mut phase_changed = false;
+        let mut deferred_user_messages = Vec::new();
         match control {
-            ToolControlSignal::SubmitPlan(mut plan) | ToolControlSignal::ExitPlanMode(mut plan) => {
+            ToolControlSignal::ExitPlanMode(mut plan) => {
+                if plan.goal.is_empty() {
+                    plan.goal = self.goal.clone();
+                }
+                if plan.steps.is_empty() && !self.steps.is_empty() {
+                    plan.steps = self.steps.clone();
+                } else if !plan.steps.is_empty() {
+                    self.steps = plan.steps.clone();
+                }
+
+                if self.config.orchestrator.plan_review_policy == PlanReviewPolicy::RequestReview {
+                    let todo = plan.to_todo_markdown();
+                    let body = format!("{}\n\n{todo}", plan.summary);
+                    if let Ok((art_path, meta)) = self.artifacts.write_artifact(
+                        "implementation_plan.md",
+                        &body,
+                        "Implementation plan for review",
+                        true,
+                        true,
+                    ) {
+                        if let Some(tx) = event_tx {
+                            let _ = tx.send(UiEvent::ArtifactWritten {
+                                path: art_path.clone(),
+                                metadata: Box::new(meta.clone()),
+                            });
+                        }
+                        if let ArtifactFeedbackDecision::Feedback(fb) =
+                            self.executor.interaction.review(&art_path, &meta).await
+                        {
+                            self.plan = Some(plan);
+                            self.persist_plan_and_steps(false, event_tx);
+                            observation_text.push_str(&format!(
+                                "\nUser requested changes to implementation_plan.md: {fb}"
+                            ));
+                            return Ok((false, deferred_user_messages));
+                        }
+                    }
+                }
+
+                self.plan = Some(plan);
+                self.persist_plan_and_steps(true, event_tx);
+                if self.options.plan_only {
+                    self.phase = Phase::Done;
+                    state.final_summary = "Plan generated (--plan-only).".to_owned();
+                } else {
+                    self.transition_phase(Phase::Exec, "plan accepted", event_tx)
+                        .await?;
+                    self.exec_invocations_since_review = 0;
+                    state.plan_review_due = false;
+                    state.plan_review_notice_sent = false;
+                    state.consecutive_edit_rejections = 0;
+                    state.consecutive_test_failures = 0;
+                    state.consecutive_empty_turns = 0;
+                }
+                phase_changed = true;
+            }
+            ToolControlSignal::SubmitPlan(mut plan) => {
                 if plan.goal.is_empty() {
                     plan.goal = self.goal.clone();
                 }
@@ -1321,7 +1713,7 @@ impl Orchestrator {
                     .chars()
                     .take(3000)
                     .collect::<String>();
-                self.ctx.append_user(format!(
+                deferred_user_messages.push(format!(
                     "[plan review] Entered PLAN mode: {reason}\nReview progress, either call `exit_plan_mode` with a refined plan to continue execution or answer the user directly to finish.\nCurrent diff:\n```diff\n{diff}\n```"
                 ));
                 phase_changed = true;
@@ -1523,13 +1915,17 @@ impl Orchestrator {
                 }
             }
             ToolControlSignal::EscalateRecover(reason) => {
-                if self
+                match self
                     .transition_to_recover(&reason, &mut state.recoveries_used, event_tx)
                     .await
-                    .is_err()
                 {
-                    self.phase = Phase::Failed;
-                    state.final_summary = format!("Exceeded max_recoveries: {reason}");
+                    Ok(recover_msg) => {
+                        deferred_user_messages.push(recover_msg);
+                    }
+                    Err(_) => {
+                        self.phase = Phase::Failed;
+                        state.final_summary = format!("Exceeded max_recoveries: {reason}");
+                    }
                 }
                 state.plan_review_due = false;
                 state.plan_review_notice_sent = false;
@@ -1580,7 +1976,7 @@ impl Orchestrator {
             }
             ToolControlSignal::None => {}
         }
-        Ok(phase_changed)
+        Ok((phase_changed, deferred_user_messages))
     }
 
     pub(crate) fn fail_run(
@@ -1598,8 +1994,11 @@ impl Orchestrator {
         swarm_submitted_results: Option<Value>,
         event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
     ) -> SessionOutcome {
-        self.save_snapshot();
         self.trace.stats.egress_blocked = self.egress_proxy.blocked_count();
+        if self.phase == Phase::Done {
+            self.write_walkthrough_artifact(&final_summary, event_tx);
+        }
+        self.save_snapshot();
         self.trace.log(
             "session_end",
             self.phase,
@@ -1621,6 +2020,67 @@ impl Orchestrator {
             let _ = tx.send(UiEvent::Done(Box::new(outcome.clone())));
         }
         outcome
+    }
+
+    fn write_walkthrough_artifact(
+        &self,
+        final_summary: &str,
+        event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
+    ) {
+        let mut md = String::new();
+        md.push_str("# Walkthrough\n\n");
+        md.push_str("## Goal\n");
+        md.push_str(if self.goal.trim().is_empty() {
+            "(unspecified)"
+        } else {
+            self.goal.trim()
+        });
+        md.push_str("\n\n## Summary\n");
+        md.push_str(final_summary.trim());
+        md.push_str("\n\n## Steps\n");
+        if self.steps.is_empty() {
+            md.push_str("- (none recorded)\n");
+        } else {
+            md.push_str(&render_steps_markdown(&self.steps));
+            if !md.ends_with('\n') {
+                md.push('\n');
+            }
+        }
+        md.push_str("\n## Changed Files\n");
+        if self.cached_dirty_files.is_empty() {
+            md.push_str("- (none recorded)\n");
+        } else {
+            for f in &self.cached_dirty_files {
+                md.push_str(&format!("- {f}\n"));
+            }
+        }
+        let s = &self.trace.stats;
+        md.push_str(&format!(
+            "\n## Stats\n- turns: {}\n- edit_attempts: {} (rejections: {})\n- shell_runs: {} (failures: {})\n- compactions: {}\n- prompt_tokens: {} (cached: {})\n- completion_tokens: {}\n- estimated_usd: {:.6}\n",
+            s.turns,
+            s.edit_attempts,
+            s.edit_rejections,
+            s.shell_runs,
+            s.shell_failures,
+            s.compactions,
+            s.total_prompt_tokens,
+            s.total_cached_tokens,
+            s.total_completion_tokens,
+            s.total_estimated_usd,
+        ));
+        if let Ok((path, meta)) = self.artifacts.write_artifact(
+            "walkthrough.md",
+            &md,
+            "Session walkthrough",
+            true,
+            false,
+        ) && let Some(tx) = event_tx
+        {
+            let _ = tx.send(UiEvent::ArtifactWritten {
+                path,
+                metadata: Box::new(meta),
+            });
+        }
     }
 
     pub async fn compact_context(
@@ -1653,6 +2113,31 @@ impl Orchestrator {
         let budget = active_ep.effective_budget(&self.config.context_budget);
         self.ctx.compaction_threshold = budget.epoch_compaction_threshold;
         let est_before = self.ctx.estimated_tokens();
+        let epoch_before = self.ctx.epoch;
+
+        let pre_compact = self
+            .hooks
+            .run(
+                HookEvent::PreCompact,
+                None,
+                &json!({
+                    "manual": manual,
+                    "deterministic": force_deterministic,
+                    "epoch": epoch_before,
+                    "estimated_tokens": est_before,
+                    "instructions": instructions,
+                }),
+                &self.worktree,
+            )
+            .await;
+        if let HookDecision::Block(reason) = pre_compact.decision {
+            if let Some(tx) = event_tx {
+                let _ = tx.send(UiEvent::Warning(format!(
+                    "Compaction blocked by PreCompact hook: {reason}"
+                )));
+            }
+            return Ok(None);
+        }
 
         let mask_report = if !manual {
             self.ctx.maybe_compact(&tail)
@@ -1802,6 +2287,12 @@ impl Orchestrator {
         };
 
         let mut final_report = checkpoint_report.or(mask_report);
+        if self.ctx.epoch != epoch_before {
+            self.active_subdir_rules_shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
         if let Some(ref mut rep) = final_report {
             rep.estimated_tokens_before = est_before;
             rep.manual = manual;
@@ -1846,6 +2337,12 @@ impl Orchestrator {
     fn save_snapshot(&self) {
         let snap = SessionSnapshot {
             research: None,
+            parent_session_id: self.parent_session_id.clone(),
+            forked_from_turn: self.forked_from_turn,
+            plan_reviews_done: self.plan_reviews_done,
+            prefix_sha256: Some(self.ctx.prefix.sha256.clone()),
+            stats: self.trace.stats.clone(),
+            agent_id: Some(self.agent_id.clone()),
             session_id: self.session_id.clone(),
             goal: self.goal.clone(),
             phase: self.phase,
@@ -1867,7 +2364,7 @@ impl Orchestrator {
         reason: &str,
         recoveries_used: &mut usize,
         event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
-    ) -> Result<()> {
+    ) -> Result<String> {
         *recoveries_used += 1;
         if *recoveries_used > self.config.escalation.max_recoveries {
             anyhow::bail!("max_recoveries exceeded");
@@ -1879,10 +2376,9 @@ impl Orchestrator {
             .await
             .unwrap_or_else(|_| "(git diff unavailable)".to_owned());
         let diff_trimmed: String = diff.chars().take(4000).collect();
-        self.ctx.append_user(format!(
+        Ok(format!(
             "RECOVER MODE TRIGGERED ({reason}). Review the failure trace above and current git diff below, then invoke `exit_plan_mode` (or `plan_submit`) with a revised plan:\n```diff\n{diff_trimmed}\n```"
-        ));
-        Ok(())
+        ))
     }
 
     async fn transition_phase(
@@ -1975,6 +2471,102 @@ impl Orchestrator {
             active_subagents: self.subagents.active_working_count(),
         }
     }
+
+    fn is_cancelled(&self) -> bool {
+        self.options.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    fn mark_cancelled(
+        &mut self,
+        state: &mut TurnLoopState,
+        event_tx: Option<&mpsc::UnboundedSender<UiEvent>>,
+    ) {
+        self.phase = Phase::Failed;
+        state.final_summary = "Cancelled by user.".to_owned();
+        if let Some(tx) = event_tx {
+            let _ = tx.send(UiEvent::Warning("Cancelled by user.".to_owned()));
+        }
+        self.save_snapshot();
+    }
+
+    fn next_turn_record_index(&self) -> usize {
+        self.ctx
+            .turns()
+            .iter()
+            .map(|t| t.index + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn sync_active_subdir_rules(&mut self) {
+        let shared = self
+            .active_subdir_rules_shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        *self.ctx.active_subdir_rules_mut() = shared;
+    }
+}
+
+fn is_parallel_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "fs_read"
+            | "fs_glob"
+            | "fs_grep"
+            | "code_outline"
+            | "code_diagnostics"
+            | "git_status"
+            | "git_diff"
+            | "git_log"
+            | "skill_load"
+    )
+}
+
+async fn join_futures<T>(mut futs: Vec<Pin<Box<dyn Future<Output = T> + Send + '_>>>) -> Vec<T> {
+    let mut results: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (i, fut) in futs.iter_mut().enumerate() {
+            if results[i].is_some() {
+                continue;
+            }
+            match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(val) => results[i] = Some(val),
+                std::task::Poll::Pending => all_done = false,
+            }
+        }
+        if all_done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    results
+        .into_iter()
+        .map(|r| r.expect("future completed"))
+        .collect()
+}
+
+async fn wait_cancelled(rx: Option<&mut watch::Receiver<bool>>) {
+    let Some(rx) = rx else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
 
 fn step_down_thinking(effort: ThinkingEffort) -> ThinkingEffort {

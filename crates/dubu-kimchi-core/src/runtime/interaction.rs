@@ -11,8 +11,41 @@ use uuid::Uuid;
 
 use crate::config::PermissionMode;
 use crate::runtime::messaging::now_ms;
-use crate::sandbox::policy::{ApprovalDecision, ApprovalHandler, ApprovalRequest};
+use crate::sandbox::policy::{
+    ApprovalDecision, ApprovalHandler, ApprovalRequest, ApprovalScope, PermissionStore,
+    PermissionVerdict,
+};
 use crate::types::{ArtifactMetadata, QuestionAnswer, QuestionSpec, RiskTier};
+
+const MAX_ARTIFACT_PREVIEW_BYTES: usize = 16 * 1024;
+
+fn read_artifact_preview(path: &Path) -> String {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_ARTIFACT_PREVIEW_BYTES as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return String::new();
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => {
+            let valid_up_to = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            if bytes.len() == MAX_ARTIFACT_PREVIEW_BYTES && bytes.len() - valid_up_to <= 3 {
+                bytes.truncate(valid_up_to);
+                String::from_utf8(bytes).unwrap_or_default()
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactFeedbackDecision {
@@ -220,6 +253,37 @@ impl ArtifactFeedbackHandler for ScriptedTestInteraction {
     }
 }
 
+#[derive(Deserialize)]
+struct ArtifactMetadataWire {
+    name: String,
+    summary: String,
+    #[serde(default)]
+    user_facing: bool,
+    #[serde(default)]
+    request_feedback: bool,
+    created_ms: u64,
+    updated_ms: u64,
+}
+
+// Internally-tagged `InteractionKind` buffers fields through serde's `Content`, which
+// rejects `deserialize_u128`; decode timestamps via `u64` (millisecond epochs fit easily).
+fn deserialize_artifact_metadata<'de, D>(
+    deserializer: D,
+) -> std::result::Result<ArtifactMetadata, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let wire = ArtifactMetadataWire::deserialize(deserializer)?;
+    Ok(ArtifactMetadata {
+        name: wire.name,
+        summary: wire.summary,
+        user_facing: wire.user_facing,
+        request_feedback: wire.request_feedback,
+        created_ms: u128::from(wire.created_ms),
+        updated_ms: u128::from(wire.updated_ms),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InteractionKind {
@@ -229,7 +293,10 @@ pub enum InteractionKind {
     },
     ArtifactReview {
         path: PathBuf,
+        #[serde(deserialize_with = "deserialize_artifact_metadata")]
         metadata: ArtifactMetadata,
+        #[serde(default)]
+        content_preview: String,
     },
 }
 
@@ -238,6 +305,8 @@ pub enum InteractionKind {
 pub enum InteractionResponse {
     Approval {
         allow: bool,
+        #[serde(default)]
+        scope: ApprovalScope,
     },
     Questions {
         answers: Vec<QuestionAnswer>,
@@ -334,6 +403,15 @@ pub struct BrokerApprover {
     pub session_id: String,
     pub mode: Arc<RwLock<PermissionMode>>,
     pub broker: Arc<InteractionBroker>,
+    pub permission_store: Option<Arc<RwLock<PermissionStore>>>,
+}
+
+impl BrokerApprover {
+    #[must_use]
+    pub fn with_permission_store(mut self, store: Arc<RwLock<PermissionStore>>) -> Self {
+        self.permission_store = Some(store);
+        self
+    }
 }
 
 impl ApprovalHandler for BrokerApprover {
@@ -342,29 +420,77 @@ impl ApprovalHandler for BrokerApprover {
         req: ApprovalRequest,
     ) -> Pin<Box<dyn Future<Output = ApprovalDecision> + Send + '_>> {
         Box::pin(async move {
+            let store_verdict = self.permission_store.as_ref().and_then(|store| {
+                store
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .evaluate(&req.tool_name, &req.summary)
+            });
+            let force_ask = match store_verdict {
+                Some(PermissionVerdict::Deny) => return ApprovalDecision::Deny,
+                Some(PermissionVerdict::Allow) => return ApprovalDecision::Allow,
+                Some(PermissionVerdict::Ask) => true,
+                None => false,
+            };
+
             let mode = *self
                 .mode
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let needs_prompt = match req.tier {
-                RiskTier::Tier1ReadOnly => false,
-                RiskTier::Tier2ScopedWrite => mode == PermissionMode::Safe,
-                RiskTier::Tier3Privileged => {
-                    if mode == PermissionMode::HeadlessDenyTier3 {
-                        return ApprovalDecision::Deny;
+            let needs_prompt = if force_ask {
+                if req.tier == RiskTier::Tier3Privileged
+                    && mode == PermissionMode::HeadlessDenyTier3
+                {
+                    return ApprovalDecision::Deny;
+                }
+                true
+            } else {
+                match req.tier {
+                    RiskTier::Tier1ReadOnly => false,
+                    RiskTier::Tier2ScopedWrite => mode == PermissionMode::Safe,
+                    RiskTier::Tier3Privileged => {
+                        if mode == PermissionMode::HeadlessDenyTier3 {
+                            return ApprovalDecision::Deny;
+                        }
+                        true
                     }
-                    true
                 }
             };
             if !needs_prompt {
                 return ApprovalDecision::Allow;
             }
+            let tool_name = req.tool_name.clone();
+            let summary = req.summary.clone();
             match self
                 .broker
                 .request(&self.session_id, InteractionKind::Approval(req))
                 .await
             {
-                Some(InteractionResponse::Approval { allow: true }) => ApprovalDecision::Allow,
+                Some(InteractionResponse::Approval { allow: true, scope }) => {
+                    if let Some(ref store) = self.permission_store {
+                        match scope {
+                            ApprovalScope::Once => {}
+                            ApprovalScope::Session => {
+                                store
+                                    .write()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .allow_session(&tool_name, &summary);
+                            }
+                            ApprovalScope::PersistPattern(pat) => {
+                                let pattern = if pat.trim().is_empty() {
+                                    summary.as_str()
+                                } else {
+                                    pat.as_str()
+                                };
+                                let _ = store
+                                    .write()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .persist_allow(&tool_name, pattern);
+                            }
+                        }
+                    }
+                    ApprovalDecision::Allow
+                }
                 _ => ApprovalDecision::Deny,
             }
         })
@@ -410,6 +536,7 @@ impl ArtifactFeedbackHandler for BrokerInteraction {
         let path_owned = path.to_path_buf();
         let meta_owned = meta.clone();
         Box::pin(async move {
+            let content_preview = read_artifact_preview(&path_owned);
             match self
                 .broker
                 .request(
@@ -417,6 +544,7 @@ impl ArtifactFeedbackHandler for BrokerInteraction {
                     InteractionKind::ArtifactReview {
                         path: path_owned,
                         metadata: meta_owned,
+                        content_preview,
                     },
                 )
                 .await
@@ -428,5 +556,205 @@ impl ArtifactFeedbackHandler for BrokerInteraction {
                 _ => ArtifactFeedbackDecision::Proceed,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::policy::PermissionRulesConfig;
+    use tempfile::tempdir;
+
+    #[test]
+    fn interaction_serde_defaults_backward_compatible() {
+        let resp: InteractionResponse = serde_json::from_str(r#"{"kind":"approval","allow":true}"#)
+            .expect("de legacy approval");
+        assert!(matches!(
+            resp,
+            InteractionResponse::Approval {
+                allow: true,
+                scope: ApprovalScope::Once
+            }
+        ));
+
+        let review: InteractionKind = serde_json::from_str(
+            r#"{"kind":"artifact_review","path":"plan.md","metadata":{"name":"plan.md","summary":"s","user_facing":true,"request_feedback":true,"created_ms":1,"updated_ms":2}}"#,
+        )
+        .expect("de legacy review");
+        assert!(matches!(
+            &review,
+            InteractionKind::ArtifactReview {
+                metadata,
+                content_preview,
+                ..
+            } if metadata.created_ms == 1 && metadata.updated_ms == 2 && content_preview.is_empty()
+        ));
+        let re_encoded = serde_json::to_string(&review).expect("ser review");
+        assert!(serde_json::from_str::<InteractionKind>(&re_encoded).is_ok());
+    }
+
+    #[tokio::test]
+    async fn broker_approver_enforces_store_and_records_session_and_persist_grants() {
+        let dir = tempdir().expect("tempdir");
+        let base = PermissionRulesConfig {
+            deny: vec!["shell_exec(sudo)".to_owned()],
+            ask: vec!["fs_read(secret.txt)".to_owned()],
+            allow: vec!["shell_exec(echo ok)".to_owned()],
+        };
+        let store = Arc::new(RwLock::new(PermissionStore::load(dir.path(), &base)));
+        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
+        let broker = Arc::new(InteractionBroker::new(Some(notify_tx), None));
+        let approver = Arc::new(
+            BrokerApprover {
+                session_id: "s1".to_owned(),
+                mode: Arc::new(RwLock::new(PermissionMode::Workspace)),
+                broker: Arc::clone(&broker),
+                permission_store: None,
+            }
+            .with_permission_store(Arc::clone(&store)),
+        );
+
+        // Deny short-circuits immediately without prompting.
+        assert_eq!(
+            approver
+                .decide(ApprovalRequest {
+                    tool_name: "shell_exec".to_owned(),
+                    tier: RiskTier::Tier1ReadOnly,
+                    summary: "sudo ls".to_owned(),
+                    reasons: vec![],
+                })
+                .await,
+            ApprovalDecision::Deny
+        );
+        // Allow short-circuits immediately without prompting.
+        assert_eq!(
+            approver
+                .decide(ApprovalRequest {
+                    tool_name: "shell_exec".to_owned(),
+                    tier: RiskTier::Tier3Privileged,
+                    summary: "echo ok".to_owned(),
+                    reasons: vec![],
+                })
+                .await,
+            ApprovalDecision::Allow
+        );
+        assert!(notify_rx.try_recv().is_err());
+
+        // Ask forces prompt even for Tier1ReadOnly; approve for session.
+        let approver_c = Arc::clone(&approver);
+        let task = tokio::spawn(async move {
+            approver_c
+                .decide(ApprovalRequest {
+                    tool_name: "fs_read".to_owned(),
+                    tier: RiskTier::Tier1ReadOnly,
+                    summary: "secret.txt".to_owned(),
+                    reasons: vec![],
+                })
+                .await
+        });
+        let pending = notify_rx.recv().await.expect("pending ask");
+        broker
+            .resolve(
+                &pending.prompt_id,
+                InteractionResponse::Approval {
+                    allow: true,
+                    scope: ApprovalScope::Session,
+                },
+            )
+            .expect("resolve");
+        assert_eq!(task.await.expect("join"), ApprovalDecision::Allow);
+        // `ask` rule still outranks session allow.
+        assert_eq!(
+            store
+                .read()
+                .expect("read")
+                .evaluate("fs_read", "secret.txt"),
+            Some(PermissionVerdict::Ask)
+        );
+
+        // PersistPattern stores rule on disk and short-circuits next call.
+        let approver_c2 = Arc::clone(&approver);
+        let task2 = tokio::spawn(async move {
+            approver_c2
+                .decide(ApprovalRequest {
+                    tool_name: "shell_exec".to_owned(),
+                    tier: RiskTier::Tier3Privileged,
+                    summary: "cargo test --lib".to_owned(),
+                    reasons: vec![],
+                })
+                .await
+        });
+        let pending2 = notify_rx.recv().await.expect("pending persist");
+        broker
+            .resolve(
+                &pending2.prompt_id,
+                InteractionResponse::Approval {
+                    allow: true,
+                    scope: ApprovalScope::PersistPattern("cargo test".to_owned()),
+                },
+            )
+            .expect("resolve2");
+        assert_eq!(task2.await.expect("join2"), ApprovalDecision::Allow);
+        assert_eq!(
+            approver
+                .decide(ApprovalRequest {
+                    tool_name: "shell_exec".to_owned(),
+                    tier: RiskTier::Tier3Privileged,
+                    summary: "cargo test --bins".to_owned(),
+                    reasons: vec![],
+                })
+                .await,
+            ApprovalDecision::Allow
+        );
+        assert!(notify_rx.try_recv().is_err());
+        let reloaded = PermissionStore::load(dir.path(), &base);
+        assert_eq!(
+            reloaded.evaluate("shell_exec", "cargo test --workspace"),
+            Some(PermissionVerdict::Allow)
+        );
+    }
+
+    #[tokio::test]
+    async fn broker_interaction_populates_bounded_artifact_preview() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("artifact.md");
+        std::fs::write(&path, "a".repeat(MAX_ARTIFACT_PREVIEW_BYTES + 1024)).expect("write");
+        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
+        let broker = Arc::new(InteractionBroker::new(Some(notify_tx), None));
+        let interaction = BrokerInteraction {
+            session_id: "s1".to_owned(),
+            broker: Arc::clone(&broker),
+        };
+        let meta = ArtifactMetadata {
+            name: "artifact.md".to_owned(),
+            summary: "test".to_owned(),
+            user_facing: true,
+            request_feedback: true,
+            created_ms: 1,
+            updated_ms: 2,
+        };
+        let handle = tokio::spawn(async move { interaction.review(&path, &meta).await });
+        let info = notify_rx.recv().await.expect("notify");
+        match info.request {
+            InteractionKind::ArtifactReview {
+                content_preview, ..
+            } => {
+                assert_eq!(content_preview.len(), MAX_ARTIFACT_PREVIEW_BYTES);
+            }
+            other => panic!("unexpected interaction: {other:?}"),
+        }
+        broker
+            .resolve(
+                &info.prompt_id,
+                InteractionResponse::ArtifactReview {
+                    proceed: true,
+                    feedback: None,
+                },
+            )
+            .expect("resolve");
+        assert_eq!(
+            handle.await.expect("join"),
+            ArtifactFeedbackDecision::Proceed
+        );
     }
 }

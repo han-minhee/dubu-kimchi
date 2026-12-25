@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 
-use crate::path_util::display_path_slash;
+use crate::path_util::{display_path_slash, normalize_path};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandOutput {
@@ -68,12 +68,20 @@ pub struct ManagedChild {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct SandboxedRunner;
+pub struct SandboxedRunner {
+    pub require_isolation: bool,
+}
 
 impl SandboxedRunner {
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_require_isolation(mut self, require: bool) -> Self {
+        self.require_isolation = require;
+        self
     }
 
     pub async fn run_command(
@@ -84,7 +92,14 @@ impl SandboxedRunner {
         proxy_url: Option<&str>,
     ) -> Result<CommandOutput> {
         let started = Instant::now();
-        let mut managed = spawn_managed_command(cmd, worktree, proxy_url, false).await?;
+        let mut managed = spawn_managed_command_with_options(
+            cmd,
+            worktree,
+            proxy_url,
+            false,
+            self.require_isolation,
+        )
+        .await?;
 
         let mut stdout_pipe = managed.child.stdout.take();
         let mut stderr_pipe = managed.child.stderr.take();
@@ -134,6 +149,16 @@ pub async fn spawn_managed_command(
     proxy_url: Option<&str>,
     pipe_stdin: bool,
 ) -> Result<ManagedChild> {
+    spawn_managed_command_with_options(cmd, worktree, proxy_url, pipe_stdin, false).await
+}
+
+pub async fn spawn_managed_command_with_options(
+    cmd: &str,
+    worktree: &Path,
+    proxy_url: Option<&str>,
+    pipe_stdin: bool,
+    require_isolation: bool,
+) -> Result<ManagedChild> {
     let stdin_cfg = || {
         if pipe_stdin {
             Stdio::piped()
@@ -144,6 +169,7 @@ pub async fn spawn_managed_command(
 
     #[cfg(windows)]
     {
+        let _ = require_isolation;
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -216,6 +242,7 @@ pub async fn spawn_managed_command(
             let mut command = Command::new("bwrap");
             command
                 .args(&args)
+                .kill_on_drop(true)
                 .stdin(stdin_cfg())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -229,10 +256,16 @@ pub async fn spawn_managed_command(
                 sandbox_backend: "linux_bubblewrap".to_owned(),
             });
         }
+        if require_isolation {
+            anyhow::bail!(
+                "sandbox isolation is required (`require_isolation = true`) but `bwrap` is unavailable or unusable on this host"
+            );
+        }
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", cmd])
             .current_dir(worktree)
+            .kill_on_drop(true)
             .stdin(stdin_cfg())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -247,11 +280,13 @@ pub async fn spawn_managed_command(
 
     #[cfg(target_os = "macos")]
     {
+        let _ = require_isolation;
         let profile = build_macos_seatbelt_profile(worktree, proxy_url.is_some());
         let mut command = Command::new("sandbox-exec");
         command
             .args(["-p", &profile, "/bin/sh", "-c", cmd])
             .current_dir(worktree)
+            .kill_on_drop(true)
             .stdin(stdin_cfg())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -266,6 +301,11 @@ pub async fn spawn_managed_command(
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
+        if require_isolation {
+            anyhow::bail!(
+                "sandbox isolation is required (`require_isolation = true`) but no OS sandbox backend is available on this platform"
+            );
+        }
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", cmd])
@@ -273,6 +313,8 @@ pub async fn spawn_managed_command(
             .stdin(stdin_cfg())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        command.kill_on_drop(true);
         apply_proxy_env(&mut command, proxy_url);
         let child = command.spawn()?;
         Ok(ManagedChild {
@@ -284,12 +326,23 @@ pub async fn spawn_managed_command(
 }
 
 /// Build `bubblewrap` arguments for Linux isolation (`bwrap --unshare-all`, read-only `/`,
-/// read-write bind restricted strictly to `worktree`, `--die-with-parent`, `--new-session`).
+/// read-write bind restricted strictly to `worktree`, best-effort masking of common secret
+/// paths, `--die-with-parent`, `--new-session`).
 #[must_use]
 pub fn build_linux_bwrap_args(
     cmd: &str,
     worktree: &Path,
     allow_loopback_proxy: bool,
+) -> Vec<String> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    build_linux_bwrap_args_with_home(cmd, worktree, allow_loopback_proxy, home.as_deref())
+}
+
+fn build_linux_bwrap_args_with_home(
+    cmd: &str,
+    worktree: &Path,
+    allow_loopback_proxy: bool,
+    home_dir: Option<&Path>,
 ) -> Vec<String> {
     let wt = display_path_slash(worktree);
     let mut args = vec![
@@ -311,6 +364,31 @@ pub fn build_linux_bwrap_args(
         "--bind".to_owned(),
         wt.clone(),
         wt.clone(),
+    ]);
+    if let Some(home) = home_dir {
+        let norm_wt = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+        for rel in [".ssh", ".aws", ".config/tokens.env"] {
+            let secret = home.join(rel);
+            if !secret.exists() {
+                continue;
+            }
+            let norm_secret = std::fs::canonicalize(&secret).unwrap_or_else(|_| secret.clone());
+            // Never hide the worktree itself if it equals or lives inside a secret directory.
+            if norm_wt.starts_with(&norm_secret) || worktree.starts_with(&secret) {
+                continue;
+            }
+            let secret_str = display_path_slash(&secret);
+            if secret.is_dir() {
+                args.push("--tmpfs".to_owned());
+                args.push(secret_str);
+            } else if secret.is_file() {
+                args.push("--ro-bind".to_owned());
+                args.push("/dev/null".to_owned());
+                args.push(secret_str);
+            }
+        }
+    }
+    args.extend([
         "--proc".to_owned(),
         "/proc".to_owned(),
         "--dev".to_owned(),
@@ -331,7 +409,8 @@ pub fn build_linux_bwrap_args(
 /// and permitting network only to the loopback egress proxy when configured.
 #[must_use]
 pub fn build_macos_seatbelt_profile(worktree: &Path, allow_loopback_proxy: bool) -> String {
-    let wt = display_path_slash(worktree).replace('"', "");
+    let wt_raw = normalize_path(worktree).to_string_lossy().into_owned();
+    let wt = escape_seatbelt_string(&wt_raw);
     let net_rule = if allow_loopback_proxy {
         "(allow network-outbound (remote ip \"localhost:*\"))"
     } else {
@@ -346,6 +425,19 @@ pub fn build_macos_seatbelt_profile(worktree: &Path, allow_loopback_proxy: bool)
          (allow file-write* (subpath \"{wt}\") (subpath \"/private/tmp\") (subpath \"/tmp\"))\n\
          {net_rule}\n"
     )
+}
+
+fn escape_seatbelt_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\0' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "linux")]
@@ -404,5 +496,65 @@ fn apply_proxy_env(command: &mut Command, proxy_url: Option<&str>) {
             .env("http_proxy", url)
             .env("https_proxy", url)
             .env("all_proxy", url);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn sandboxed_runner_builder_sets_require_isolation() {
+        let runner = SandboxedRunner::new();
+        assert!(!runner.require_isolation);
+        let strict = runner.with_require_isolation(true);
+        assert!(strict.require_isolation);
+    }
+
+    #[test]
+    fn bwrap_masks_existing_secrets_without_hiding_worktree() {
+        let home = tempdir().expect("home tempdir");
+        let ssh = home.path().join(".ssh");
+        let aws = home.path().join(".aws");
+        let tokens = home.path().join(".config").join("tokens.env");
+        let wt = home.path().join("repo");
+        std::fs::create_dir_all(&ssh).expect("mkdir ssh");
+        std::fs::create_dir_all(&aws).expect("mkdir aws");
+        std::fs::create_dir_all(tokens.parent().expect("parent")).expect("mkdir config");
+        std::fs::write(&tokens, "SECRET=1").expect("write tokens");
+        std::fs::create_dir_all(&wt).expect("mkdir repo");
+
+        let args = build_linux_bwrap_args_with_home("echo ok", &wt, false, Some(home.path()));
+        let ssh_str = display_path_slash(&ssh);
+        let aws_str = display_path_slash(&aws);
+        let tok_str = display_path_slash(&tokens);
+        assert!(args.windows(2).any(|w| w == ["--tmpfs", ssh_str.as_str()]));
+        assert!(args.windows(2).any(|w| w == ["--tmpfs", aws_str.as_str()]));
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", tok_str.as_str()])
+        );
+
+        // When worktree is inside `.ssh`, do not mask `.ssh`.
+        let inside_ssh = ssh.join("project");
+        std::fs::create_dir_all(&inside_ssh).expect("mkdir inside ssh");
+        let args_inside =
+            build_linux_bwrap_args_with_home("echo ok", &inside_ssh, false, Some(home.path()));
+        assert!(
+            !args_inside
+                .windows(2)
+                .any(|w| w == ["--tmpfs", ssh_str.as_str()])
+        );
+    }
+
+    #[test]
+    fn seatbelt_profile_escapes_backslash_and_quote() {
+        let wt = Path::new(r#"/tmp/repo\"quoted\dir"#);
+        let sb = build_macos_seatbelt_profile(wt, false);
+        assert!(
+            sb.contains(r#"(subpath "/tmp/repo\\\"quoted\\dir")"#),
+            "unexpected profile: {sb}"
+        );
     }
 }

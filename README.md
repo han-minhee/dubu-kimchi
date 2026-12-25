@@ -9,12 +9,12 @@ Pure-Rust, Antigravity-class coding agent harness optimized for local LLMs (`vLL
   - `single_model_adaptive`: keeps one hybrid MoE / reasoning model resident, switching thinking effort across `PLAN`/`EXEC`/`RECOVER` while preserving Token-0 KV prefix cache.
   - `sleep_swapped_dual`: swaps planner and executor models via vLLM Sleep Mode (`/sleep`, `/wake_up`) or `dubu-server` residency endpoints (`/admin/v1/models/{id}/unload`, `/admin/v1/models/{id}/load`).
 - **Five Local-Efficiency Pillars**:
-  1. **Hashline + Structure-Aware Editing**: `line:hash4|` anchors with deterministic indentation recovery, AdaEdit symbol `block_edit`, and small-file `full_rewrite`.
-  2. **KV-Cache-First Epoch Observation Masking**: frozen SHA-256-verified prefix, append-only intra-epoch turns, trailing `M`-turn verbatim window, disk-backed observation spillover, and tail-injected `AGENTS.md` / `todo.md` / worktree context.
+  1. **Hashline + Structure-Aware Editing**: `line:hash4|` anchors with deterministic indentation recovery, AdaEdit symbol `block_edit`, exact/indentation-aware `search_replace`, small-file `full_rewrite`, and unified diffs (`UiEvent::FileDiff`).
+  2. **KV-Cache-First Epoch Observation Masking**: frozen SHA-256-verified prefix, append-only intra-epoch turns, trailing `M`-turn verbatim window, disk-backed observation spillover, and tail-injected rules (`AGENTS.override.md` / `AGENTS.md`), `todo.md`, and worktree context.
   3. **Structural Tag Decoding & Preflight**: XGrammar 2 `structural_tag` descriptors (vLLM), GBNF grammars (`llama.cpp`), active `n_ctx` / `max_model_len` preflight checks, output-token headroom reservation, and severed/empty-turn detection.
-  4. **Hardware-Aware Context Caps**: configurable `target_context_tokens`, `min_output_headroom`, and `epoch_compaction_threshold`.
-  5. **OS Sandboxing & Egress Proxy**: Windows Job Objects / Linux `bwrap` / macOS `sandbox-exec`, 3-tier risk classification, Unicode tag/BiDi sanitization, and loopback HTTP/CONNECT egress allowlist proxy.
-- **Parallel `/swarm`**: isolates subtasks in `git worktree` checkouts and validates worker completion against planner-defined JSON Schemas via `submit_results`.
+  4. **Hardware-Aware Context Caps & Prompt-Cache Hints**: configurable `target_context_tokens`, `min_output_headroom`, `epoch_compaction_threshold`, plus endpoint-level `cache_prompt` (`llamacpp`), `keep_alive` (`ollama`), and `prompt_cache_key` (`openai_compat` / `vllm`).
+  5. **OS Sandboxing, Rules & Lifecycle Hooks**: Windows Job Objects / Linux `bwrap` / macOS `sandbox-exec` (optional fail-closed `sandbox_require_isolation`), 3-tier risk classification, granular `[permissions]` rules (`allow`/`ask`/`deny`, `deny > ask > allow`) with persistent grants in `.dubu-kimchi/permissions.local.toml`, Unicode tag/BiDi sanitization, loopback HTTP/CONNECT egress proxy (`blocked_localhost_ports`), and argv-direct `[[hooks]]` (`pre_tool_use`, `post_tool_use`, `pre_compact`, `stop`).
+- **Parallel `/swarm` & Turn Checkpoints**: isolates subtasks in `git worktree` checkouts (preserving failed or modified worktrees), validates worker completion via `submit_results`, and records content-addressed pre-edit file checkpoints under `<session>/checkpoints/` for `/undo`, `/redo`, and `/fork`.
 
 ## Quick Start
 
@@ -34,9 +34,28 @@ cargo run -p dubu-kimchi-cli -- serve --bind 127.0.0.1:7842 --open
 # Attach TUI remotely to a running Web UI daemon
 cargo run -p dubu-kimchi-cli -- --remote http://127.0.0.1:7842 --token <token>
 
-# Headless NDJSON single task
+# Headless NDJSON single task (Ctrl+C cancels cleanly and saves snapshot)
 cargo run -p dubu-kimchi-cli -- --json run "Add unit tests for parser"
+
+# Manage persisted sessions (list, resume, trace, export, fork, delete)
+dubu-kimchi sessions list -q auth
+dubu-kimchi sessions resume <id> --exec --thinking high --image ui.png "Finish the fix"
+dubu-kimchi sessions export <id> --format md
+dubu-kimchi sessions fork <id> --turn 4
+dubu-kimchi sessions delete <id>
+dubu-kimchi --json sessions trace <id> --tail 30
 ```
+
+When `-c/--config` is omitted, `dubu-kimchi` checks `<worktree>/.dubu-kimchi/config.toml`, `<worktree>/dubu-kimchi.toml`, and `$XDG_CONFIG_HOME/dubu-kimchi/config.toml` (or `~/.config/dubu-kimchi/config.toml`) before falling back to defaults.
+
+## Rules, Custom Commands, Permissions, and Hooks
+
+- **Hierarchical Rules & Skills**: Discovers global rules/skills from `$XDG_CONFIG_HOME/dubu-kimchi` (or `~/.config/dubu-kimchi`) and repo rules/skills. Per directory, `AGENTS.override.md` takes precedence over `AGENTS.md`, `CLAUDE.md`, and `CONTEXT.md`. Nested subdirectory rules are injected lazily on `fs_read`/`fs_edit` once per epoch outside the frozen prefix.
+- **Custom Slash Commands & `@file` Mentions**: Add Markdown recipes under `.dubu-kimchi/commands/**/*.md` or global `commands/**/*.md` with optional frontmatter (`description`, `phase`, `thinking_effort`) and `$ARGUMENTS` / `$1`..`$9` placeholders; invoke skills directly with `/skill:<name> [args]`. Reference bounded worktree files in prompts using `@path`, `@path#L10-L40`, or `@path:10-40`. List all commands with `/commands`.
+- **Permissions (`[permissions]`)**: Configure `allow`, `ask`, and `deny` rules using `ToolName` or `ToolName(pattern)` (`deny > ask > allow`). Scoped approvals (`Allow session`, `Always allow`) persist to `.dubu-kimchi/permissions.local.toml`. Use `--mode <safe|workspace|headless>` for global risk mode.
+- **Lifecycle Hooks (`[[hooks]]` / `.dubu-kimchi/hooks.toml`)**: Run argv-direct subprocesses with canonical JSON on stdin for `pre_tool_use`, `post_tool_use`, `pre_compact`, and `stop` events (`timeout_secs`, `fail_closed`, regex `matcher`).
+- **Plan Review & Checkpoints**: Set `orchestrator.plan_review_policy = "request_review"` to review `implementation_plan.md` before entering `EXEC`. Completed sessions write `walkthrough.md`. Use `/undo [list|files|chat|both] [id]`, `/redo`, `/fork [turn]`, `/diff [--staged]`, and `/export [path]` in the REPL (with `\` line continuation and live `/swarm` progress).
+- **Cancellation & Prompt-Cache Hints**: Coding runs honor Ctrl+C cancellation in `run` and `sessions resume` as well as cancel controls/endpoints in the daemon, TUI, and Web UI. Configure `cache_prompt` (`llamacpp`), `keep_alive` (`ollama`), and `prompt_cache_key` (`openai_compat` / `vllm`) per endpoint to maximize KV cache reuse.
 
 Set `native_tools = true` on an `open_ai_compat` endpoint to forward canonical
 OpenAI function `tools` schemas to providers that require them, and configure

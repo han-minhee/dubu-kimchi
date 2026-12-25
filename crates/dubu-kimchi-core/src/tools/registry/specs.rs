@@ -148,12 +148,12 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         ),
         tool_spec(
             "fs_edit",
-            "Edit or create a file using Hashline `edits`, AdaEdit `block_edit`, or `full_rewrite`. For Hashline anchors, copy only `line:hash4` from `fs_read`.",
+            "Edit or create a file using Hashline `edits`, AdaEdit `block_edit`, `search_replace`, or `full_rewrite`. For Hashline anchors, copy only `line:hash4` from `fs_read`.",
             obj_schema(
                 &["path"],
                 json!({
                     "path": str_prop,
-                    "strategy": {"type": "string", "enum": ["hashline", "block_edit", "full_rewrite"]},
+                    "strategy": {"type": "string", "enum": ["hashline", "block_edit", "search_replace", "full_rewrite"]},
                     "edits": {
                         "type": "array",
                         "items": {
@@ -180,6 +180,8 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                     "symbol": str_prop,
                     "expected_block_hash": str_prop,
                     "new_block": str_prop,
+                    "old_text": str_prop,
+                    "new_text": str_prop,
                     "expected_file_sha256": str_prop,
                     "content": str_prop
                 }),

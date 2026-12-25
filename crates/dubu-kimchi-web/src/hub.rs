@@ -1,38 +1,65 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use dubu_kimchi_core::config::{Config, PermissionMode, ThinkingEffort};
-use dubu_kimchi_core::context::epoch::CompactionReport;
+use dubu_kimchi_core::context::epoch::{CompactionReport, TurnRecord};
 use dubu_kimchi_core::llm::vision::load_image_attachment;
 use dubu_kimchi_core::orchestrator::state::{
     CompactCommand, Orchestrator, OrchestratorOptions, UiEvent,
 };
 use dubu_kimchi_core::orchestrator::swarm::{SwarmCoordinator, SwarmReport};
-use dubu_kimchi_core::path_util::normalize_path;
-use dubu_kimchi_core::runtime::artifacts::{ArtifactStore, SessionSnapshot, list_sessions};
+use dubu_kimchi_core::orchestrator::trace::TraceStats;
+use dubu_kimchi_core::path_util::{display_path_slash, normalize_path};
+use dubu_kimchi_core::runtime::artifacts::{
+    ArtifactStore, SessionSnapshot, SessionSummary, delete_session as core_delete_session,
+    export_session_markdown, fork_session as core_fork_session,
+    list_sessions_filtered as core_list_sessions_filtered, validate_session_id,
+};
+use dubu_kimchi_core::runtime::checkpoints::{CheckpointStore, RewindMode};
 use dubu_kimchi_core::runtime::interaction::{
-    BrokerApprover, BrokerInteraction, InteractionBroker, InteractionResponse,
+    BrokerApprover, BrokerInteraction, InteractionBroker, InteractionKind, InteractionResponse,
     PendingInteractionInfo,
 };
 use dubu_kimchi_core::runtime::subagents::{SubagentInfo, SubagentManager, SwarmBoardEntry};
 use dubu_kimchi_core::runtime::tasks::{BackgroundTaskInfo, TaskManager};
-use dubu_kimchi_core::tools::git::{git_branch, git_repo_root, git_status_lines};
+use dubu_kimchi_core::sandbox::policy::{ApprovalScope, PermissionStore, ensure_within_worktree};
+use dubu_kimchi_core::tools::commands::{
+    CommandSource, CommandSpec, discover_commands, expand_command_template, expand_file_mentions,
+};
+use dubu_kimchi_core::tools::git::{
+    git_branch, git_diff, git_output, git_repo_root, git_status_lines,
+};
+use dubu_kimchi_core::tools::hashline::compute_unified_diff;
 use dubu_kimchi_core::tools::registry::SwarmTaskInput;
+use dubu_kimchi_core::tools::search::list_workspace_files;
+use dubu_kimchi_core::tools::skills::SkillCatalog;
 use dubu_kimchi_core::types::Phase;
 use subtle::ConstantTimeEq;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::protocol::{
-    ArtifactEntry, CompactSessionReq, RemoteEvent, ServerStatus, SessionDetail, SettingsReq,
-    StartSessionReq, ui_event_to_json,
+    ArtifactEntry, CompactSessionReq, RemoteEvent, RewindResp, ServerStatus, SessionDetail,
+    SessionDiffResp, SessionExportResp, SettingsReq, StartSessionReq, ui_event_to_json,
 };
+
+const MAX_UNTRACKED_DIFF_BYTES: u64 = 512 * 1024;
+
+struct SessionAux {
+    tasks: Vec<BackgroundTaskInfo>,
+    subagents: Vec<SubagentInfo>,
+    artifacts: Vec<ArtifactEntry>,
+    board: Vec<SwarmBoardEntry>,
+    stats: Option<TraceStats>,
+}
 
 struct ActiveSessionHandle {
     interrupt_tx: mpsc::UnboundedSender<String>,
     compact_tx: mpsc::UnboundedSender<CompactCommand>,
+    cancel_tx: watch::Sender<bool>,
     tasks: TaskManager,
     subagents: Arc<SubagentManager>,
     artifacts: ArtifactStore,
@@ -43,6 +70,7 @@ struct ActiveSessionHandle {
 pub struct DaemonState {
     pub config: RwLock<Config>,
     pub permission_mode: Arc<RwLock<PermissionMode>>,
+    pub permission_store: Arc<RwLock<PermissionStore>>,
     pub workdir: PathBuf,
     pub auth_token: Option<String>,
     pub broker: Arc<InteractionBroker>,
@@ -57,6 +85,10 @@ impl DaemonState {
         let norm_wd =
             normalize_path(&std::fs::canonicalize(&workdir).unwrap_or_else(|_| workdir.clone()));
         let perm = Arc::new(RwLock::new(config.permission_mode));
+        let permission_store = Arc::new(RwLock::new(PermissionStore::load(
+            &norm_wd,
+            &config.permissions,
+        )));
         let (events_tx, _) = broadcast::channel(512);
         let (req_tx, mut req_rx) = mpsc::unbounded_channel::<PendingInteractionInfo>();
         let (res_tx, mut res_rx) = mpsc::unbounded_channel::<String>();
@@ -78,6 +110,7 @@ impl DaemonState {
         Arc::new(Self {
             config: RwLock::new(config),
             permission_mode: perm,
+            permission_store,
             workdir: norm_wd,
             auth_token,
             broker,
@@ -112,22 +145,8 @@ impl DaemonState {
             .permission_mode
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut active_sessions: Vec<String> = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|(_, h)| h.running)
-            .map(|(id, _)| id.clone())
-            .collect();
-
-        active_sessions.extend(
-            self.research
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .keys()
-                .cloned(),
-        );
+        let planner_budget = cfg.planner.effective_budget(&cfg.context_budget);
+        let active_sessions = self.active_session_ids();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             workdir: self.workdir.clone(),
@@ -139,9 +158,13 @@ impl DaemonState {
             executor_model: cfg.executor.model,
             executor_backend: cfg.executor.backend,
             thinking_effort: cfg.planner.thinking_effort,
+            planner_thinking_effort: Some(cfg.planner.thinking_effort),
+            executor_thinking_effort: Some(cfg.executor.thinking_effort),
             permission_mode: perm,
             auth_required: self.auth_token.is_some(),
             active_sessions,
+            target_context_tokens: planner_budget.target_context_tokens,
+            epoch_compaction_threshold: planner_budget.epoch_compaction_threshold,
         }
     }
 
@@ -174,50 +197,212 @@ impl DaemonState {
         Ok((eff, perm))
     }
 
-    pub fn list_sessions(
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
+        self.list_sessions_filtered(None)
+    }
+
+    pub fn list_sessions_filtered(&self, query: Option<&str>) -> Result<Vec<SessionSummary>> {
+        core_list_sessions_filtered(&self.workdir, query)
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> Result<()> {
+        validate_session_id(session_id)?;
+        if self.is_session_running(session_id) {
+            bail!("cannot delete active session `{session_id}`; stop it first");
+        }
+        {
+            self.sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(session_id);
+        }
+        core_delete_session(&self.workdir, session_id)?;
+        self.resolve_pending_for_session(session_id);
+        let _ = self.events_tx.send(RemoteEvent::AuxUpdated {
+            session_id: session_id.to_owned(),
+            tasks: Vec::new(),
+            subagents: Vec::new(),
+            board: Vec::new(),
+            artifacts: Vec::new(),
+            stats: None,
+            dirty_files: None,
+            active_sessions: self.active_session_ids(),
+        });
+        Ok(())
+    }
+
+    pub fn fork_session(
         &self,
-    ) -> Result<Vec<dubu_kimchi_core::runtime::artifacts::SessionSummary>> {
-        list_sessions(&self.workdir)
+        source_session_id: &str,
+        at_turn: Option<usize>,
+    ) -> Result<SessionSnapshot> {
+        core_fork_session(&self.workdir, source_session_id, at_turn)
+    }
+
+    pub async fn undo_session(
+        &self,
+        session_id: &str,
+        mode: RewindMode,
+        checkpoint_id: Option<usize>,
+    ) -> Result<RewindResp> {
+        validate_session_id(session_id)?;
+        if self.is_session_running(session_id) {
+            bail!("cannot undo while session `{session_id}` is running; stop it first");
+        }
+        let mut snap = SessionSnapshot::load(&self.workdir, session_id)?;
+        let session_dir = self.session_dir(session_id);
+        let mut cp = CheckpointStore::load_or_new(&session_dir);
+        let (target_id, target_turn_index) = match checkpoint_id {
+            Some(cid) => cp
+                .list()
+                .iter()
+                .find(|e| e.id == cid)
+                .map(|e| (e.id, e.turn_index))
+                .with_context(|| format!("unknown checkpoint id {cid}"))?,
+            None => cp
+                .list()
+                .iter()
+                .rev()
+                .find(|e| !e.files.is_empty())
+                .or_else(|| cp.list().last())
+                .map(|e| (e.id, e.turn_index))
+                .context("no checkpoints available to undo")?,
+        };
+
+        let restored_files = match mode {
+            RewindMode::FilesOnly | RewindMode::Both => {
+                cp.rewind_files(&self.workdir, target_id)?
+            }
+            RewindMode::ChatOnly => Vec::new(),
+        };
+        if matches!(mode, RewindMode::ChatOnly | RewindMode::Both) {
+            snap.turns.retain(|t| t.index < target_turn_index);
+            snap.updated_ms = now_ms();
+            snap.save_atomic(&session_dir)?;
+        }
+        self.emit_aux_updated(session_id, matches!(mode, RewindMode::FilesOnly | RewindMode::Both))
+            .await;
+        Ok(RewindResp {
+            session_id: session_id.to_owned(),
+            restored_files,
+            checkpoint_id: Some(target_id),
+        })
+    }
+
+    pub async fn redo_session(&self, session_id: &str) -> Result<RewindResp> {
+        validate_session_id(session_id)?;
+        if self.is_session_running(session_id) {
+            bail!("cannot redo while session `{session_id}` is running; stop it first");
+        }
+        let _ = SessionSnapshot::load(&self.workdir, session_id)?;
+        let session_dir = self.session_dir(session_id);
+        let mut cp = CheckpointStore::load_or_new(&session_dir);
+        let restored_files = cp.redo_files(&self.workdir)?;
+        self.emit_aux_updated(session_id, true).await;
+        Ok(RewindResp {
+            session_id: session_id.to_owned(),
+            restored_files,
+            checkpoint_id: None,
+        })
+    }
+
+    pub async fn session_diff(
+        &self,
+        session_id: &str,
+        path: Option<&str>,
+        staged: bool,
+    ) -> Result<SessionDiffResp> {
+        validate_session_id(session_id)?;
+        let state_path = self.session_dir(session_id).join("state.json");
+        if !state_path.is_file() {
+            bail!("session `{session_id}` not found");
+        }
+        let files = git_status_lines(&self.workdir).await.unwrap_or_default();
+        let trimmed_path = path.map(str::trim).filter(|p| !p.is_empty());
+        let (norm_rel, diff) = if let Some(raw_path) = trimmed_path {
+            let target = ensure_within_worktree(&self.workdir, Path::new(raw_path))?;
+            let rel = target
+                .strip_prefix(&self.workdir)
+                .map_or_else(|_| raw_path.replace('\\', "/"), display_path_slash);
+            let mut out = if staged {
+                git_output(&self.workdir, &["diff", "--staged", "--", &rel])
+                    .await
+                    .unwrap_or_default()
+            } else {
+                git_output(&self.workdir, &["diff", "--", &rel])
+                    .await
+                    .unwrap_or_default()
+            };
+            if out.trim().is_empty()
+                && !staged
+                && target.is_file()
+                && let Ok(meta) = std::fs::metadata(&target)
+                && meta.len() <= MAX_UNTRACKED_DIFF_BYTES
+                && let Ok(after) = std::fs::read_to_string(&target)
+            {
+                out = compute_unified_diff(&rel, "", &after);
+            }
+            (Some(rel), out)
+        } else {
+            let out = git_diff(&self.workdir, staged).await.unwrap_or_default();
+            (None, out)
+        };
+        Ok(SessionDiffResp {
+            session_id: session_id.to_owned(),
+            path: norm_rel,
+            staged,
+            diff,
+            files,
+        })
+    }
+
+    pub fn export_session(&self, session_id: &str, format: &str) -> Result<SessionExportResp> {
+        let snap = SessionSnapshot::load(&self.workdir, session_id)?;
+        let (fmt, content) = match format.trim().to_ascii_lowercase().as_str() {
+            "" | "md" | "markdown" => ("md", export_session_markdown(&snap)),
+            "json" => ("json", serde_json::to_string_pretty(&snap)?),
+            other => bail!("unsupported export format `{other}` (expected `md` or `json`)"),
+        };
+        Ok(SessionExportResp {
+            session_id: session_id.to_owned(),
+            format: fmt.to_owned(),
+            content,
+        })
+    }
+
+    #[must_use]
+    pub fn list_commands(&self) -> Vec<CommandSpec> {
+        let skills = SkillCatalog::discover(&self.workdir);
+        discover_commands(&self.workdir, &skills)
+    }
+
+    pub fn workspace_files(&self, query: Option<&str>, limit: Option<usize>) -> Result<Vec<String>> {
+        let cap = limit.unwrap_or(200).clamp(1, 1000);
+        list_workspace_files(&self.workdir, query, cap)
     }
 
     pub fn session_detail(&self, session_id: &str) -> Result<SessionDetail> {
         let snapshot = SessionSnapshot::load(&self.workdir, session_id)?;
-        let session_dir = self
-            .workdir
-            .join(".dubu-kimchi")
-            .join("sessions")
-            .join(session_id);
-
-        let (tasks, subagents, artifacts_store) = {
-            let guard = self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(h) = guard.get(session_id) {
-                (h.tasks.list(), h.subagents.list(), h.artifacts.clone())
-            } else {
-                (Vec::new(), Vec::new(), ArtifactStore::new(&session_dir))
-            }
+        let session_dir = self.session_dir(session_id);
+        let aux = self.collect_session_aux(session_id);
+        let (tasks, subagents, artifacts, board) =
+            (aux.tasks, aux.subagents, aux.artifacts, aux.board);
+        let checkpoints = CheckpointStore::load_or_new(&session_dir).list().to_vec();
+        let cfg = self
+            .config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let endpoint = match snapshot.phase {
+            Phase::Plan | Phase::Recover => &cfg.planner,
+            Phase::Exec | Phase::Done | Phase::Failed => &cfg.executor,
         };
-
-        let artifacts = artifacts_store
-            .list_artifacts()
-            .into_iter()
-            .map(|(path, metadata)| ArtifactEntry {
-                name: metadata.name.clone(),
-                path,
-                metadata,
-            })
-            .collect();
-
-        let board_path = session_dir.join("swarm_board.jsonl");
-        let board = if let Ok(raw) = std::fs::read_to_string(&board_path) {
-            raw.lines()
-                .filter_map(|l| serde_json::from_str::<SwarmBoardEntry>(l).ok())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let target_context_tokens = endpoint
+            .effective_budget(&cfg.context_budget)
+            .target_context_tokens;
+        let estimated_context_tokens = estimate_turns_tokens(&snapshot.turns);
+        let stats = Some(snapshot.stats.clone());
+        let is_running = self.is_session_running(session_id);
 
         Ok(SessionDetail {
             snapshot,
@@ -225,15 +410,19 @@ impl DaemonState {
             subagents,
             board,
             artifacts,
+            checkpoints,
+            stats,
+            estimated_context_tokens,
+            target_context_tokens,
+            is_running,
         })
     }
 
     pub fn list_artifacts(&self, session_id: &str) -> Vec<ArtifactEntry> {
-        let session_dir = self
-            .workdir
-            .join(".dubu-kimchi")
-            .join("sessions")
-            .join(session_id);
+        if validate_session_id(session_id).is_err() {
+            return Vec::new();
+        }
+        let session_dir = self.session_dir(session_id);
         ArtifactStore::new(&session_dir)
             .list_artifacts()
             .into_iter()
@@ -246,11 +435,8 @@ impl DaemonState {
     }
 
     pub fn read_artifact(&self, session_id: &str, name: &str) -> Result<String> {
-        let session_dir = self
-            .workdir
-            .join(".dubu-kimchi")
-            .join("sessions")
-            .join(session_id);
+        validate_session_id(session_id)?;
+        let session_dir = self.session_dir(session_id);
         let safe = name.replace(['/', '\\'], "");
         if safe.is_empty() || safe.contains("..") {
             bail!("invalid artifact name `{name}`");
@@ -269,7 +455,7 @@ impl DaemonState {
             .unwrap_or_default()
     }
 
-    pub fn kill_task(&self, session_id: &str, task_id: &str) -> Result<()> {
+    pub async fn kill_task(&self, session_id: &str, task_id: &str) -> Result<()> {
         let tasks = self
             .sessions
             .lock()
@@ -277,7 +463,9 @@ impl DaemonState {
             .get(session_id)
             .map(|h| h.tasks.clone())
             .with_context(|| format!("session `{session_id}` is not active"))?;
-        tasks.kill(task_id)
+        tasks.kill(task_id)?;
+        self.emit_aux_updated(session_id, false).await;
+        Ok(())
     }
 
     pub fn list_subagents(&self, session_id: &str) -> Vec<SubagentInfo> {
@@ -289,7 +477,61 @@ impl DaemonState {
             .unwrap_or_default()
     }
 
+    pub async fn cancel_session(&self, session_id: &str) -> Result<bool> {
+        validate_session_id(session_id)?;
+        let research_cancel = self
+            .research
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+        if let Some(tx) = research_cancel {
+            let _ = tx.send(());
+            self.resolve_pending_for_session(session_id);
+            self.emit_aux_updated(session_id, false).await;
+            return Ok(true);
+        }
+
+        let cancel_tx = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .filter(|h| h.running)
+            .map(|h| h.cancel_tx.clone());
+        if let Some(tx) = cancel_tx {
+            let _ = tx.send(true);
+            self.resolve_pending_for_session(session_id);
+            self.emit_aux_updated(session_id, false).await;
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    pub async fn emit_aux_updated(&self, session_id: &str, include_dirty_files: bool) {
+        let aux = self.collect_session_aux(session_id);
+        let dirty_files = if include_dirty_files {
+            Some(git_status_lines(&self.workdir).await.unwrap_or_default())
+        } else {
+            None
+        };
+        let active_sessions = self.active_session_ids();
+        let _ = self.events_tx.send(RemoteEvent::AuxUpdated {
+            session_id: session_id.to_owned(),
+            tasks: aux.tasks,
+            subagents: aux.subagents,
+            board: aux.board,
+            artifacts: aux.artifacts,
+            stats: aux.stats,
+            dirty_files,
+            active_sessions,
+        });
+    }
+
     pub async fn start_or_resume_session(self: &Arc<Self>, req: StartSessionReq) -> Result<String> {
+        if let Some(ref sid) = req.session_id {
+            validate_session_id(sid)?;
+        }
         let cfg = self
             .config
             .read()
@@ -318,12 +560,7 @@ impl DaemonState {
             )?);
         }
         let is_resume = req.session_id.as_deref().is_some_and(|sid| {
-            self.workdir
-                .join(".dubu-kimchi")
-                .join("sessions")
-                .join(sid)
-                .join("state.json")
-                .is_file()
+            self.session_dir(sid).join("state.json").is_file()
         });
 
         let sid = req
@@ -331,34 +568,43 @@ impl DaemonState {
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string()[..8].to_owned());
 
-        {
+        let running_tx = {
             let guard = self
                 .sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(h) = guard.get(&sid)
-                && h.running
-            {
-                let _ = h.interrupt_tx.send(req.prompt.clone());
+            guard
+                .get(&sid)
+                .filter(|h| h.running)
+                .map(|h| h.interrupt_tx.clone())
+        };
+        if let Some(tx) = running_tx {
+            if req.prompt.trim() == "/stop" {
+                let _ = self.cancel_session(&sid).await?;
                 return Ok(sid);
             }
+            let (expanded, _, _) = self.expand_prompt_for_worktree(&req.prompt);
+            let _ = tx.send(expanded);
+            return Ok(sid);
         }
 
-        let approver = Arc::new(BrokerApprover {
-            session_id: sid.clone(),
-            mode: Arc::clone(&self.permission_mode),
-            broker: Arc::clone(&self.broker),
-        });
+        let (expanded_prompt, cmd_phase, cmd_thinking) =
+            self.expand_prompt_for_worktree(&req.prompt);
+
+        let approver = self.build_approver(&sid);
         let interaction = Arc::new(BrokerInteraction {
             session_id: sid.clone(),
             broker: Arc::clone(&self.broker),
         });
 
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let opts = OrchestratorOptions {
             plan_only: req.plan_only,
             stream: true,
-            start_phase: req.start_phase.unwrap_or(Phase::Plan),
+            thinking_override: cmd_thinking,
+            start_phase: req.start_phase.or(cmd_phase).unwrap_or(Phase::Plan),
             session_id: Some(sid.clone()),
+            cancel_rx: Some(cancel_rx),
             ..OrchestratorOptions::default()
         };
 
@@ -368,6 +614,9 @@ impl DaemonState {
             Orchestrator::create_with_runtime(cfg, &self.workdir, approver, interaction, opts, None)
                 .await?
         };
+        if orch.goal.is_empty() {
+            orch.goal = req.prompt.clone();
+        }
 
         let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
         orch.user_interrupt_rx = Some(interrupt_rx);
@@ -384,6 +633,7 @@ impl DaemonState {
                 ActiveSessionHandle {
                     interrupt_tx,
                     compact_tx,
+                    cancel_tx,
                     tasks: orch.tasks.clone(),
                     subagents: Arc::clone(&orch.subagents),
                     artifacts: orch.artifacts.clone(),
@@ -399,33 +649,61 @@ impl DaemonState {
 
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
         let ev_tx_fwd = self.events_tx.clone();
+        let state_weak = Arc::downgrade(self);
         let sid_fwd = sid.clone();
         tokio::spawn(async move {
             while let Some(ev) = ui_rx.recv().await {
+                let emit_aux = matches!(
+                    ev,
+                    UiEvent::ArtifactWritten { .. }
+                        | UiEvent::SubagentEvent { .. }
+                        | UiEvent::FileDiff { .. }
+                        | UiEvent::ToolResult { .. }
+                        | UiEvent::SystemNotification { .. }
+                        | UiEvent::Compaction(_)
+                        | UiEvent::Done(_)
+                );
+                let include_dirty = matches!(
+                    ev,
+                    UiEvent::FileDiff { .. }
+                        | UiEvent::Done(_)
+                        | UiEvent::ArtifactWritten { .. }
+                );
                 let _ = ev_tx_fwd.send(RemoteEvent::Ui {
                     session_id: sid_fwd.clone(),
                     payload: ui_event_to_json(&ev),
                 });
+                if emit_aux && let Some(st) = state_weak.upgrade() {
+                    st.emit_aux_updated(&sid_fwd, include_dirty).await;
+                }
             }
         });
 
         let state_ref = Arc::clone(self);
         let sid_run = sid.clone();
-        let prompt = req.prompt;
         tokio::spawn(async move {
             let res = orch
-                .run_task_with_images(&prompt, loaded_images, Some(ui_tx.clone()))
+                .run_task_with_images(&expanded_prompt, loaded_images, Some(ui_tx.clone()))
                 .await;
-            if let Err(e) = res {
+            let should_resolve = res.is_err();
+            if let Err(e) = &res {
                 let _ = ui_tx.send(UiEvent::Warning(format!("Session failed: {e}")));
             }
-            let mut guard = state_ref
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(h) = guard.get_mut(&sid_run) {
-                h.running = false;
+            orch.shutdown().await;
+            drop(ui_tx);
+            {
+                let mut guard = state_ref
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(h) = guard.get_mut(&sid_run) {
+                    h.running = false;
+                }
             }
+            if should_resolve {
+                state_ref.resolve_pending_for_session(&sid_run);
+            }
+            state_ref.emit_aux_updated(&sid_run, true).await;
         });
 
         Ok(sid)
@@ -467,20 +745,8 @@ impl DaemonState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&sid);
-            for info in state
-                .broker
-                .list_pending()
-                .into_iter()
-                .filter(|p| p.session_id == sid)
-            {
-                let _ = state.broker.resolve(
-                    &info.prompt_id,
-                    InteractionResponse::Questions { answers: vec![] },
-                );
-                let _ = state.events_tx.send(RemoteEvent::InteractionResolved {
-                    prompt_id: info.prompt_id,
-                });
-            }
+            state.resolve_pending_for_session(&sid);
+            state.emit_aux_updated(&sid, false).await;
         });
         Ok(id)
     }
@@ -493,58 +759,59 @@ impl DaemonState {
     pub async fn send_prompt_with_images(
         self: &Arc<Self>,
         session_id: &str,
-        mut prompt: String,
+        prompt: String,
         images: Vec<String>,
     ) -> Result<String> {
+        validate_session_id(session_id)?;
+        if prompt.trim() == "/stop" {
+            let _ = self.cancel_session(session_id).await?;
+            return Ok(session_id.to_owned());
+        }
         {
-            let mut active = self
+            let active = self
                 .research
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if active.contains_key(session_id) {
-                anyhow::ensure!(
-                    prompt.trim() == "/stop",
-                    "research is running; use /stop to cancel"
-                );
-                if let Some(cancel) = active.remove(session_id) {
-                    let _ = cancel.send(());
-                }
-                return Ok(session_id.to_owned());
+                bail!("research is running; use /stop to cancel");
             }
         }
-        {
+        let running_tx = {
             let guard = self
                 .sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(h) = guard.get(session_id)
-                && h.running
-            {
-                if !images.is_empty() {
-                    let cfg = self
-                        .config
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    let mut validated = Vec::with_capacity(images.len());
-                    for rel in &images {
-                        let att = load_image_attachment(
-                            &self.workdir,
-                            rel,
-                            cfg.vision.default_detail,
-                            cfg.vision.max_image_bytes.max(1024),
-                            true,
-                        )?;
-                        validated.push(att.path);
-                    }
-                    prompt.push_str(&format!(
-                        "\n\nAttached image(s) in worktree (inspect with `fs_read_image`): {}",
-                        validated.join(", ")
-                    ));
+            guard
+                .get(session_id)
+                .filter(|h| h.running)
+                .map(|h| h.interrupt_tx.clone())
+        };
+        if let Some(tx) = running_tx {
+            let (mut expanded, _, _) = self.expand_prompt_for_worktree(&prompt);
+            if !images.is_empty() {
+                let cfg = self
+                    .config
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let mut validated = Vec::with_capacity(images.len());
+                for rel in &images {
+                    let att = load_image_attachment(
+                        &self.workdir,
+                        rel,
+                        cfg.vision.default_detail,
+                        cfg.vision.max_image_bytes.max(1024),
+                        true,
+                    )?;
+                    validated.push(att.path);
                 }
-                h.interrupt_tx.send(prompt)?;
-                return Ok(session_id.to_owned());
+                expanded.push_str(&format!(
+                    "\n\nAttached image(s) in worktree (inspect with `fs_read_image`): {}",
+                    validated.join(", ")
+                ));
             }
+            tx.send(expanded)?;
+            return Ok(session_id.to_owned());
         }
         self.start_or_resume_session(StartSessionReq {
             mode: Default::default(),
@@ -563,6 +830,7 @@ impl DaemonState {
         session_id: &str,
         req: CompactSessionReq,
     ) -> Result<Option<CompactionReport>> {
+        validate_session_id(session_id)?;
         let running_tx = {
             let guard = self
                 .sessions
@@ -585,6 +853,7 @@ impl DaemonState {
                 .await
                 .context("timed out waiting for running session to compact")?
                 .context("session stopped before returning compaction report")?;
+            self.emit_aux_updated(session_id, false).await;
             return res;
         }
 
@@ -593,11 +862,7 @@ impl DaemonState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let approver = Arc::new(BrokerApprover {
-            session_id: session_id.to_owned(),
-            mode: Arc::clone(&self.permission_mode),
-            broker: Arc::clone(&self.broker),
-        });
+        let approver = self.build_approver(session_id);
         let interaction = Arc::new(BrokerInteraction {
             session_id: session_id.to_owned(),
             broker: Arc::clone(&self.broker),
@@ -630,6 +895,7 @@ impl DaemonState {
             .await;
         drop(ui_tx);
         let _ = fwd.await;
+        self.emit_aux_updated(session_id, false).await;
         rep
     }
 
@@ -644,11 +910,7 @@ impl DaemonState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let repo_root = git_repo_root(&self.workdir).await;
-        let approver = Arc::new(BrokerApprover {
-            session_id: session_id.to_owned(),
-            mode: Arc::clone(&self.permission_mode),
-            broker: Arc::clone(&self.broker),
-        });
+        let approver = self.build_approver(session_id);
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
         let ev_tx = self.events_tx.clone();
         let sid = session_id.to_owned();
@@ -661,7 +923,11 @@ impl DaemonState {
             }
         });
         let coord = SwarmCoordinator::new(cfg, repo_root, approver);
-        coord.run_tasks(tasks, Some(ui_tx)).await
+        let rep = coord.run_tasks(tasks, Some(ui_tx)).await;
+        if validate_session_id(session_id).is_ok() {
+            self.emit_aux_updated(session_id, true).await;
+        }
+        rep
     }
 
     pub fn resolve_interaction(&self, prompt_id: &str, resp: InteractionResponse) -> Result<()> {
@@ -672,4 +938,202 @@ impl DaemonState {
     pub fn list_pending_interactions(&self) -> Vec<PendingInteractionInfo> {
         self.broker.list_pending()
     }
+
+    fn session_dir(&self, session_id: &str) -> PathBuf {
+        self.workdir
+            .join(".dubu-kimchi")
+            .join("sessions")
+            .join(session_id)
+    }
+
+    fn build_approver(&self, session_id: &str) -> Arc<BrokerApprover> {
+        Arc::new(
+            BrokerApprover {
+                session_id: session_id.to_owned(),
+                mode: Arc::clone(&self.permission_mode),
+                broker: Arc::clone(&self.broker),
+                permission_store: None,
+            }
+            .with_permission_store(Arc::clone(&self.permission_store)),
+        )
+    }
+
+    fn is_session_running(&self, session_id: &str) -> bool {
+        let coding = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .is_some_and(|h| h.running);
+        if coding {
+            return true;
+        }
+        self.research
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(session_id)
+    }
+
+    fn active_session_ids(&self) -> Vec<String> {
+        let mut active: Vec<String> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, h)| h.running)
+            .map(|(id, _)| id.clone())
+            .collect();
+        active.extend(
+            self.research
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keys()
+                .cloned(),
+        );
+        active.sort();
+        active.dedup();
+        active
+    }
+
+    fn resolve_pending_for_session(&self, session_id: &str) {
+        for info in self
+            .broker
+            .list_pending()
+            .into_iter()
+            .filter(|p| p.session_id == session_id)
+        {
+            let response = match info.request {
+                InteractionKind::Approval(_) => InteractionResponse::Approval {
+                    allow: false,
+                    scope: ApprovalScope::Once,
+                },
+                InteractionKind::Questions { .. } => {
+                    InteractionResponse::Questions { answers: vec![] }
+                }
+                InteractionKind::ArtifactReview { .. } => InteractionResponse::ArtifactReview {
+                    proceed: false,
+                    feedback: None,
+                },
+            };
+            let _ = self.broker.resolve(&info.prompt_id, response);
+            let _ = self.events_tx.send(RemoteEvent::InteractionResolved {
+                prompt_id: info.prompt_id,
+            });
+        }
+    }
+
+    fn collect_session_aux(&self, session_id: &str) -> SessionAux {
+        if validate_session_id(session_id).is_err() {
+            return SessionAux {
+                tasks: Vec::new(),
+                subagents: Vec::new(),
+                artifacts: Vec::new(),
+                board: Vec::new(),
+                stats: None,
+            };
+        }
+        let session_dir = self.session_dir(session_id);
+        let (tasks, subagents, artifacts_store) = {
+            let guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(h) = guard.get(session_id) {
+                (h.tasks.list(), h.subagents.list(), h.artifacts.clone())
+            } else {
+                (Vec::new(), Vec::new(), ArtifactStore::new(&session_dir))
+            }
+        };
+        let artifacts = artifacts_store
+            .list_artifacts()
+            .into_iter()
+            .map(|(path, metadata)| ArtifactEntry {
+                name: metadata.name.clone(),
+                path,
+                metadata,
+            })
+            .collect();
+        let board_path = session_dir.join("swarm_board.jsonl");
+        let board = if let Ok(raw) = std::fs::read_to_string(&board_path) {
+            raw.lines()
+                .filter_map(|l| serde_json::from_str::<SwarmBoardEntry>(l).ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let stats = SessionSnapshot::load(&self.workdir, session_id)
+            .ok()
+            .map(|s| s.stats);
+        SessionAux {
+            tasks,
+            subagents,
+            artifacts,
+            board,
+            stats,
+        }
+    }
+
+    fn expand_prompt_for_worktree(
+        &self,
+        raw_prompt: &str,
+    ) -> (String, Option<Phase>, Option<ThinkingEffort>) {
+        let trimmed = raw_prompt.trim();
+        if let Some(after_slash) = trimmed.strip_prefix('/') {
+            let split_idx = after_slash
+                .find(char::is_whitespace)
+                .unwrap_or(after_slash.len());
+            let cmd_name = &after_slash[..split_idx];
+            let args = after_slash[split_idx..].trim();
+            if !cmd_name.is_empty() {
+                let skills = SkillCatalog::discover(&self.workdir);
+                let cmds = discover_commands(&self.workdir, &skills);
+                if let Some(spec) = cmds
+                    .iter()
+                    .find(|c| c.name == cmd_name && c.source != CommandSource::Builtin)
+                {
+                    let cmd_expanded = expand_command_template(spec, args);
+                    let phase = spec.phase.as_deref().and_then(parse_phase_name);
+                    let thinking = spec
+                        .thinking_effort
+                        .as_deref()
+                        .and_then(ThinkingEffort::parse);
+                    let (with_mentions, _) = expand_file_mentions(&self.workdir, &cmd_expanded);
+                    return (with_mentions, phase, thinking);
+                }
+            }
+        }
+        let (with_mentions, _) = expand_file_mentions(&self.workdir, raw_prompt);
+        (with_mentions, None, None)
+    }
+}
+
+fn parse_phase_name(raw: &str) -> Option<Phase> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "plan" => Some(Phase::Plan),
+        "exec" => Some(Phase::Exec),
+        "recover" => Some(Phase::Recover),
+        _ => None,
+    }
+}
+
+fn estimate_turns_tokens(turns: &[TurnRecord]) -> usize {
+    let start = turns
+        .iter()
+        .rposition(|t| t.is_compaction_checkpoint)
+        .unwrap_or(0);
+    let mut chars = 0usize;
+    for turn in &turns[start..] {
+        chars = chars.saturating_add(turn.message.content.len());
+        if let Some(ref args) = turn.message.tool_arguments {
+            chars = chars.saturating_add(args.len());
+        }
+        chars = chars.saturating_add(80);
+    }
+    chars / 4
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
 }

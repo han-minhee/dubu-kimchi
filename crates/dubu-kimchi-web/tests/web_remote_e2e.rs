@@ -11,11 +11,14 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use dubu_kimchi_core::config::Config;
 use dubu_kimchi_core::runtime::interaction::{InteractionKind, InteractionResponse};
+use dubu_kimchi_core::sandbox::policy::ApprovalScope;
 use dubu_kimchi_core::types::QuestionAnswer;
 use dubu_kimchi_web::api::build_router;
 use dubu_kimchi_web::client::RemoteClient;
 use dubu_kimchi_web::hub::DaemonState;
-use dubu_kimchi_web::protocol::{CompactSessionReq, RemoteEvent, StartSessionReq};
+use dubu_kimchi_web::protocol::{
+    CompactSessionReq, ForkSessionReq, RemoteEvent, RewindMode, StartSessionReq, UndoSessionReq,
+};
 use futures_util::stream;
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
@@ -53,6 +56,10 @@ async fn init_git_repo(dir: &std::path::Path) {
 }
 
 async fn start_mock_llm(replies: Vec<String>) -> String {
+    start_mock_llm_with_delay(replies, Duration::ZERO).await
+}
+
+async fn start_mock_llm_with_delay(replies: Vec<String>, delay: Duration) -> String {
     let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
@@ -68,53 +75,58 @@ async fn start_mock_llm(replies: Vec<String>) -> String {
         )
         .route(
             "/v1/chat/completions",
-            post(|State(q): State<Arc<Mutex<VecDeque<String>>>>, Json(body): Json<Value>| async move {
-                let text = q
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .pop_front()
-                    .unwrap_or_else(|| "done".to_owned());
-                let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-                if is_stream {
-                    let events = vec![
-                        Ok::<Event, std::convert::Infallible>(
-                            Event::default().data(
-                                json!({
-                                    "choices": [{
-                                        "index": 0,
-                                        "delta": {"content": text},
-                                        "finish_reason": "stop",
-                                    }],
-                                    "usage": {
-                                        "prompt_tokens": 500,
-                                        "completion_tokens": 20,
-                                        "prompt_tokens_details": {"cached_tokens": 350}
-                                    }
-                                })
-                                .to_string(),
+            post(
+                move |State(q): State<Arc<Mutex<VecDeque<String>>>>, Json(body): Json<Value>| async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let text = q
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .pop_front()
+                        .unwrap_or_else(|| "done".to_owned());
+                    let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                    if is_stream {
+                        let events = vec![
+                            Ok::<Event, std::convert::Infallible>(
+                                Event::default().data(
+                                    json!({
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {"content": text},
+                                            "finish_reason": "stop",
+                                        }],
+                                        "usage": {
+                                            "prompt_tokens": 500,
+                                            "completion_tokens": 20,
+                                            "prompt_tokens_details": {"cached_tokens": 350}
+                                        }
+                                    })
+                                    .to_string(),
+                                ),
                             ),
-                        ),
-                        Ok(Event::default().data("[DONE]")),
-                    ];
-                    Sse::new(stream::iter(events)).into_response()
-                } else {
-                    Json(json!({
-                        "id": "mock",
-                        "object": "chat.completion",
-                        "choices": [{
-                            "index": 0,
-                            "message": { "role": "assistant", "content": text },
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {
-                            "prompt_tokens": 500,
-                            "completion_tokens": 20,
-                            "prompt_tokens_details": {"cached_tokens": 350}
-                        }
-                    }))
-                    .into_response()
-                }
-            }),
+                            Ok(Event::default().data("[DONE]")),
+                        ];
+                        Sse::new(stream::iter(events)).into_response()
+                    } else {
+                        Json(json!({
+                            "id": "mock",
+                            "object": "chat.completion",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": text },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {
+                                "prompt_tokens": 500,
+                                "completion_tokens": 20,
+                                "prompt_tokens_details": {"cached_tokens": 350}
+                            }
+                        }))
+                        .into_response()
+                    }
+                },
+            ),
         )
         .with_state(queue);
 
@@ -216,6 +228,8 @@ async fn web_ui_auth_cookies_and_remote_interactive_session() {
     let status = client.status().await.expect("status");
     assert!(status.auth_required);
     assert_eq!(status.git_branch, "main");
+    assert!(status.planner_thinking_effort.is_some());
+    assert!(status.executor_thinking_effort.is_some());
 
     let mut events = client.subscribe_events().await.expect("subscribe sse");
     let sid = client
@@ -233,6 +247,7 @@ async fn web_ui_auth_cookies_and_remote_interactive_session() {
 
     let mut saw_focus = false;
     let mut saw_steps = false;
+    let mut saw_aux = false;
     let mut saw_done = false;
     let mut resolved_question = false;
     let mut resolved_approval = false;
@@ -265,13 +280,17 @@ async fn web_ui_auth_cookies_and_remote_interactive_session() {
                     client
                         .resolve_interaction(
                             &info.prompt_id,
-                            &InteractionResponse::Approval { allow: false },
+                            &InteractionResponse::Approval {
+                                allow: false,
+                                scope: ApprovalScope::Once,
+                            },
                         )
                         .await
                         .expect("resolve approval");
                 }
                 InteractionKind::ArtifactReview { .. } => {}
             },
+            RemoteEvent::AuxUpdated { .. } => saw_aux = true,
             RemoteEvent::Ui { payload, .. } => match payload["kind"].as_str().unwrap_or_default() {
                 "focus_updated" => saw_focus = true,
                 "steps_updated" => saw_steps = true,
@@ -287,6 +306,7 @@ async fn web_ui_auth_cookies_and_remote_interactive_session() {
 
     assert!(saw_focus);
     assert!(saw_steps);
+    assert!(saw_aux);
     assert!(resolved_question);
     assert!(resolved_approval);
     assert!(saw_done);
@@ -316,6 +336,8 @@ async fn web_ui_auth_cookies_and_remote_interactive_session() {
     assert_eq!(rep.focus_note.as_deref(), Some("keep summary"));
 
     let detail = client.get_session(&sid).await.expect("session detail");
+    assert!(detail.stats.is_some());
+    assert!(detail.target_context_tokens > 0);
     assert!(
         detail
             .snapshot
@@ -323,6 +345,240 @@ async fn web_ui_auth_cookies_and_remote_interactive_session() {
             .iter()
             .any(|t| t.is_compaction_checkpoint && t.message.content.contains("keep summary"))
     );
+}
+
+#[tokio::test]
+async fn coding_cancel_diff_undo_redo_fork_export_search_commands_and_files() {
+    let dir = tempdir().expect("tempdir");
+    init_git_repo(dir.path()).await;
+
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".dubu-kimchi/commands")).unwrap();
+    std::fs::write(
+        dir.path().join(".dubu-kimchi/commands/greet.md"),
+        "---\ndescription: Greet helper\n---\nSummarize $ARGUMENTS\n",
+    )
+    .unwrap();
+
+    // 1. Edit README.md via fs_edit search_replace, producing FileDiff + Checkpoint.
+    let edit_llm = start_mock_llm(vec![
+        "<tool_call>\n{\"name\":\"exit_plan_mode\",\"arguments\":{\"plan\":\"Update README\"}}\n</tool_call>".to_owned(),
+        "<tool_call>\n{\"name\":\"fs_edit\",\"arguments\":{\"path\":\"README.md\",\"strategy\":\"search_replace\",\"old_text\":\"# Test\",\"new_text\":\"# Updated\"}}\n</tool_call>".to_owned(),
+        "<tool_call>\n{\"name\":\"task_complete\",\"arguments\":{\"summary\":\"README updated.\"}}\n</tool_call>".to_owned(),
+    ])
+    .await;
+
+    let mut cfg = Config::default();
+    cfg.planner.base_url = edit_llm.clone();
+    cfg.executor.base_url = edit_llm;
+    cfg.planner.model = "mock-model".to_owned();
+    cfg.executor.model = "mock-model".to_owned();
+
+    let state = DaemonState::new(cfg, dir.path().to_path_buf(), None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_addr = listener.local_addr().unwrap();
+    tokio::spawn(axum::serve(listener, build_router(Arc::clone(&state))).into_future());
+    let client = RemoteClient::new(format!("http://{web_addr}"), None);
+
+    // Commands & workspace files
+    let cmds = client.list_commands().await.expect("commands").commands;
+    assert!(cmds.iter().any(|c| c.name == "greet"));
+    assert!(cmds.iter().any(|c| c.name == "undo"));
+
+    let files = client
+        .workspace_files(Some("lib"), Some(10))
+        .await
+        .expect("workspace files")
+        .files;
+    assert!(files.iter().any(|f| f == "src/lib.rs"));
+    assert!(!files.iter().any(|f| f.contains(".dubu-kimchi")));
+
+    // Run edit session via custom command + @file mention
+    let mut events = client.subscribe_events().await.expect("sse");
+    let sid = client
+        .start_session(&StartSessionReq {
+            prompt: "/greet @src/lib.rs".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("start edit session");
+
+    let mut saw_file_diff = false;
+    let mut saw_done = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), events.recv()).await else {
+            break;
+        };
+        if let RemoteEvent::Ui {
+            session_id,
+            payload,
+        } = ev
+            && session_id == sid
+        {
+            match payload["kind"].as_str().unwrap_or_default() {
+                "file_diff" => saw_file_diff = true,
+                "done" => {
+                    saw_done = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_done);
+    assert!(saw_file_diff);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "# Updated\n"
+    );
+
+    // Diff endpoints (full + filtered + traversal guard)
+    let full_diff = client
+        .session_diff(&sid, None, false)
+        .await
+        .expect("full diff");
+    assert!(full_diff.diff.contains("-# Test"));
+    assert!(full_diff.diff.contains("+# Updated"));
+
+    let untracked_diff = client
+        .session_diff(&sid, Some("src/lib.rs"), false)
+        .await
+        .expect("untracked diff");
+    assert!(untracked_diff.diff.contains("+pub fn alpha()"));
+    assert!(
+        client
+            .session_diff(&sid, Some("../outside"), false)
+            .await
+            .is_err()
+    );
+
+    // Search sessions (?q=)
+    let matches = client
+        .list_sessions_filtered(Some("greet"))
+        .await
+        .expect("filtered sessions")
+        .sessions;
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].session_id, sid);
+    assert!(
+        client
+            .list_sessions_filtered(Some("no-such-match"))
+            .await
+            .expect("empty filtered")
+            .sessions
+            .is_empty()
+    );
+
+    // Fork & export (md + json)
+    let forked = client
+        .fork_session(&sid, &ForkSessionReq { at_turn: None })
+        .await
+        .expect("fork session");
+    assert_eq!(forked.source_session_id, sid);
+    assert!(forked.session_id.starts_with("fork-"));
+
+    let export_md = client
+        .export_session(&sid, "md")
+        .await
+        .expect("export md");
+    assert_eq!(export_md.format, "md");
+    assert!(export_md.content.contains("# Session:"));
+
+    let export_json = client
+        .export_session(&sid, "json")
+        .await
+        .expect("export json");
+    assert_eq!(export_json.format, "json");
+    assert!(serde_json::from_str::<Value>(&export_json.content).is_ok());
+
+    // Undo & redo restore README.md
+    let undo_resp = client
+        .undo_session(
+            &sid,
+            &UndoSessionReq {
+                mode: RewindMode::FilesOnly,
+                checkpoint_id: None,
+            },
+        )
+        .await
+        .expect("undo session");
+    assert!(
+        undo_resp
+            .restored_files
+            .iter()
+            .any(|f| f == "README.md")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "# Test\n"
+    );
+
+    let redo_resp = client.redo_session(&sid).await.expect("redo session");
+    assert!(
+        redo_resp
+            .restored_files
+            .iter()
+            .any(|f| f == "README.md")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "# Updated\n"
+    );
+
+    // Delete forked session
+    let del_resp = client
+        .delete_session(&forked.session_id)
+        .await
+        .expect("delete forked");
+    assert!(del_resp.deleted);
+    assert!(client.get_session(&forked.session_id).await.is_err());
+
+    // 2. Cancel active coding session mid-flight
+    let slow_llm = start_mock_llm_with_delay(vec!["never".to_owned()], Duration::from_secs(10)).await;
+    {
+        let mut cfg_w = state.config.write().unwrap();
+        cfg_w.planner.base_url = slow_llm.clone();
+        cfg_w.executor.base_url = slow_llm;
+    }
+    let mut cancel_events = client.subscribe_events().await.expect("sse cancel");
+    let cancel_sid = client
+        .start_session(&StartSessionReq {
+            prompt: "Wait forever".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("start slow session");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let cancel_resp = client
+        .cancel_session(&cancel_sid)
+        .await
+        .expect("cancel session");
+    assert!(cancel_resp.cancelled);
+
+    let mut saw_cancel_done = false;
+    let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < cancel_deadline {
+        let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_secs(5), cancel_events.recv()).await
+        else {
+            break;
+        };
+        if let RemoteEvent::Ui {
+            session_id,
+            payload,
+        } = ev
+            && session_id == cancel_sid
+            && payload["kind"].as_str() == Some("done")
+        {
+            assert_eq!(payload["outcome"]["final_phase"].as_str(), Some("FAILED"));
+            saw_cancel_done = true;
+            break;
+        }
+    }
+    assert!(saw_cancel_done);
 }
 
 #[tokio::test]
@@ -420,6 +676,9 @@ async fn web_ui_serves_accessible_responsive_html() {
     assert!(html.contains("<dialog"));
     assert!(html.contains("btn-compact"));
     assert!(html.contains("/compact"));
+    assert!(html.contains("btn-stop-run"));
+    assert!(html.contains("session-search"));
+    assert!(html.contains("autocomplete-popup"));
     assert!(!html.contains("innerHTML"));
     // Semantic landmarks, skip link, ARIA live region, tablist/tabpanel, and form labels
     assert!(html.contains("class=\"skip-link\""));

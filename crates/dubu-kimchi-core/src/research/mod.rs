@@ -145,6 +145,12 @@ impl ResearchSession {
     fn save(&self) -> Result<()> {
         SessionSnapshot {
             research: Some(self.state.clone()),
+            parent_session_id: None,
+            forked_from_turn: None,
+            plan_reviews_done: 0,
+            prefix_sha256: None,
+            stats: Default::default(),
+            agent_id: None,
             session_id: self.id.clone(),
             goal: self.question.clone(),
             phase: match self.state.status.as_str() {

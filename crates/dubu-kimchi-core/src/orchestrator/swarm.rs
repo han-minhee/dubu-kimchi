@@ -203,10 +203,69 @@ impl SwarmCoordinator {
                     .await
                     .context("Initialize swarm worker")?;
 
-                    let outcome = match Box::pin(orch.run_task(&worker_prompt, tx.clone())).await {
-                        Ok(outcome) => outcome,
-                        Err(err) => orch.fail_run(format!("{err:#}"), tx.as_ref()),
+                    let (worker_tx, forward_handle) = if let Some(parent_tx) = tx.clone() {
+                        let (w_tx, mut w_rx) = mpsc::unbounded_channel::<UiEvent>();
+                        let worker_label = task.id.clone();
+                        let handle = tokio::spawn(async move {
+                            while let Some(ev) = w_rx.recv().await {
+                                match ev {
+                                    // Never leak a worker's terminal Done event onto the coordinator stream.
+                                    UiEvent::Done(done) => {
+                                        let _ = parent_tx.send(UiEvent::SystemNotification {
+                                            sender: format!("swarm:{worker_label}"),
+                                            title: format!(
+                                                "Worker `{worker_label}` finished ({})",
+                                                done.final_phase.as_str()
+                                            ),
+                                        });
+                                    }
+                                    other => {
+                                        let _ = parent_tx.send(other);
+                                    }
+                                }
+                            }
+                        });
+                        (Some(w_tx), Some(handle))
+                    } else {
+                        (None, None)
                     };
+
+                    let outcome = match Box::pin(orch.run_task(&worker_prompt, worker_tx)).await {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            let (fail_tx, fail_handle) = if let Some(parent_tx) = tx.clone() {
+                                let (w_tx, mut w_rx) = mpsc::unbounded_channel::<UiEvent>();
+                                let worker_label = task.id.clone();
+                                let handle = tokio::spawn(async move {
+                                    while let Some(ev) = w_rx.recv().await {
+                                        if let UiEvent::Done(done) = ev {
+                                            let _ = parent_tx.send(UiEvent::SystemNotification {
+                                                sender: format!("swarm:{worker_label}"),
+                                                title: format!(
+                                                    "Worker `{worker_label}` failed ({})",
+                                                    done.final_phase.as_str()
+                                                ),
+                                            });
+                                        } else {
+                                            let _ = parent_tx.send(ev);
+                                        }
+                                    }
+                                });
+                                (Some(w_tx), Some(handle))
+                            } else {
+                                (None, None)
+                            };
+                            let out = orch.fail_run(format!("{err:#}"), fail_tx.as_ref());
+                            drop(fail_tx);
+                            if let Some(h) = fail_handle {
+                                let _ = h.await;
+                            }
+                            out
+                        }
+                    };
+                    if let Some(h) = forward_handle {
+                        let _ = h.await;
+                    }
                     worker.final_phase = outcome.final_phase;
                     worker.submitted_results = outcome.swarm_submitted_results;
                     worker.summary = outcome.summary;

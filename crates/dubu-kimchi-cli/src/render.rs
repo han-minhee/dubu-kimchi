@@ -97,6 +97,17 @@ pub fn spawn_ui_renderer(
                         let tag = if is_error { "ERR" } else { "OK" };
                         println!("[tool:{tag} {}] {} -> {}", phase.as_str(), name, summary);
                     }
+                    UiEvent::FileDiff {
+                        path,
+                        strategy,
+                        diff,
+                    } => {
+                        if in_thinking {
+                            print!("\x1b[0m");
+                            in_thinking = false;
+                        }
+                        print_file_diff(&path, &strategy, &diff);
+                    }
                     UiEvent::FocusUpdated(focus) => {
                         eprintln!("[focus] {focus}");
                     }
@@ -137,11 +148,28 @@ pub fn spawn_ui_renderer(
                             print!("\x1b[0m");
                             in_thinking = false;
                         }
+                        let s = &out.stats;
+                        let images_part = if s.images_sent > 0 {
+                            format!(" images={}", s.images_sent)
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "\n[done session={} phase={}] {}\ntrace: {}",
+                            "\n[done session={} phase={}] {}\nstats: turns={} tokens=in:{} (cached:{} {:.1}%) out:{} est=${:.4} compactions={} edits={}/{}rej shell={}/{}fail{images_part}\ntrace: {}",
                             out.session_id,
                             out.final_phase.as_str(),
                             out.summary,
+                            s.turns,
+                            s.total_prompt_tokens,
+                            s.total_cached_tokens,
+                            s.kv_cache_hit_ratio * 100.0,
+                            s.total_completion_tokens,
+                            s.total_estimated_usd,
+                            s.compactions,
+                            s.edit_attempts,
+                            s.edit_rejections,
+                            s.shell_runs,
+                            s.shell_failures,
                             out.trace_path.display()
                         );
                     }
@@ -149,6 +177,27 @@ pub fn spawn_ui_renderer(
             }
         }
     })
+}
+
+fn print_file_diff(path: &str, strategy: &str, diff: &str) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let lines: Vec<&str> = diff.lines().collect();
+    for line in &lines {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    println!("[diff] {path} ({strategy}, +{added}/-{removed})");
+    const MAX_LINES: usize = 60;
+    for line in lines.iter().take(MAX_LINES) {
+        println!("{line}");
+    }
+    if lines.len() > MAX_LINES {
+        println!("... ({} more diff lines)", lines.len() - MAX_LINES);
+    }
 }
 
 fn event_to_json(ev: &UiEvent) -> serde_json::Value {
@@ -199,6 +248,16 @@ fn event_to_json(ev: &UiEvent) -> serde_json::Value {
             "name": name,
             "is_error": is_error,
             "summary": summary,
+        }),
+        UiEvent::FileDiff {
+            path,
+            strategy,
+            diff,
+        } => json!({
+            "event": "file_diff",
+            "path": path,
+            "strategy": strategy,
+            "diff": diff,
         }),
         UiEvent::FocusUpdated(focus) => json!({"event": "focus_updated", "focus": focus}),
         UiEvent::StepsUpdated(steps) => json!({"event": "steps_updated", "steps": steps}),

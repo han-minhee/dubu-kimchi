@@ -4,10 +4,14 @@ use dubu_kimchi_core::config::{BackendKind, PermissionMode, ServingTopology, Thi
 use dubu_kimchi_core::context::epoch::CompactionReport;
 use dubu_kimchi_core::llm::client::StreamDelta;
 use dubu_kimchi_core::orchestrator::state::UiEvent;
+pub use dubu_kimchi_core::orchestrator::trace::TraceStats;
 use dubu_kimchi_core::runtime::artifacts::{SessionSnapshot, SessionSummary};
+pub use dubu_kimchi_core::runtime::checkpoints::{CheckpointEntry, RewindMode};
 use dubu_kimchi_core::runtime::interaction::PendingInteractionInfo;
 use dubu_kimchi_core::runtime::subagents::{SubagentInfo, SwarmBoardEntry};
 use dubu_kimchi_core::runtime::tasks::BackgroundTaskInfo;
+pub use dubu_kimchi_core::sandbox::policy::ApprovalScope;
+pub use dubu_kimchi_core::tools::commands::{CommandSource, CommandSpec};
 use dubu_kimchi_core::tools::registry::SwarmTaskInput;
 use dubu_kimchi_core::types::{ArtifactMetadata, Phase};
 use serde::{Deserialize, Serialize};
@@ -31,6 +35,23 @@ pub enum RemoteEvent {
     SettingsUpdated {
         thinking_effort: ThinkingEffort,
         permission_mode: PermissionMode,
+    },
+    AuxUpdated {
+        session_id: String,
+        #[serde(default)]
+        tasks: Vec<BackgroundTaskInfo>,
+        #[serde(default)]
+        subagents: Vec<SubagentInfo>,
+        #[serde(default)]
+        board: Vec<SwarmBoardEntry>,
+        #[serde(default)]
+        artifacts: Vec<ArtifactEntry>,
+        #[serde(default)]
+        stats: Option<TraceStats>,
+        #[serde(default)]
+        dirty_files: Option<Vec<String>>,
+        #[serde(default)]
+        active_sessions: Vec<String>,
     },
 }
 
@@ -80,6 +101,90 @@ pub struct CompactSessionResp {
     pub report: Option<CompactionReport>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CancelSessionResp {
+    pub session_id: String,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndoSessionReq {
+    #[serde(default = "default_rewind_mode")]
+    pub mode: RewindMode,
+    #[serde(default)]
+    pub checkpoint_id: Option<usize>,
+}
+
+impl Default for UndoSessionReq {
+    fn default() -> Self {
+        Self {
+            mode: RewindMode::Both,
+            checkpoint_id: None,
+        }
+    }
+}
+
+fn default_rewind_mode() -> RewindMode {
+    RewindMode::Both
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RewindResp {
+    pub session_id: String,
+    pub restored_files: Vec<String>,
+    #[serde(default)]
+    pub checkpoint_id: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ForkSessionReq {
+    #[serde(default)]
+    pub at_turn: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForkSessionResp {
+    pub source_session_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub forked_from_turn: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeleteSessionResp {
+    pub session_id: String,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionDiffResp {
+    pub session_id: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub staged: bool,
+    pub diff: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionExportResp {
+    pub session_id: String,
+    pub format: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommandsListResp {
+    pub commands: Vec<CommandSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceFilesResp {
+    pub files: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsReq {
     #[serde(default)]
@@ -110,9 +215,17 @@ pub struct ServerStatus {
     pub executor_model: String,
     pub executor_backend: BackendKind,
     pub thinking_effort: ThinkingEffort,
+    #[serde(default)]
+    pub planner_thinking_effort: Option<ThinkingEffort>,
+    #[serde(default)]
+    pub executor_thinking_effort: Option<ThinkingEffort>,
     pub permission_mode: PermissionMode,
     pub auth_required: bool,
     pub active_sessions: Vec<String>,
+    #[serde(default)]
+    pub target_context_tokens: usize,
+    #[serde(default)]
+    pub epoch_compaction_threshold: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +235,16 @@ pub struct SessionDetail {
     pub subagents: Vec<SubagentInfo>,
     pub board: Vec<SwarmBoardEntry>,
     pub artifacts: Vec<ArtifactEntry>,
+    #[serde(default)]
+    pub checkpoints: Vec<CheckpointEntry>,
+    #[serde(default)]
+    pub stats: Option<TraceStats>,
+    #[serde(default)]
+    pub estimated_context_tokens: usize,
+    #[serde(default)]
+    pub target_context_tokens: usize,
+    #[serde(default)]
+    pub is_running: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +309,16 @@ pub fn ui_event_to_json(ev: &UiEvent) -> Value {
             "name": name,
             "is_error": is_error,
             "summary": summary,
+        }),
+        UiEvent::FileDiff {
+            path,
+            strategy,
+            diff,
+        } => json!({
+            "kind": "file_diff",
+            "path": path,
+            "strategy": strategy,
+            "diff": diff,
         }),
         UiEvent::FocusUpdated(focus) => json!({"kind": "focus_updated", "focus": focus}),
         UiEvent::StepsUpdated(steps) => json!({"kind": "steps_updated", "steps": steps}),

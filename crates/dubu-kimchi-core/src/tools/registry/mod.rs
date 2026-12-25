@@ -1,4 +1,7 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -7,24 +10,27 @@ use serde_json::{Value, json};
 
 use crate::context::sanitize::sanitize_untrusted_text;
 use crate::llm::vision::{estimate_image_tokens, load_image_attachment};
+use crate::path_util::{display_path_slash, normalize_path};
 use crate::runtime::artifacts::ArtifactStore;
+use crate::runtime::checkpoints::CheckpointStore;
+use crate::runtime::hooks::{HookDecision, HookEvent, HookRunner};
 use crate::runtime::interaction::{ArtifactFeedbackDecision, SharedInteraction};
 use crate::runtime::messaging::MessageHub;
 use crate::runtime::subagents::{InvokeSubagentRequest, SubagentManager, SubagentTypeDef};
 use crate::runtime::tasks::{SpawnCommandResult, TaskManager};
 use crate::sandbox::os::SandboxedRunner;
 use crate::sandbox::policy::{
-    ApprovalDecision, ApprovalRequest, SharedApprover, classify_shell_command,
-    ensure_within_worktree,
+    ApprovalDecision, ApprovalRequest, PermissionStore, PermissionVerdict, SharedApprover,
+    classify_shell_command, ensure_within_worktree,
 };
 use crate::tools::git::{git_diff, git_log, git_status_lines};
 use crate::tools::hashline::{
-    HashlineEdit, apply_block_edit, apply_full_rewrite, apply_hashline_patch,
+    HashlineEdit, apply_block_edit, apply_full_rewrite, apply_hashline_patch, apply_search_replace,
 };
 use crate::tools::lsp::code_diagnostics;
 use crate::tools::outline::extract_outline;
 use crate::tools::search::{fs_glob, fs_grep, fs_read};
-use crate::tools::skills::SkillCatalog;
+use crate::tools::skills::{SkillCatalog, discover_subdir_rules};
 use crate::types::{
     ArtifactMetadata, ImageAttachment, ImageDetail, Phase, PlanArtifact, PlanStep, QuestionSpec,
     RiskTier, ToolInvocation, ToolSpec,
@@ -65,6 +71,13 @@ pub enum ToolControlSignal {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiffEvent {
+    pub path: String,
+    pub strategy: String,
+    pub diff: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolExecutionResult {
     pub output: String,
@@ -72,6 +85,7 @@ pub struct ToolExecutionResult {
     pub is_error: bool,
     pub is_edit_rejection: bool,
     pub is_test_failure: bool,
+    pub file_diff: Option<FileDiffEvent>,
     pub control: ToolControlSignal,
 }
 
@@ -97,11 +111,49 @@ pub struct ToolExecutor {
     pub hub: MessageHub,
     pub tasks: TaskManager,
     pub artifacts: ArtifactStore,
-    pub subagents: std::sync::Arc<SubagentManager>,
+    pub subagents: Arc<SubagentManager>,
     pub default_wait_ms: Option<u64>,
+    pub session_dir: Option<PathBuf>,
+    pub checkpoints: Option<Arc<Mutex<CheckpointStore>>>,
+    pub permissions: Option<Arc<RwLock<PermissionStore>>>,
+    pub hooks: Option<Arc<HookRunner>>,
+    pub active_subdir_rules: Option<Arc<Mutex<BTreeSet<PathBuf>>>>,
+    pub obs_spill_seq: Option<Arc<AtomicUsize>>,
 }
 
 impl ToolExecutor {
+    #[must_use]
+    pub fn with_session_dir(mut self, session_dir: PathBuf) -> Self {
+        let next_seq = next_tool_spill_seq(&session_dir.join("obs"));
+        self.session_dir = Some(session_dir);
+        self.obs_spill_seq = Some(Arc::new(AtomicUsize::new(next_seq)));
+        self
+    }
+
+    #[must_use]
+    pub fn with_checkpoints(mut self, checkpoints: Arc<Mutex<CheckpointStore>>) -> Self {
+        self.checkpoints = Some(checkpoints);
+        self
+    }
+
+    #[must_use]
+    pub fn with_permissions(mut self, permissions: Arc<RwLock<PermissionStore>>) -> Self {
+        self.permissions = Some(permissions);
+        self
+    }
+
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Arc<HookRunner>) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    #[must_use]
+    pub fn with_active_subdir_rules(mut self, rules: Arc<Mutex<BTreeSet<PathBuf>>>) -> Self {
+        self.active_subdir_rules = Some(rules);
+        self
+    }
+
     pub async fn execute(
         &self,
         phase: Phase,
@@ -115,6 +167,7 @@ impl ToolExecutor {
                 is_error: true,
                 is_edit_rejection: false,
                 is_test_failure: false,
+                file_diff: None,
                 control: ToolControlSignal::None,
             };
         };
@@ -142,11 +195,107 @@ impl ToolExecutor {
                 is_error: true,
                 is_edit_rejection: false,
                 is_test_failure: false,
+                file_diff: None,
                 control: ToolControlSignal::None,
             };
         }
 
-        match call.name.as_str() {
+        // Permission evaluation + PreToolUse hook precedence: deny > hook-block > hook-ask / rule-ask > allow.
+        let subject = tool_permission_subject(&call.name, &call.arguments);
+        let perm_verdict = self.permissions.as_ref().and_then(|store| {
+            store
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .evaluate(&call.name, &subject)
+        });
+        if perm_verdict == Some(PermissionVerdict::Deny) {
+            let msg = if subject.is_empty() {
+                format!("Tool `{}` denied by permission rule", call.name)
+            } else {
+                format!(
+                    "Tool `{}` denied by permission rule for `{subject}`",
+                    call.name
+                )
+            };
+            return ToolExecutionResult {
+                output: msg,
+                target_hint: (!subject.is_empty()).then_some(subject),
+                is_error: true,
+                is_edit_rejection: call.name == "fs_edit",
+                is_test_failure: false,
+                file_diff: None,
+                control: ToolControlSignal::None,
+            };
+        }
+
+        let mut pre_approved = perm_verdict == Some(PermissionVerdict::Allow);
+        let mut ask_reason: Option<String> = (perm_verdict == Some(PermissionVerdict::Ask))
+            .then(|| "permission rule requires approval".to_owned());
+
+        if let Some(ref runner) = self.hooks {
+            let payload = json!({
+                "tool": call.name,
+                "arguments": call.arguments,
+                "phase": phase.as_str(),
+                "subject": subject,
+            });
+            let pre_outcome = runner
+                .run(HookEvent::PreToolUse, Some(&call.name), &payload, &self.worktree)
+                .await;
+            match pre_outcome.decision {
+                HookDecision::Block(reason) => {
+                    return ToolExecutionResult {
+                        output: format!("Tool `{}` blocked by PreToolUse hook: {reason}", call.name),
+                        target_hint: (!subject.is_empty()).then_some(subject),
+                        is_error: true,
+                        is_edit_rejection: call.name == "fs_edit",
+                        is_test_failure: false,
+                        file_diff: None,
+                        control: ToolControlSignal::None,
+                    };
+                }
+                HookDecision::Ask(reason) => {
+                    ask_reason = Some(format!("PreToolUse hook requested approval: {reason}"));
+                    pre_approved = false;
+                }
+                HookDecision::Allow => {}
+            }
+        }
+
+        if let Some(reason) = ask_reason {
+            let effective_tier = match spec.risk_tier {
+                RiskTier::Tier1ReadOnly => RiskTier::Tier2ScopedWrite,
+                other => other,
+            };
+            let summary = if subject.is_empty() {
+                call.name.clone()
+            } else {
+                format!("{} ({subject})", call.name)
+            };
+            let decision = self
+                .approver
+                .decide(ApprovalRequest {
+                    tool_name: call.name.clone(),
+                    tier: effective_tier,
+                    summary,
+                    reasons: vec![reason],
+                })
+                .await;
+            if decision == ApprovalDecision::Deny {
+                return ToolExecutionResult {
+                    output: format!("Tool `{}` denied after approval prompt", call.name),
+                    target_hint: (!subject.is_empty()).then_some(subject),
+                    is_error: true,
+                    is_edit_rejection: call.name == "fs_edit",
+                    is_test_failure: false,
+                    file_diff: None,
+                    control: ToolControlSignal::None,
+                };
+            }
+            pre_approved = true;
+        }
+
+        let mut result = match call.name.as_str() {
             "fs_read" => self.exec_fs_read(&call.arguments),
             "fs_read_image" => self.exec_fs_read_image(&call.arguments),
             "fs_glob" => self.exec_fs_glob(&call.arguments),
@@ -180,8 +329,8 @@ impl ToolExecutor {
             "subagent_invoke" => self.exec_subagent_invoke(phase, &call.arguments).await,
             "subagent_message" => self.exec_subagent_message(&call.arguments),
             "subagent_manage" => self.exec_subagent_manage(&call.arguments).await,
-            "fs_edit" => self.exec_fs_edit(&call.arguments).await,
-            "shell_exec" => self.exec_shell_exec(&call.arguments).await,
+            "fs_edit" => self.exec_fs_edit(&call.arguments, pre_approved).await,
+            "shell_exec" => self.exec_shell_exec(&call.arguments, pre_approved).await,
             "swarm_dispatch" => self.exec_swarm_dispatch(&call.arguments),
             "escalate_recover" => {
                 let reason = call.arguments["reason"]
@@ -218,6 +367,69 @@ impl ToolExecutor {
                 )
             }
             _ => err_res(format!("Error: unhandled tool `{}`", call.name), None),
+        };
+
+        if !result.is_error
+            && matches!(call.name.as_str(), "fs_read" | "fs_edit")
+            && let Some(rel_path) = call.arguments.get("path").and_then(Value::as_str)
+        {
+            self.append_new_subdir_rules(rel_path, &mut result.output);
+        }
+
+        if let Some(ref runner) = self.hooks {
+            let payload = json!({
+                "tool": call.name,
+                "arguments": call.arguments,
+                "phase": phase.as_str(),
+                "is_error": result.is_error,
+                "target_hint": result.target_hint,
+            });
+            let post_outcome = runner
+                .run(HookEvent::PostToolUse, Some(&call.name), &payload, &self.worktree)
+                .await;
+            if !post_outcome.notes.is_empty() {
+                let joined = post_outcome.notes.join("\n");
+                let clean = sanitize_untrusted_text(&joined).clean;
+                let bounded: String = clean.chars().take(2000).collect();
+                if !bounded.trim().is_empty() {
+                    if !result.output.ends_with('\n') && !result.output.is_empty() {
+                        result.output.push('\n');
+                    }
+                    result.output.push_str(&format!("\n[PostToolUse hook note]\n{bounded}"));
+                }
+            }
+        }
+
+        result
+    }
+
+    fn append_new_subdir_rules(&self, rel_path: &str, output: &mut String) {
+        let Some(ref rules_arc) = self.active_subdir_rules else {
+            return;
+        };
+        let discovered = discover_subdir_rules(&self.worktree, Path::new(rel_path));
+        if discovered.is_empty() {
+            return;
+        }
+        let mut active = rules_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let canon_wt = normalize_path(
+            &std::fs::canonicalize(&self.worktree).unwrap_or_else(|_| self.worktree.clone()),
+        );
+        for (rule_path, body) in discovered {
+            if active.insert(rule_path.clone()) {
+                let display = rule_path
+                    .strip_prefix(&canon_wt)
+                    .map(display_path_slash)
+                    .unwrap_or_else(|_| display_path_slash(&rule_path));
+                if !output.ends_with('\n') && !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(&format!(
+                    "\n<subdir_rules path=\"{display}\">\n{body}\n</subdir_rules>"
+                ));
+            }
         }
     }
 
@@ -330,9 +542,12 @@ impl ToolExecutor {
         match fs_grep(&self.worktree, pattern, glob, max).await {
             Ok(matches) => ok_res(
                 self.bound_output(serde_json::to_string(&matches).unwrap_or_default()),
-                Some(pattern.to_owned()),
+                Some(format!("fs_grep:{pattern}|{}", glob.unwrap_or(""))),
             ),
-            Err(e) => err_res(format!("fs_grep error: {e}"), Some(pattern.to_owned())),
+            Err(e) => err_res(
+                format!("fs_grep error: {e}"),
+                Some(format!("fs_grep:{pattern}|{}", glob.unwrap_or(""))),
+            ),
         }
     }
 
@@ -356,7 +571,12 @@ impl ToolExecutor {
                     let preview: String = syms
                         .iter()
                         .take(80)
-                        .map(|s| format!("{}:{} ({}-{})", s.kind, s.name, s.start_line, s.end_line))
+                        .map(|s| {
+                            format!(
+                                "{}:{} ({}-{}) hash={}",
+                                s.kind, s.name, s.start_line, s.end_line, s.block_hash
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join("\n");
                     format!(
@@ -406,6 +626,14 @@ impl ToolExecutor {
 
     async fn exec_git_diff(&self, args: &Value) -> ToolExecutionResult {
         let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
+        let hint = Some(
+            if staged {
+                "git_diff:staged"
+            } else {
+                "git_diff:unstaged"
+            }
+            .to_owned(),
+        );
         match git_diff(&self.worktree, staged).await {
             Ok(diff) => ok_res(
                 self.bound_output(if diff.is_empty() {
@@ -413,9 +641,9 @@ impl ToolExecutor {
                 } else {
                     diff
                 }),
-                None,
+                hint,
             ),
-            Err(e) => err_res(format!("git_diff error: {e}"), None),
+            Err(e) => err_res(format!("git_diff error: {e}"), hint),
         }
     }
 
@@ -458,7 +686,7 @@ impl ToolExecutor {
         )
     }
 
-    async fn exec_fs_edit(&self, args: &Value) -> ToolExecutionResult {
+    async fn exec_fs_edit(&self, args: &Value, pre_approved: bool) -> ToolExecutionResult {
         let Some(rel_path) = args.get("path").and_then(Value::as_str) else {
             return err_res("fs_edit requires string `path`", None);
         };
@@ -471,29 +699,49 @@ impl ToolExecutor {
                     is_error: true,
                     is_edit_rejection: true,
                     is_test_failure: false,
+                    file_diff: None,
                     control: ToolControlSignal::None,
                 };
             }
         };
 
-        let decision = self
-            .approver
-            .decide(ApprovalRequest {
-                tool_name: "fs_edit".to_owned(),
-                tier: RiskTier::Tier2ScopedWrite,
-                summary: format!("Edit file `{rel_path}`"),
-                reasons: Vec::new(),
-            })
-            .await;
-        if decision == ApprovalDecision::Deny {
-            return ToolExecutionResult {
-                output: format!("fs_edit denied by permission policy for `{rel_path}`"),
-                target_hint: Some(rel_path.to_owned()),
-                is_error: true,
-                is_edit_rejection: true,
-                is_test_failure: false,
-                control: ToolControlSignal::None,
-            };
+        if !pre_approved {
+            let decision = self
+                .approver
+                .decide(ApprovalRequest {
+                    tool_name: "fs_edit".to_owned(),
+                    tier: RiskTier::Tier2ScopedWrite,
+                    summary: format!("Edit file `{rel_path}`"),
+                    reasons: Vec::new(),
+                })
+                .await;
+            if decision == ApprovalDecision::Deny {
+                return ToolExecutionResult {
+                    output: format!("fs_edit denied by permission policy for `{rel_path}`"),
+                    target_hint: Some(rel_path.to_owned()),
+                    is_error: true,
+                    is_edit_rejection: true,
+                    is_test_failure: false,
+                    file_diff: None,
+                    control: ToolControlSignal::None,
+                };
+            }
+        }
+
+        if let Some(ref cp_arc) = self.checkpoints {
+            let canon_wt = normalize_path(
+                &std::fs::canonicalize(&self.worktree).unwrap_or_else(|_| self.worktree.clone()),
+            );
+            let cp_rel = target
+                .strip_prefix(&canon_wt)
+                .map(display_path_slash)
+                .unwrap_or_else(|_| rel_path.replace('\\', "/"));
+            let mut cp = cp_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(e) = cp.record_pre_edit(&self.worktree, &cp_rel) {
+                return edit_rejection(format!("fs_edit checkpoint error: {e}"), rel_path);
+            }
         }
 
         let strategy = args.get("strategy").and_then(Value::as_str);
@@ -510,6 +758,24 @@ impl ToolExecutor {
                 return edit_rejection("fs_edit block_edit requires string `new_block`", rel_path);
             };
             apply_block_edit(&target, symbol, expected_hash, new_block)
+        } else if strategy == Some("search_replace")
+            || (args.get("edits").is_none()
+                && args.get("content").is_none()
+                && args.get("old_text").is_some())
+        {
+            let Some(old_text) = args.get("old_text").and_then(Value::as_str) else {
+                return edit_rejection(
+                    "fs_edit search_replace requires string `old_text`",
+                    rel_path,
+                );
+            };
+            let Some(new_text) = args.get("new_text").and_then(Value::as_str) else {
+                return edit_rejection(
+                    "fs_edit search_replace requires string `new_text`",
+                    rel_path,
+                );
+            };
+            apply_search_replace(&target, old_text, new_text)
         } else if strategy == Some("full_rewrite")
             || (args.get("edits").is_none() && args.get("content").is_some())
         {
@@ -534,22 +800,32 @@ impl ToolExecutor {
         };
 
         match outcome {
-            Ok(out) => ok_res(
-                self.bound_output(serde_json::to_string(&out).unwrap_or_default()),
-                Some(rel_path.to_owned()),
-            ),
+            Ok(out) => {
+                let file_diff = (!out.diff.is_empty()).then(|| FileDiffEvent {
+                    path: rel_path.to_owned(),
+                    strategy: out.strategy.clone(),
+                    diff: out.diff.clone(),
+                });
+                let mut res = ok_res(
+                    self.bound_output(serde_json::to_string(&out).unwrap_or_default()),
+                    Some(rel_path.to_owned()),
+                );
+                res.file_diff = file_diff;
+                res
+            }
             Err(e) => ToolExecutionResult {
                 output: format!("fs_edit rejected: {e}"),
                 target_hint: Some(rel_path.to_owned()),
                 is_error: true,
                 is_edit_rejection: true,
                 is_test_failure: false,
+                file_diff: None,
                 control: ToolControlSignal::None,
             },
         }
     }
 
-    async fn exec_shell_exec(&self, args: &Value) -> ToolExecutionResult {
+    async fn exec_shell_exec(&self, args: &Value, pre_approved: bool) -> ToolExecutionResult {
         let Some(cmd) = args.get("command").and_then(Value::as_str) else {
             return err_res("shell_exec requires string `command`", None);
         };
@@ -572,33 +848,36 @@ impl ToolExecutor {
         let summary = args.get("summary").and_then(Value::as_str);
 
         let risk = classify_shell_command(cmd, &self.worktree);
-        let decision = self
-            .approver
-            .decide(ApprovalRequest {
-                tool_name: "shell_exec".to_owned(),
-                tier: risk.tier,
-                summary: cmd.to_owned(),
-                reasons: risk.reasons.clone(),
-            })
-            .await;
+        if !pre_approved {
+            let decision = self
+                .approver
+                .decide(ApprovalRequest {
+                    tool_name: "shell_exec".to_owned(),
+                    tier: risk.tier,
+                    summary: cmd.to_owned(),
+                    reasons: risk.reasons.clone(),
+                })
+                .await;
 
-        if decision == ApprovalDecision::Deny {
-            return ToolExecutionResult {
-                output: format!(
-                    "shell_exec denied ({:?}): {}",
-                    risk.tier,
-                    if risk.reasons.is_empty() {
-                        "permission policy denied execution".to_owned()
-                    } else {
-                        risk.reasons.join("; ")
-                    }
-                ),
-                target_hint: Some(cmd.chars().take(60).collect()),
-                is_error: true,
-                is_edit_rejection: false,
-                is_test_failure: false,
-                control: ToolControlSignal::None,
-            };
+            if decision == ApprovalDecision::Deny {
+                return ToolExecutionResult {
+                    output: format!(
+                        "shell_exec denied ({:?}): {}",
+                        risk.tier,
+                        if risk.reasons.is_empty() {
+                            "permission policy denied execution".to_owned()
+                        } else {
+                            risk.reasons.join("; ")
+                        }
+                    ),
+                    target_hint: Some(cmd.chars().take(60).collect()),
+                    is_error: true,
+                    is_edit_rejection: false,
+                    is_test_failure: false,
+                    file_diff: None,
+                    control: ToolControlSignal::None,
+                };
+            }
         }
 
         match self
@@ -635,6 +914,7 @@ impl ToolExecutor {
                     is_error: failed,
                     is_edit_rejection: false,
                     is_test_failure: failed,
+                    file_diff: None,
                     control: ToolControlSignal::None,
                 }
             }
@@ -656,6 +936,7 @@ impl ToolExecutor {
                 is_error: true,
                 is_edit_rejection: false,
                 is_test_failure: true,
+                file_diff: None,
                 control: ToolControlSignal::None,
             },
         }
@@ -672,6 +953,7 @@ impl ToolExecutor {
                     is_error: false,
                     is_edit_rejection: false,
                     is_test_failure: false,
+                    file_diff: None,
                     control: ToolControlSignal::UpdateSteps(steps),
                 }
             }
@@ -689,6 +971,7 @@ impl ToolExecutor {
             is_error: false,
             is_edit_rejection: false,
             is_test_failure: false,
+            file_diff: None,
             control: ToolControlSignal::UpdateFocus(focus.to_owned()),
         }
     }
@@ -763,6 +1046,7 @@ impl ToolExecutor {
                     is_error: false,
                     is_edit_rejection: false,
                     is_test_failure: false,
+                    file_diff: None,
                     control: ToolControlSignal::ArtifactWritten {
                         path,
                         metadata: meta,
@@ -947,6 +1231,7 @@ impl ToolExecutor {
                 is_error: false,
                 is_edit_rejection: false,
                 is_test_failure: false,
+                file_diff: None,
                 control: ToolControlSignal::SubagentChanged {
                     conversation_id: info.conversation_id,
                     role: info.role,
@@ -1019,6 +1304,7 @@ impl ToolExecutor {
                 is_error: false,
                 is_edit_rejection: false,
                 is_test_failure: false,
+                file_diff: None,
                 control: ToolControlSignal::DispatchSwarm(tasks),
             },
             Ok(_) => err_res("swarm_dispatch requires non-empty `tasks` array", None),
@@ -1049,12 +1335,76 @@ impl ToolExecutor {
         }
 
         let omitted = tail_start.saturating_sub(head_end);
+        let total_bytes = s.len();
+        let spilled_note = self.spill_tool_output(&s).map(|path| {
+            format!(
+                "; full output saved to {}",
+                display_path_slash(&path)
+            )
+        });
         format!(
-            "{}\n...[omitted {omitted} chars]...\n{}",
+            "{}\n...[omitted {omitted} chars ({total_bytes} bytes total){}]...\n{}",
             &s[..head_end],
+            spilled_note.as_deref().unwrap_or(""),
             &s[tail_start..]
         )
     }
+
+    fn spill_tool_output(&self, content: &str) -> Option<PathBuf> {
+        let session_dir = self.session_dir.as_ref()?;
+        let obs_dir = session_dir.join("obs");
+        std::fs::create_dir_all(&obs_dir).ok()?;
+        let mut seq = self
+            .obs_spill_seq
+            .as_ref()
+            .map_or_else(|| next_tool_spill_seq(&obs_dir), |a| a.fetch_add(1, Ordering::Relaxed));
+        loop {
+            let candidate = obs_dir.join(format!("tool-{seq}.txt"));
+            if !candidate.exists() {
+                if std::fs::write(&candidate, content.as_bytes()).is_ok() {
+                    return Some(candidate);
+                }
+                return None;
+            }
+            seq = self
+                .obs_spill_seq
+                .as_ref()
+                .map_or(seq + 1, |a| a.fetch_add(1, Ordering::Relaxed));
+        }
+    }
+}
+
+fn next_tool_spill_seq(obs_dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(obs_dir) else {
+        return 1;
+    };
+    let mut max_n = 0usize;
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(rest) = name_str.strip_prefix("tool-").and_then(|s| s.strip_suffix(".txt"))
+            && let Ok(n) = rest.parse::<usize>()
+        {
+            max_n = max_n.max(n);
+        }
+    }
+    max_n + 1
+}
+
+fn tool_permission_subject(tool_name: &str, args: &Value) -> String {
+    let key = match tool_name {
+        "fs_read" | "fs_read_image" | "fs_edit" | "code_outline" | "code_diagnostics" => "path",
+        "fs_glob" | "fs_grep" => "pattern",
+        "shell_exec" => "command",
+        "skill_load" | "artifact_write" => "name",
+        _ => return String::new(),
+    };
+    args.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn edit_rejection(output: impl Into<String>, rel_path: &str) -> ToolExecutionResult {
@@ -1064,6 +1414,7 @@ fn edit_rejection(output: impl Into<String>, rel_path: &str) -> ToolExecutionRes
         is_error: true,
         is_edit_rejection: true,
         is_test_failure: false,
+        file_diff: None,
         control: ToolControlSignal::None,
     }
 }
@@ -1131,6 +1482,7 @@ fn control_res(
         is_error: false,
         is_edit_rejection: false,
         is_test_failure: false,
+        file_diff: None,
         control,
     }
 }
@@ -1146,6 +1498,7 @@ fn err_res(output: impl Into<String>, target_hint: Option<String>) -> ToolExecut
         is_error: true,
         is_edit_rejection: false,
         is_test_failure: false,
+        file_diff: None,
         control: ToolControlSignal::None,
     }
 }

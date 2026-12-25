@@ -24,6 +24,8 @@ pub struct ReadResult {
     pub content_hashline: String,
 }
 
+const MAX_FS_READ_BYTES: u64 = 4 * 1024 * 1024;
+
 pub fn fs_read(
     worktree: &Path,
     rel_path: &str,
@@ -31,6 +33,14 @@ pub fn fs_read(
     end_line: Option<usize>,
 ) -> Result<ReadResult> {
     let target = ensure_within_worktree(worktree, Path::new(rel_path))?;
+    let meta = std::fs::metadata(&target)
+        .with_context(|| format!("failed to stat {}", target.display()))?;
+    if meta.len() > MAX_FS_READ_BYTES {
+        anyhow::bail!(
+            "{rel_path} is {} bytes (exceeds {MAX_FS_READ_BYTES}-byte safety limit); use `fs_grep` or shell slicing to inspect it",
+            meta.len()
+        );
+    }
     let raw = match std::fs::read_to_string(&target) {
         Ok(text) => text,
         Err(err) => {
@@ -45,9 +55,26 @@ pub fn fs_read(
     let sanitized = sanitize_untrusted_text(&raw);
     let file_sha256 = sha256_hex(&sanitized.clean);
     let total_lines = sanitized.clean.lines().count().max(1);
-    let start = start_line.unwrap_or(1).max(1);
-    let end = end_line.unwrap_or(start + 89).min(total_lines);
-    let content_hashline = format_hashline_slice(&sanitized.clean, start, end);
+    let requested_start = start_line.unwrap_or(1).max(1);
+    let (start, end, content_hashline) = if requested_start > total_lines {
+        (
+            0,
+            0,
+            format!(
+                "(empty slice: requested start_line {requested_start} exceeds total_lines {total_lines})\n"
+            ),
+        )
+    } else {
+        let end = end_line
+            .unwrap_or(requested_start + 89)
+            .min(total_lines)
+            .max(requested_start);
+        (
+            requested_start,
+            end,
+            format_hashline_slice(&sanitized.clean, requested_start, end),
+        )
+    };
 
     let rel_display = target
         .strip_prefix(worktree)
@@ -81,6 +108,57 @@ pub fn fs_glob(worktree: &Path, pattern: &str, max_results: usize) -> Result<Vec
     })?;
     out.sort();
     Ok(out)
+}
+
+/// List workspace files using the standard ignore filter (`.git`, `.dubu-kimchi`, `target`,
+/// `node_modules`, `.bare`), optionally filtered by case-insensitive substring `query`.
+pub fn list_workspace_files(
+    worktree: &Path,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let needle = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_ascii_lowercase);
+    let mut files = Vec::new();
+    let _ = walk_files(worktree, worktree, &mut |rel| {
+        if let Some(ref q) = needle {
+            if rel.to_ascii_lowercase().contains(q) {
+                files.push(rel.to_owned());
+            }
+        } else {
+            files.push(rel.to_owned());
+        }
+        true
+    })?;
+    if let Some(ref q) = needle {
+        files.sort_by(|a, b| {
+            let a_base = a
+                .rsplit('/')
+                .next()
+                .unwrap_or(a)
+                .to_ascii_lowercase()
+                .contains(q);
+            let b_base = b
+                .rsplit('/')
+                .next()
+                .unwrap_or(b)
+                .to_ascii_lowercase()
+                .contains(q);
+            b_base
+                .cmp(&a_base)
+                .then_with(|| a.len().cmp(&b.len()))
+                .then_with(|| a.cmp(b))
+        });
+    } else {
+        files.sort();
+    }
+    files.truncate(limit);
+    Ok(files)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,5 +383,52 @@ mod tests {
         .expect("fs_grep");
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, "src/lib.rs");
+    }
+
+    #[test]
+    fn fs_read_clamps_out_of_range_and_guards_max_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let small = dir.path().join("small.txt");
+        std::fs::write(&small, "a\nb\nc\n").unwrap();
+
+        let res = fs_read(dir.path(), "small.txt", Some(500), Some(100)).expect("fs_read");
+        assert_eq!(res.start_line, 0);
+        assert_eq!(res.end_line, 0);
+        assert_eq!(res.total_lines, 3);
+        assert!(res.content_hashline.contains("empty slice"));
+        assert!(res.content_hashline.contains("500"));
+
+        let huge = dir.path().join("huge.bin");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(MAX_FS_READ_BYTES + 1).unwrap();
+        let err = fs_read(dir.path(), "huge.bin", None, None).unwrap_err();
+        assert!(err.to_string().contains("safety limit"));
+    }
+
+    #[test]
+    fn list_workspace_files_filters_ignored_dirs_and_matches_query() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for rel in [
+            "src/lib.rs",
+            "src/commands.rs",
+            "docs/commands.md",
+            ".git/config",
+            "target/debug/app",
+            ".dubu-kimchi/state.json",
+            "node_modules/pkg/index.js",
+        ] {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+
+        let all = list_workspace_files(dir.path(), None, 50).expect("list all");
+        assert_eq!(
+            all,
+            vec!["docs/commands.md", "src/commands.rs", "src/lib.rs"]
+        );
+
+        let filtered = list_workspace_files(dir.path(), Some("COMMAND"), 1).expect("filtered");
+        assert_eq!(filtered, vec!["src/commands.rs"]);
     }
 }

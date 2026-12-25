@@ -400,6 +400,7 @@ async fn sim_egress_proxy_preserves_post_body_and_blocks_disallowed() {
     let proxy = EgressProxy::start(EgressPolicy {
         allowlist_hosts: Vec::new(),
         allow_localhost: true,
+        ..EgressPolicy::default()
     })
     .await
     .expect("start proxy");
@@ -943,6 +944,12 @@ async fn sim_head_tail_tool_truncation_and_compact_json_savings() {
         artifacts,
         subagents,
         default_wait_ms: None,
+        session_dir: None,
+        checkpoints: None,
+        permissions: None,
+        hooks: None,
+        active_subdir_rules: None,
+        obs_spill_seq: None,
     };
 
     // 1) Compact JSON from fs_read and code_outline has no pretty-print indentation bloat.
