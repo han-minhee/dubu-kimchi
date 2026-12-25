@@ -19,13 +19,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: [self-hosted, linux, x64, heavy]
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-          - os: macos-15
+          - os: [self-hosted, macos, arm64, release]
             target: aarch64-apple-darwin
             archive: tar.gz
-          - os: windows-latest
+          - os: [self-hosted, windows, x64, release]
             target: x86_64-pc-windows-msvc
             archive: zip
     runs-on: ${{ matrix.os }}
@@ -78,7 +78,7 @@ jobs:
     name: Publish GitHub Release
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64]
     permissions:
       contents: write
     steps:
