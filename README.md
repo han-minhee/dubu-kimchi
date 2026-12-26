@@ -1,6 +1,22 @@
-# Dubu Kimchi
+<div align="center">
 
-Pure-Rust, Antigravity-class coding agent harness optimized for local LLMs (`vLLM`, `llama.cpp`, `Ollama`, `dubu-server`, and OpenAI-compatible endpoints).
+# dubu-kimchi
+
+**Pure-Rust coding agent harness optimized for local LLMs.**
+
+[![Part of dubu-stack](https://img.shields.io/badge/part%20of-dubu--stack-a8446c?style=flat-square)](https://github.com/han-minhee/dubu-stack)
+[![Version](https://img.shields.io/badge/version-v0.1.0-a8446c?style=flat-square)](CHANGELOG.md)
+[![CI](https://img.shields.io/github/actions/workflow/status/han-minhee/dubu-kimchi/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/han-minhee/dubu-kimchi/actions/workflows/ci.yml)
+[![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-3f3f46?style=flat-square)](Cargo.toml)
+[![License: MIT / Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-52525b?style=flat-square)](#license)
+
+[Architecture](#architecture) · [Quick Start](#quick-start) · [Deep Research](#deep-research) · [TUI Keys](#tui-keybindings) · [Contributing](CONTRIBUTING.md) · [dubu-stack](https://github.com/han-minhee/dubu-stack)
+
+</div>
+
+---
+
+Antigravity-class agent harness for `vLLM`, `llama.cpp`, `Ollama`, `dubu-server`, and OpenAI-compatible endpoints.
 
 ## Architecture
 
@@ -150,10 +166,17 @@ cargo run -p dubu-kimchi-cli -- -c dubu-kimchi.openrouter.example.toml --workdir
 
 ### TUI Keybindings
 
-- `Tab`: Cycle focus across visible panes (`Prompt`, `Sessions`, `Chat`, `Inspector`)
-- `Ctrl+B` / `Ctrl+I`: Toggle Sessions sidebar / Inspector pane
-- `Alt+1`..`Alt+3` (or `[` / `]` outside Prompt): Switch Inspector tabs (`Plan`, `Activity`, `Stats`)
-- `Ctrl+N`: New session | `Ctrl+T`: Toggle `<think>` blocks | `Ctrl+E`: Cycle thinking effort | `Ctrl+P`: Cycle permission mode | `Ctrl+H` / `?`: Help | `Ctrl+Q`: Quit
+| Shortcut | Action |
+| --- | --- |
+| `Tab` | Cycle focus across visible panes (`Prompt`, `Sessions`, `Chat`, `Inspector`) |
+| `Ctrl+B` / `Ctrl+I` | Toggle Sessions sidebar / Inspector pane |
+| `Alt+1`..`Alt+3` or `[` / `]` | Switch Inspector tabs (`Plan`, `Activity`, `Stats`) |
+| `Ctrl+N` | New session |
+| `Ctrl+T` | Toggle `<think>` blocks |
+| `Ctrl+E` | Cycle thinking effort |
+| `Ctrl+P` | Cycle permission mode |
+| `Ctrl+H` / `?` | Help |
+| `Ctrl+Q` | Quit |
 
 Verify the workspace:
 
